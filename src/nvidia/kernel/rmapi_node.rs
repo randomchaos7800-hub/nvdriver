@@ -2081,6 +2081,15 @@ pub(crate) unsafe fn update_live_telemetry(
         } else {
             f.live_power_mw = 0;
         }
+        let fan_pwm = if let Some(inverted) = f.fan_pwm_inverted {
+            let div = rd(u64::from(nv_rs_core::gpu::fan_cooler::GM107_PWM_DIV_REG));
+            let duty = rd(u64::from(nv_rs_core::gpu::fan_cooler::GM107_PWM_DUTY_REG));
+            let pwm = nv_rs_core::gpu::fan_cooler::decode_gm107_pwm_255(div, duty, inverted);
+            f.live_fan_pwm = pwm;
+            pwm
+        } else {
+            None
+        };
         #[cfg(not(test))]
         {
             unsafe extern "C" {
@@ -2094,6 +2103,7 @@ pub(crate) unsafe fn update_live_telemetry(
                     gpu_util_pct: u32,
                     mem_util_pct: u32,
                 );
+                fn nv_rs_hwmon_update_pwm(gpu_id: u32, pwm: i32);
             }
             nv_rs_hwmon_update(
                 gpu_id,
@@ -2105,6 +2115,7 @@ pub(crate) unsafe fn update_live_telemetry(
                 f.live_gpu_util_pct,
                 f.live_mem_util_pct,
             );
+            nv_rs_hwmon_update_pwm(gpu_id, fan_pwm.map_or(-1, i32::from));
         }
     }
 }
@@ -2195,8 +2206,23 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 }
                 let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(facts.boot0, 0);
                 if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x2 && facts.pci_device_id == 0x1b06_10de {
+                    facts.fan_pwm_inverted =
+                        nv_rs_core::gpu::fan_cooler::dcb_fan_pwm_inverted_from_prom(&rd);
                     #[cfg(not(test))]
                     {
+                        unsafe extern "C" {
+                            fn nv_rs_bringup_note(
+                                pci: *mut core::ffi::c_void,
+                                code: u32,
+                                value: u32,
+                            );
+                        }
+                        nv_rs_bringup_note(pci, 0x4c47_0210, rd(0x10_eb10));
+                        nv_rs_bringup_note(pci, 0x4c47_0211, rd(0x10_eb20));
+                        nv_rs_bringup_note(pci, 0x4c47_0212, rd(0x10_eb24));
+                        nv_rs_bringup_note(pci, 0x4c47_0213, rd(0x00_e720));
+                        nv_rs_bringup_note(pci, 0x4c47_0214, rd(0x00_e728));
+                        nv_rs_bringup_note(pci, 0x4c47_0217, rd(0x10_eb14));
                         unsafe extern "C" {
                             fn nv_rs_hwmon_set_limits(
                                 gpu_id: u32,
