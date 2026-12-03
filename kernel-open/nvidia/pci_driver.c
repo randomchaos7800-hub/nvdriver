@@ -591,6 +591,18 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     nv_rs_modeset_notify_suspend(gpu_id);
     lost = !diagnostic_locked || nv_rs_gpu_pm_verify_alive(gpu) != 0;
     nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
+    if (!(lost ? nv_rs_gpu_owner_gp107_runtime_retired(owner)
+               : (nv_rs_gpu_owner_runtime_stop(owner),
+                  nv_rs_gpu_owner_gp107_runtime_retired(owner)))) {
+        nv_rs_gpu_pm_suspend_rollback(gpu);
+        if (!lost)
+            nv_rs_modeset_notify_resume(gpu_id);
+        if (diagnostic_locked)
+            nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+        /* USERD remains revoked until the runtime has retired and a new
+         * activation installs a verified BAR1 mapping. */
+        return -EIO;
+    }
     error = lost ? nv_rs_pm_suspend_lost(pdev, owner, gpu_id)
                  : nv_rs_pm_suspend_alive(pdev, owner, gpu_id);
 
@@ -866,8 +878,19 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     if (decision == 1) {
         if (nv_rs_gpu_pm_verify_alive(gpu)) {
             nv_rs_rmapi_revoke_runtime_userd(gpu_id, true);
+            if (!nv_rs_gpu_owner_gp107_runtime_retired(owner)) {
+                nv_rs_gpu_pm_suspend_rollback(gpu);
+                nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+                return -EIO;
+            }
             error = nv_rs_pm_suspend_lost(pdev, owner, gpu_id);
         } else {
+            nv_rs_gpu_owner_runtime_stop(owner);
+            if (!nv_rs_gpu_owner_gp107_runtime_retired(owner)) {
+                nv_rs_gpu_pm_suspend_rollback(gpu);
+                nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+                return -EIO;
+            }
             error = nv_rs_pm_suspend_alive(pdev, owner, gpu_id);
         }
         if (error)
@@ -1025,7 +1048,7 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
         worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
     }
     pci_clear_master(pdev);
-    if (state == pci_channel_io_perm_failure)
+    if (!nv_rs_gpu_owner_gp107_runtime_retired(owner) || state == pci_channel_io_perm_failure)
         return PCI_ERS_RESULT_DISCONNECT;
     /* Refuse slot reset if the runtime worker did not retire before the
      * deadline so the PCI core never resets the device while the worker can
