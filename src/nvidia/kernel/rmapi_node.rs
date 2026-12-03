@@ -2193,6 +2193,26 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
                     facts.ecc_enabled = (ecc_ctl & 1) != 0;
                 }
+                let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(facts.boot0, 0);
+                if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x2 && facts.pci_device_id == 0x1b06 {
+                    #[cfg(not(test))]
+                    {
+                        unsafe extern "C" {
+                            fn nv_rs_hwmon_set_limits(
+                                gpu_id: u32,
+                                power_cap_mw: u32,
+                                temp_max_c: u32,
+                                temp_crit_c: u32,
+                            );
+                        }
+                        nv_rs_hwmon_set_limits(
+                            gpu_id,
+                            0,
+                            nv_rs_core::gpu::gp10x_mclk_p0::THERMAL_COOLDOWN_DEFAULT_C,
+                            nv_rs_core::gpu::gp10x_mclk_p0::THERMAL_HARD_LATCH_C,
+                        );
+                    }
+                }
             }
             populate_live_inforom(pci, &mut facts.props);
             legacy_uuid = facts.uuid;
