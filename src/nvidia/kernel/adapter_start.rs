@@ -2537,6 +2537,7 @@ fn try_gp107_signed_runtime(
         };
         return Err(-19);
     }
+    unsafe { gp107_firmware::scrub_protected_video(lease)? };
     let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
     let (_, runtime_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
     if shadow <= runtime_floor {
