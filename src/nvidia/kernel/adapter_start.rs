@@ -2528,7 +2528,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         return Err(-95);
     }
     #[cfg(not(nv_rs_edu_guest))]
-    if runtime && matches!(profile.id, nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107)
+    if runtime && matches!(profile.id, nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107)
         && try_gp107_signed_runtime(lease, profile)?
     {
         return Ok(());

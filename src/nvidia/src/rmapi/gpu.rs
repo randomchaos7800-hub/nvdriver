@@ -11111,7 +11111,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
                         put(params, 0x14, fs.tpc_masks[gpc_id as usize]);
                         status::OK
-                    } else if gpu.arch()[0] == 0x130 && matches!(gpu.arch()[1], 4 | 6) {
+                    } else if gpu.arch()[0] == 0x130 && matches!(gpu.arch()[1], 2 | 4 | 6) {
                         // GTX 1070 discovery queries inactive GPCs; original-handler parity is unverified.
                         put(params, 0x14, 0);
                         status::OK
