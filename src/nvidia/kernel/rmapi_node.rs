@@ -1966,6 +1966,7 @@ pub(crate) unsafe fn update_live_telemetry(
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
             fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+            fn nv_rs_gp10x_mclk_p0() -> u32;
         }
         if pci.is_null() {
             return;
@@ -2029,7 +2030,11 @@ pub(crate) unsafe fn update_live_telemetry(
                         f.live_mclk_khz = khz;
                     }
                 }
-            } else if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 2 && f.pci_device_id == 0x1b06 {
+            } else if boot_id.boot0_arch == 0x130
+                && boot_id.boot0_impl == 0x2 && f.pci_device_id == 0x1b06
+                && nv_rs_gp10x_mclk_p0() != 0
+            {
+                // GP102 REFMPLL/DRAMPLL decode, sampled only while the MCLK switch is opted in.
                 let mux_f0 = rd(0x13_73f0);
                 let ref_coeff = rd(0x13_2024);
                 let ref_sdm = rd(0x13_2034);
