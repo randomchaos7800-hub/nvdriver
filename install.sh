@@ -230,7 +230,13 @@ if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
   if [ "${#missing_families[@]}" -eq "${#pre_gsp_families[@]}" ]; then
     missing_families=(all)
   fi
-  if [ "${#missing_families[@]}" -gt 0 ]; then
+  missing_gp107=()
+  for pack in gp107-acr gp107-pmu; do
+    if [ ! -f "$pre_gsp_dir/$pack.fw" ]; then
+      missing_gp107+=("$pack")
+    fi
+  done
+  if [ "${#missing_families[@]}" -gt 0 ] || [ "${#missing_gp107[@]}" -gt 0 ]; then
     for cand in \
       /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
       /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
@@ -240,6 +246,11 @@ if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
           echo "Extracting pre-GSP firmware ($family) from $cand ..."
           python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family "$family" || \
             echo "WARN: pre-GSP firmware extraction ($family) from $cand failed; continuing." >&2
+        done
+        for pack in "${missing_gp107[@]}"; do
+          [ -f "$pre_gsp_dir/$pack.fw" ] && continue
+          python3 tools/extract_gv100_firmware.py --rm-object "$cand" "--$pack" || \
+            echo "WARN: could not extract $pack.fw from $cand." >&2
         done
         break
       fi
