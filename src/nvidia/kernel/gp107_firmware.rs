@@ -888,9 +888,10 @@ fn instance_image(
     const REGION: u64 = 0x200000;
     let offset = virtual_base % REGION;
     let leaves = (offset + bytes as u64).div_ceil(REGION);
+    let first_leaf = virtual_base / REGION % 256;
     if (instance | data | virtual_base) & (PAGE - 1) != 0
-        || virtual_base >= 0x20000000 || bytes == 0 || leaves > GRAPHICS_LEAVES
-        || virtual_base / REGION + leaves > 256
+        || virtual_base >= 1 << 49 || bytes == 0 || leaves > GRAPHICS_LEAVES
+        || first_leaf + leaves > 256
         || image.len() != (5 + leaves as usize) * PAGE as usize
     {
         return Err(-22);
@@ -902,12 +903,13 @@ fn instance_image(
     store(image, 0x200, root | (1 << 10) | (1 << 11));
     store(image, 0x208, (1u64 << 49) - 1);
     store(image, 0x210, engine_pointer);
-    for page in 1..=3 {
+    let entries = nv_rs_core::gpu::gp107_userd::directory_entries(virtual_base);
+    for (page, entry) in (1..=3).zip(entries) {
         let next = instance + (page + 1) * PAGE;
-        store(image, (page * PAGE) as usize, (next >> 4) | 2);
+        store(image, (page * PAGE + entry * 8) as usize, (next >> 4) | 2);
     }
     for leaf in 0..leaves {
-        let entry = (virtual_base / REGION + leaf) * 16 + 8;
+        let entry = (first_leaf + leaf) * 16 + 8;
         let next = instance + (5 + leaf) * PAGE;
         store(image, (4 * PAGE + entry) as usize, (next >> 4) | 2);
     }
@@ -1297,16 +1299,14 @@ impl ScratchChannel {
         if status != 0 {
             return Err(status);
         }
-        // FIFO post-load places the USERD array downwards at 64 KiB
-        // alignment below the reserved final page of the BAR1 aperture.
-        // The current BAR1 table builder owns one 512 MiB directory.
+        // The aperture must also hold the graphics range below the array.
         let graphics_end = GRAPHICS_VA + SCRATCH_MAPPED_BYTES as u64;
-        if !aperture_bytes.is_power_of_two()
-            || !(graphics_end..=0x20000000).contains(&aperture_bytes)
-        {
+        if aperture_bytes < graphics_end {
             return Err(-95);
         }
-        let userd_bar_va = (aperture_bytes - PAGE - USERD_POOL_BYTES as u64) & !0xffff;
+        let userd_bar_va =
+            nv_rs_core::gpu::gp107_userd::bar1_address(aperture_bytes, USERD_POOL_BYTES as u64)
+                .ok_or(-95)?;
         // CCSR instances with any value set belong to existing hardware state;
         // the probe borrows only an unused slot. No existing queue is reused.
         let mut chid = None;
