@@ -2063,7 +2063,7 @@ pub(crate) unsafe fn activate_runtime(
 pub(crate) fn poll_legacy_hwmon_locked(gpu_id: u32) {
     unsafe {
         if RMAPI_NODE_PTR.is_null() || !(*RMAPI_NODE_PTR).gpus.facts(gpu_id)
-            .is_some_and(|f| (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06) {
+            .is_some_and(|f| (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de) {
             return;
         }
         let pci = (&*ptr::addr_of!(LIVE_ENGINES))
@@ -2216,9 +2216,9 @@ pub(crate) unsafe fn update_live_telemetry(
             f.temp_celsius = 0;
         }
         let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
-        let boost3_scope = (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06;
+        let boost3_scope = (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de;
         let read_nafll_khz = |reg: u64| -> Option<u32> {
-            let boot0 = if (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06 { f.boot0 } else { 0 };
+            let boot0 = if (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de { f.boot0 } else { 0 };
             nv_rs_core::gpu::gp107_clock_fll::decode_nafll_khz(boot0, rd(reg))
         };
         if let Some(khz) = read_nafll_khz(0x13_2a58) {
@@ -2255,7 +2255,9 @@ pub(crate) unsafe fn update_live_telemetry(
                     // GP100 HBM2 PLL coefficient at FBPA site 2.
                     nv_rs_core::gpu::hbm_clock::gp100_live_mclk_khz(rd(0x90_9250))
                 }
-                Some(ChipId::Gp102) if f.pci_device_id == 0x1b06 && nv_rs_gp10x_mclk_p0() != 0 => {
+                Some(ChipId::Gp102)
+                    if f.pci_device_id == 0x1b06_10de && nv_rs_gp10x_mclk_p0() != 0 =>
+                {
                     // GP102 REFMPLL/DRAMPLL decode, sampled only while the MCLK switch is opted in.
                     let mux_f0 = rd(0x13_73f0);
                     let ref_coeff = rd(0x13_2024);
@@ -2545,7 +2547,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     facts.ecc_enabled = (ecc_ctl & 1) != 0;
                 }
                 let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(facts.boot0, 0);
-                if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x2 && facts.pci_device_id == 0x1b06 {
+                if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x2 && facts.pci_device_id == 0x1b06_10de {
                     facts.fan_pwm_inverted =
                         nv_rs_core::gpu::fan_cooler::dcb_fan_pwm_inverted_from_prom(&rd);
                     #[cfg(not(test))]
