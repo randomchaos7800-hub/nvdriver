@@ -2031,7 +2031,7 @@ pub(crate) unsafe fn update_live_telemetry(
                     }
                 }
             } else if boot_id.boot0_arch == 0x130
-                && boot_id.boot0_impl == 0x2 && f.pci_device_id == 0x1b06
+                && boot_id.boot0_impl == 0x2 && f.pci_device_id == 0x1b06_10de
                 && nv_rs_gp10x_mclk_p0() != 0
             {
                 // GP102 REFMPLL/DRAMPLL decode, sampled only while the MCLK switch is opted in.
@@ -2194,7 +2194,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     facts.ecc_enabled = (ecc_ctl & 1) != 0;
                 }
                 let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(facts.boot0, 0);
-                if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x2 && facts.pci_device_id == 0x1b06 {
+                if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x2 && facts.pci_device_id == 0x1b06_10de {
                     #[cfg(not(test))]
                     {
                         unsafe extern "C" {
