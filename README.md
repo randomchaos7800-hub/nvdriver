@@ -168,7 +168,7 @@ Key module parameters:
 - `live_pci_irq=1` *(default)*: Enables storm-guarded hardware MSI-X/PCI IRQ handling across PFIFO, PGRAPH, PMU, THERM, and HUB/MMU (`0` to disable).
 - `enable_resizable_bar=1` *(default)*: Expands BAR1 to the largest supported ReBAR aperture automatically.
 - `force_p2p=0x11` *(default)*: Enables PCIe P2P Read+Write (`0x211` adds PCIe P2P Atomics).
-- `force_pcie_gen=0` *(runtime-writable `0644`; plus `force_pcie_gen_map`)*: PCIe link-speed policy (`0`=auto-negotiate up to hardware & BIOS caps on Pascal / untouched elsewhere, `1`=pin Gen1, `2`–`4`=explicit Gen2–Gen4 override clamped to endpoint, XP, and upstream bridge `LNKCAP`).
+- `force_pcie_gen=0` *(runtime-writable `0644`; plus `force_pcie_gen_map`)*: PCIe link-speed policy (`0`=auto-negotiate up to hardware & BIOS caps on Pascal / untouched elsewhere, `1`=pin Gen1 (including Volta), `2`–`4`=explicit Gen2–Gen4 override clamped to endpoint, XP, and upstream bridge `LNKCAP`). A matching `force_pcie_gen_map` entry of `0` (for example, `0000:01:00.0=0`) leaves that device’s link untouched, including on Pascal; an absent entry uses the global policy. Automatic retraining is skipped if an upstream bridge exists but its capability or target speed cannot be read.
 - `vram_limit_mb=0` *(opt-in)*: Caps exposed VRAM size in MiB (useful for testing or isolating bad memory regions).
 - `idle_pstate=0` *(opt-in, runtime-writable `0644`; plus `idle_pstate_delay_s=5`, `idle_pstate_gpc_khz=0`)*: Activity-wake idle clock governor.
 - `hwmon_poll_ms` *(runtime-writable `0644`)*: Cache TTL in ms for on-demand GSP-RM `hwmon` telemetry polling.
