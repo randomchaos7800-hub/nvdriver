@@ -2521,7 +2521,6 @@ fn try_gp107_signed_runtime(
     if !unsafe { nv_rs_runtime_is_current(pci) } {
         return Ok(false);
     }
-    gp107_firmware::set_chip_dir(profile.id);
     let (fb_bytes, debug) = {
         let mut guard = unsafe { lease.lock_register_io()? };
         (
@@ -2537,14 +2536,14 @@ fn try_gp107_signed_runtime(
         };
         return Err(-19);
     }
-    unsafe { gp107_firmware::scrub_protected_video(lease)? };
+    unsafe { gp107_firmware::scrub_protected_video(lease, profile.id)? };
     let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
     let (_, runtime_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
     if shadow <= runtime_floor {
         return Ok(false);
     }
     let protected = shadow.checked_add(0x40000).ok_or(-19)?;
-    let graphics = match unsafe { crate::gp107_gr::NonContextInit::request(pci, true) } {
+    let graphics = match unsafe { crate::gp107_gr::NonContextInit::request(pci, profile.id, true) } {
         Ok(graphics) => graphics,
         Err(-2) => return Ok(false),
         Err(error) => return Err(error),
@@ -2554,7 +2553,7 @@ fn try_gp107_signed_runtime(
     {
         return Ok(true);
     }
-    let firmware = match unsafe { gp107_firmware::prepare(pci, shadow, protected, debug) } {
+    let firmware = match unsafe { gp107_firmware::prepare(profile.id, pci, shadow, protected, debug) } {
         Ok(firmware) => firmware,
         Err(-2) => return Ok(false),
         Err(error) => return Err(error),
