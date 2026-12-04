@@ -1065,6 +1065,7 @@ pub(crate) fn retry(
             e.posts.fetch_add(1, Ordering::Relaxed);
         }
     }
+    crate::gp102_events::retry(&mut post_now);
     modeset_n
 }
 

@@ -2342,6 +2342,19 @@ pub(crate) unsafe fn activate_legacy_runtime(
     Ok(())
 }
 
+/// Runs the same stall interrupt service as `MC_SERVICE_INTERRUPTS` (`0x20801702`) for one GPU.
+///
+/// # Safety
+/// Caller holds the RM API node lock (`nv_rs_rmapi_lock`).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn service_gpu_interrupts(gpu_id: u32) {
+    unsafe {
+        if let Some(engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            engine.service_interrupts();
+        }
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn legacy_bar1_retained(pci: *mut core::ffi::c_void) -> bool {
     unsafe extern "C" {
