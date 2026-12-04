@@ -2481,7 +2481,14 @@ fn serve_gp107_runtime(
         }
         drop(golden);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+        let gp102 = profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102;
+        if gp102 {
+            crate::gp102_events::start(pci);
+        }
         let park_res = park_legacy_runtime(pci, clock);
+        if gp102 {
+            crate::gp102_events::stop(pci);
+        }
         let lost = !matches!(park_res, Ok(true));
         let retired = crate::rmapi_node::deactivate_runtime_checked(pci, lost)
             .map_err(Gp107RuntimeError::Uncertain);
