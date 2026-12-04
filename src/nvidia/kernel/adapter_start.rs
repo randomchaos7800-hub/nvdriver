@@ -1609,6 +1609,10 @@ const NOTE_LEGACY_ACR: u32 = 0x4c47_0003;
 const NOTE_LEGACY_FECS_SZ: u32 = 0x4c47_0004;
 const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_LEGACY_PCIE_SWITCH: u32 = 0x4c47_0250;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_LEGACY_PCIE_RESTORE: u32 = 0x4c47_0251;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -1809,6 +1813,69 @@ fn exec_legacy_mmio_ops(
     Ok(last_read)
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn negotiate_pascal_pcie_link(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+) -> Option<nv_rs_core::gpu::pcie_bif::PcieSpeed> {
+    use nv_rs_core::gpu::pcie_bif::{PcieBifState, PcieSpeed};
+    unsafe extern "C" {
+        fn nv_rs_pci_link_capabilities(
+            pci: *mut core::ffi::c_void,
+            endpoint: *mut u32,
+            upstream: *mut u32,
+        );
+    }
+    let req_raw = unsafe { nv_rs_force_pcie_gen() };
+    let requested = match req_raw {
+        0 => None,
+        1 => Some(PcieSpeed::Gen1),
+        2 => Some(PcieSpeed::Gen2),
+        _ => Some(PcieSpeed::Gen3),
+    };
+    let (mut endpoint_cap, mut upstream_cap) = (0u32, 0u32);
+    // Read PCI capabilities before locking register I/O (pci_link_capabilities takes p->access).
+    unsafe { nv_rs_pci_link_capabilities(pci, &mut endpoint_cap, &mut upstream_cap) };
+    let mut guard = unsafe { lease.lock_register_io() }.ok()?;
+    let bif = PcieBifState::new(PcieSpeed::Gen3);
+    match bif.negotiate_xp_link_speed(&mut guard, requested, endpoint_cap, upstream_cap, |us| unsafe {
+        nv_rs_os_busy_us(us);
+    }) {
+        Ok(out) => {
+            let packed =
+                ((out.before as u32) << 16) | ((out.after as u32) << 8) | u32::from(out.width);
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_SWITCH, packed) };
+            out.changed.then_some(out.before)
+        }
+        Err(status) => {
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_SWITCH, 0x8000_0000 | status.0) };
+            None
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn restore_pascal_pcie_link(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    saved: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+) {
+    use nv_rs_core::gpu::pcie_bif::{PcieBifState, PcieSpeed};
+    let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
+        return;
+    };
+    let bif = PcieBifState::new(PcieSpeed::Gen3);
+    let note = match bif.switch_xp_link_speed(&mut guard, saved, |us| unsafe {
+        nv_rs_os_busy_us(us);
+    }) {
+        Ok(out) => ((out.before as u32) << 16) | ((out.after as u32) << 8) | u32::from(out.width),
+        Err(status) => 0x8000_0000 | status.0,
+    };
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_RESTORE, note) };
+}
+
 /// Live pre-GSP bring-up for Maxwell (`GM107`–`GM206`) and Pascal (`GP100`–`GP108`),
 /// wired directly to `nv_rs_core::gpu::legacy_hal::{chip, mmu_v1, mmu_v2_pascal, pre_gsp_boot, fifo}`.
 ///
@@ -1891,7 +1958,8 @@ fn boot_maxwell_pascal_pre_gsp(
         }
         let graphics = unsafe { crate::gp107_gr::NonContextInit::request(pci, true)? };
         firmware.run_runtime(lease, shadow, fb_bytes, &graphics, automatic_board.as_ref(), |resources, clock| {
-            unsafe {
+            let saved_pcie = negotiate_pascal_pcie_link(lease, pci);
+            let run_result: Result<(), i32> = (|| unsafe {
                 let _api = ApiGuard::acquire();
                 crate::rmapi_node::activate_legacy_runtime(
                     pci, profile, resources.template_bytes, fb_bytes, Some(resources),
@@ -1903,8 +1971,12 @@ fn boot_maxwell_pascal_pre_gsp(
                     nv_rs_runtime_park(pci);
                 }
                 crate::rmapi_node::deactivate_runtime(pci);
+                Ok(())
+            })();
+            if let Some(saved) = saved_pcie {
+                restore_pascal_pcie_link(lease, pci, saved);
             }
-            Ok(())
+            run_result
         })?;
         unsafe { nv_rs_bringup_note(pci, 0x4c47_0035, 1) };
         return Ok(());

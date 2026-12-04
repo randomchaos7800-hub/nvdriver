@@ -241,7 +241,7 @@ u32 nv_rs_v100_p0_volt_uv(void) {
 }
 static unsigned int force_pcie_gen = 0;
 module_param(force_pcie_gen, uint, 0644);
-MODULE_PARM_DESC(force_pcie_gen, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s for CMP/P10x/legacy hosts, #168)");
+MODULE_PARM_DESC(force_pcie_gen, "PCIe link-speed override (0=auto max on Pascal runtime / untouched elsewhere, 1=Gen1 2.5GT/s, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s, #168)");
 u32 nv_rs_force_pcie_gen(void) { return READ_ONCE(force_pcie_gen); }
 static bool idle_pstate = false;
 module_param(idle_pstate, bool, 0644);
