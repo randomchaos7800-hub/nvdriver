@@ -1035,6 +1035,15 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     bool worker_stopped = true;
     dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
+    if (nv_rs_gpu_owner_is_gp107(owner) && state != pci_channel_io_normal) {
+        bool permanent = state == pci_channel_io_perm_failure;
+
+        /* Join the software worker without touching frozen BARs or config space. */
+        nv_rs_gpu_owner_set_aer_recovering(owner, true);
+        worker_stopped = nv_rs_gpu_owner_stop_frozen_runtime(owner, permanent);
+        return worker_stopped && !permanent ? PCI_ERS_RESULT_NEED_RESET
+                                            : PCI_ERS_RESULT_DISCONNECT;
+    }
     /* Contain DMA immediately before waiting on the runtime worker, bound the
      * wait so PCIe AER receives the recovery decision promptly, and reassert
      * Bus Master clear afterward in case an in-flight bring-up re-enabled it. */
@@ -1079,8 +1088,14 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
     u32 quarantine_state;
 
-    if (nv_rs_gpu_owner_runtime_lost(owner))
+    if (nv_rs_gpu_owner_runtime_lost(owner) ||
+        !nv_rs_gpu_owner_gp107_runtime_retired(owner)) {
+        /* A link or slot reset does not prove that the quarantined PMU
+         * and channel state has been reset. Keep its backing pinned. */
+        nv_rs_gpu_owner_stop_frozen_runtime(owner, true);
+        pci_clear_master(pdev);
         return PCI_ERS_RESULT_DISCONNECT;
+    }
     /* An admitted diagnostic open can still be on its way to reserving a boot slot. */
     if (!owner || !nv_rs_gpu_owner_wait_diagnostic_open(owner, 10000)) {
         pci_clear_master(pdev);
