@@ -60,6 +60,7 @@ unsafe extern "C" {
     fn nv_rs_pci_upstream_max_gen(pci: *mut core::ffi::c_void) -> u32;
     fn nv_rs_pci_upstream_get_target_gen(pci: *mut core::ffi::c_void) -> u32;
     fn nv_rs_pci_upstream_set_target_gen(pci: *mut core::ffi::c_void, target_gen: u32) -> i32;
+    fn nv_rs_gp102_cold_post() -> bool;
     fn nv_rs_gp10x_mclk_p0() -> u32;
     fn nv_rs_gp10x_mclk_p0_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_gp10x_fan_pmu() -> u32;
@@ -2544,6 +2545,11 @@ fn try_gp107_signed_runtime(
     }
     let (fb_bytes, debug) = {
         let mut guard = unsafe { lease.lock_register_io()? };
+        if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102
+            && unsafe { nv_rs_gp102_cold_post() }
+        {
+            crate::gp102_devinit::post_if_cold(&mut guard)?;
+        }
         if profile.id != nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107 {
             let post = guard.read(nv_rs_core::gpu::legacy_hal::pre_gsp_boot::NV_PTOP_SCRATCH0)?;
             if !nv_rs_core::gpu::legacy_hal::pre_gsp_boot::is_pascal_devinit_completed(post) {
@@ -2636,6 +2642,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 
     let mut guard = unsafe { lease.lock_register_io() }?;
+
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime
+        && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102
+        && unsafe { nv_rs_gp102_cold_post() }
+    {
+        crate::gp102_devinit::post_if_cold(&mut guard)?;
+    }
 
 
     if profile.id.is_pascal() && profile.id != nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107 {
