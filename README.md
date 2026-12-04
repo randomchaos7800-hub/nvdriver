@@ -168,7 +168,7 @@ Key module parameters:
 - `live_pci_irq=1` *(default)*: Enables storm-guarded hardware MSI-X/PCI IRQ handling across PFIFO, PGRAPH, PMU, THERM, and HUB/MMU (`0` to disable).
 - `enable_resizable_bar=1` *(default)*: Expands BAR1 to the largest supported ReBAR aperture automatically.
 - `force_p2p=0x11` *(default)*: Enables PCIe P2P Read+Write (`0x211` adds PCIe P2P Atomics).
-- `force_pcie_gen=0` *(runtime-writable `0644`; plus `force_pcie_gen_map`)*: PCIe link-speed policy (`0`=auto-negotiate up to hardware & BIOS caps on Pascal / untouched elsewhere, `1`=pin Gen1 (including Volta), `2`–`4`=explicit Gen2–Gen4 override clamped to endpoint, XP, and upstream bridge `LNKCAP`). A matching `force_pcie_gen_map` entry of `0` (for example, `0000:01:00.0=0`) leaves that device’s link untouched, including on Pascal; an absent entry uses the global policy. Automatic retraining is skipped if an upstream bridge exists but its capability or target speed cannot be read.
+- `force_pcie_gen=0` *(runtime-writable `0644`; plus `force_pcie_gen_map`)*: PCIe link-speed policy (`0`=auto-negotiate up to hardware & BIOS caps on Pascal / untouched elsewhere, `1`=pin Gen1 (including Volta), `2`–`4`=explicit Gen2–Gen4 override clamped to endpoint, XP, and upstream bridge `LNKCAP`). A matching `force_pcie_gen_map` entry of `0` (for example, `0000:01:00.0=0`) leaves that device’s link untouched, including on Pascal; an absent entry uses the global policy. Automatic retraining is skipped if an upstream bridge exists but its capability or target speed cannot be read. Explicit requests above Gen1 also require a known bridge ceiling. If automatic training fails but baseline recovery succeeds, Pascal initialization continues at the baseline speed.
 - `vram_limit_mb=0` *(opt-in)*: Caps exposed VRAM size in MiB (useful for testing or isolating bad memory regions).
 - `idle_pstate=0` *(opt-in, runtime-writable `0644`; plus `idle_pstate_delay_s=5`, `idle_pstate_gpc_khz=0`)*: Activity-wake idle clock governor.
 - `hwmon_poll_ms` *(runtime-writable `0644`)*: Cache TTL in ms for on-demand GSP-RM `hwmon` telemetry polling.
@@ -177,6 +177,8 @@ Key module parameters:
 - `ga10x_gsp=1` *(default)*: Boots Turing through Blackwell (`TU10x`/`TU11x`, `GA100`/`GA10x`, `AD10x`, `GH100`, `GB10x`/`GB20x`) on GSP-RM `580.178.04` through `ga10x_gsp.rs` regardless of `gsp_abi`; with `driver_version=580.196.07`, TU102/TU116 and GA102-class GPUs boot GSP-RM `580.196.07` instead. Set `0` to use `gsp_bringup`.
 - `ga10x_events=1` *(default)*: Delivers RM events from GR and copy-engine non-stall interrupts on GA10x and GV100 so blocking-sync waits wake right away instead of hitting `libcuda`'s 100 ms fallback timer.
 - `system_memory_pool_retain_mb=0` *(default)*: Trims cached system-memory pages on client close so `MemAvailable` stays accurate.
+
+Runtime stop attempts to restore the saved XP link policy; a failed or timed-out restore is logged, and suspend proceeds with the recovery record retained for retry on the same device registration. Removal/unbind retires that record so it cannot be replayed onto replacement hardware.
 
 ### Bare-Metal Setup (GV100 / Pre-GSP)
 1. **Extract signed GV100 firmware** from your installed stock `580.178.04` package (auto-detects `/usr/src/nvidia-srv-580.178.04/` and `/usr/src/nvidia-580.178.04/`):
