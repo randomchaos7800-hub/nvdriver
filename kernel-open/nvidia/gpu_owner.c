@@ -67,6 +67,7 @@ struct nv_rs_gpu_owner {
     bool runtime_parked;
     bool runtime_stop_req;
     bool runtime_stopping;
+    int runtime_exit_error;
     bool runtime_draining;
     bool runtime_lost;
     bool runtime_abandon;
@@ -477,7 +478,7 @@ u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci)
         pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap) != 0)
         return ~0U;
     gen = lnkcap & PCI_EXP_LNKCAP_SLS;
-    return gen >= 1 && gen <= 5 ? gen : ~0U;
+    return gen >= 1 && gen <= 6 ? gen : ~0U;
 }
 u32 nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci)
 {
@@ -495,7 +496,7 @@ u32 nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci)
         pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
         return ~0U;
     gen = lnkctl2 & PCI_EXP_LNKCTL2_TLS;
-    return gen >= 1 && gen <= 5 ? gen : ~0U;
+    return gen >= 1 && gen <= 6 ? gen : ~0U;
 }
 int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
 {
@@ -504,7 +505,7 @@ int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
     u32 lnkcap = 0, max_gen;
     u16 lnkctl2 = 0, readback = 0;
     int ret;
-    if (!device || target_gen < 1 || target_gen > 5)
+    if (!device || target_gen < 1 || target_gen > 6)
         return -EINVAL;
     pdev = to_pci_dev(device);
     bridge = pci_upstream_bridge(pdev);
@@ -513,7 +514,7 @@ int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
     if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap) != 0)
         return -EIO;
     max_gen = lnkcap & PCI_EXP_LNKCAP_SLS;
-    if (max_gen == 0 || max_gen > 5 || target_gen > max_gen)
+    if (max_gen == 0 || max_gen > 6 || target_gen > max_gen)
         return -EINVAL;
     if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
         return -EIO;
@@ -726,6 +727,7 @@ static int runtime_kthread_fn(void *data)
             break;
         }
     }
+    WRITE_ONCE(owner->runtime_exit_error, err);
     mutex_unlock(&runtime_owner_lock);
     complete_all(&owner->runtime_stopped);
     return err;
@@ -1142,6 +1144,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     owner->runtime_hshub_req = false;
     owner->runtime_hshub_rc = 0;
     owner->runtime_error = 0;
+    owner->runtime_exit_error = 0;
     mutex_lock(&runtime_owner_lock);
     for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
         if (nv_rs_runtime_owners[i] == owner) {
@@ -1270,6 +1273,10 @@ static int stop_runtime_locked(struct nv_rs_gpu_owner *owner, unsigned long dead
             return -ETIMEDOUT;
         }
     }
+    if (READ_ONCE(owner->runtime_exit_error))
+        dev_warn(nv_rs_pci_device(owner->pci),
+                 "nvidia_rs: runtime worker stopped with teardown error %d; link recovery may remain pending\n",
+                 READ_ONCE(owner->runtime_exit_error));
     {
         int krc = kthread_stop(task);
         put_task_struct(task);
@@ -1835,6 +1842,7 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
      * by a running sequence may be held here. Hardware quiescence is a separate
      * prerequisite, not a consequence of this process-context mutex. */
     wait_operation(owner);
+    nv_rs_retire_link_recovery(owner->key.generation);
     if (!quarantined) {
         int hbm_rc = nv_rs_gpu_retry_gp100_hbm_restore(owner->gpu);
         int p0_rc = nv_rs_gpu_retry_gv100_p0_restore(owner->gpu);
