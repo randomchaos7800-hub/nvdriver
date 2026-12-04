@@ -1789,6 +1789,7 @@ const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
 const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
+const NOTE_LEGACY_UNPOSTED: u32 = 0x4c47_0009;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -2543,6 +2544,13 @@ fn try_gp107_signed_runtime(
     }
     let (fb_bytes, debug) = {
         let mut guard = unsafe { lease.lock_register_io()? };
+        if profile.id != nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107 {
+            let post = guard.read(nv_rs_core::gpu::legacy_hal::pre_gsp_boot::NV_PTOP_SCRATCH0)?;
+            if !nv_rs_core::gpu::legacy_hal::pre_gsp_boot::is_pascal_devinit_completed(post) {
+                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_UNPOSTED, post) };
+                return Err(-6);
+            }
+        }
         (
             nv_rs_core::mmu::vram::read_usable_bytes(|reg| guard.read(reg))?,
             guard.read(0x8_7408)? & 0x0010_0000 != 0,
@@ -2628,6 +2636,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 
     let mut guard = unsafe { lease.lock_register_io() }?;
+
+
+    if profile.id.is_pascal() && profile.id != nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107 {
+        let post = guard.read(pre_gsp_boot::NV_PTOP_SCRATCH0)?;
+        if !pre_gsp_boot::is_pascal_devinit_completed(post) {
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_UNPOSTED, post) };
+            return Err(-6);
+        }
+    }
+
 
     // 0. 3-tier VRAM sizing (`_nv005925rm`: Maxwell `0x10f20c`, Pascal `0x100ce0` bitfield),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
