@@ -1646,6 +1646,65 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
     )
 }
 
+/// Applies the pre-GSP (Kepler/Maxwell/Pascal/Volta XP-block) PCIe link-speed negotiation
+/// or opt-in `#168` override via `NV_XP_PL_LINK_CONFIG_0` (`0x8c040`), logging the outcome
+/// via `NOTE_LEGACY_PCIE_SWITCH` and returning the saved prior state whenever the link speed
+/// actually changed so teardown can restore it.
+#[inline(never)]
+fn apply_xp_pcie_gen_override<R: nv_rs_core::gpu::registers::RegisterIo>(
+    pci: *mut core::ffi::c_void,
+    io: &mut R,
+    device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    auto_max: bool,
+) -> Option<nv_rs_core::gpu::pcie_bif::XpLinkSwitchOutcome> {
+    let req_gen = effective_force_pcie_gen(pci);
+    let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
+    match nv_rs_core::gpu::pcie_bif::apply_xp_pcie_gen_override_with_upstream(
+        req_gen,
+        auto_max,
+        device_max,
+        upstream_raw,
+        || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
+        |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
+        io,
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    ) {
+        Ok(Some(out)) => {
+            let packed =
+                ((out.before as u32) << 16) | ((out.after as u32) << 8) | u32::from(out.width);
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_SWITCH, packed) };
+            out.changed.then_some(out)
+        }
+        Ok(None) => None,
+        Err(status) => {
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_SWITCH, 0x8000_0000 | status.0) };
+            None
+        }
+    }
+}
+
+/// Restores a previously changed pre-GSP XP PCIe link speed and any saved upstream bridge
+/// `LNKCTL2.TLS`, logging the outcome via `NOTE_LEGACY_PCIE_RESTORE`.
+#[inline(never)]
+fn restore_xp_pcie_link<R: nv_rs_core::gpu::registers::RegisterIo>(
+    pci: *mut core::ffi::c_void,
+    io: &mut R,
+    device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    saved: nv_rs_core::gpu::pcie_bif::XpLinkSwitchOutcome,
+) {
+    let note = match nv_rs_core::gpu::pcie_bif::restore_xp_pcie_link_with_upstream(
+        saved,
+        device_max,
+        |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
+        io,
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    ) {
+        Ok(out) => ((out.before as u32) << 16) | ((out.after as u32) << 8) | u32::from(out.width),
+        Err(status) => 0x8000_0000 | status.0,
+    };
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_RESTORE, note) };
+}
+
 #[inline(never)]
 fn run_first_open_stages(
     lease: &GpuLease,
@@ -1658,18 +1717,22 @@ fn run_first_open_stages(
     }
     // Opt-in PCIe link-speed override for Volta / CMP 100-210 & legacy hosts (#168).
     #[cfg(not(nv_rs_edu_guest))]
-    if level >= 1 {
+    let saved_pcie = if level >= 1 {
         let pci = lease.pci_token();
         if effective_force_pcie_gen(pci) >= 2 {
             let mut guard = unsafe { lease.lock_register_io() }?;
-            let _ = apply_opt_in_pcie_gen_override(
+            apply_xp_pcie_gen_override(
                 pci,
                 &mut guard,
                 nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
-                |us| unsafe { nv_rs_os_busy_us(us) },
-            );
+                false,
+            )
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
     // Level 5+ needs the firmware container. Request it while the register lock
     // is not held (`request_firmware` may sleep).
     let firmware = if level >= 5 {
@@ -1690,7 +1753,19 @@ fn run_first_open_stages(
             load_outcome = Some(stage::load(&mut stages, 0));
         }
     }
-    stages.finish_result(pre_init_outcome, init_outcome, load_outcome)
+    let result = stages.finish_result(pre_init_outcome, init_outcome, load_outcome);
+    #[cfg(not(nv_rs_edu_guest))]
+    if let Some(saved) = saved_pcie {
+        if let Ok(mut guard) = unsafe { lease.lock_register_io() } {
+            restore_xp_pcie_link(
+                lease.pci_token(),
+                &mut guard,
+                nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+                saved,
+            );
+        }
+    }
+    result
 }
 
 /// Note codes for Maxwell (`GM107`–`GM206`) & Pascal (`GP100`–`GP108`) pre-GSP bring-up.
@@ -1702,6 +1777,8 @@ const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
 const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
+const NOTE_LEGACY_PCIE_SWITCH: u32 = 0x4c47_0250;
+const NOTE_LEGACY_PCIE_RESTORE: u32 = 0x4c47_0251;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -2309,13 +2386,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let raw_vram_bytes = probed_vram_bytes.unwrap_or(16 * 1024 * 1024 * 1024);
     let vram_bytes =
         nv_rs_core::mmu::vram::clamp_vram_bytes(raw_vram_bytes, effective_vram_limit_mb(pci));
-    // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
-    let _ = apply_opt_in_pcie_gen_override(
-        pci,
-        &mut guard,
-        nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
-        |us| unsafe { nv_rs_os_busy_us(us) },
-    );
     // Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (default 0=stock, #1 #170).
     // Any pending baseline from an earlier failed restore or unverified tune lives in `KernelGpu`
     // (outliving this call) and MUST be restored before any new tuning or ACR/FECS bring-up.
@@ -2373,6 +2443,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
         }
     }
+
+    // PCIe XP link-speed negotiation (auto max cap on Pascal; opt-in via force_pcie_gen /
+    // force_pcie_gen_map on Maxwell, #168). Placed after HBM/GDDR5X early-return guards so
+    // any transition is restored on every exit path.
+    let saved_pcie = apply_xp_pcie_gen_override(
+        pci,
+        &mut guard,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+        profile.id.is_pascal(),
+    );
 
     let init_res: Result<u64, i32> = (|| {
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
@@ -2446,6 +2526,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let main_ctx_size = match init_res {
         Ok(sz) => sz,
         Err(err) => {
+            if let Some(saved) = saved_pcie {
+                restore_xp_pcie_link(
+                    pci,
+                    &mut guard,
+                    nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+                    saved,
+                );
+            }
             if let Some(base) = lease.gp100_hbm_baseline() {
                 if restore_gp100_hbm_baseline(pci, &mut guard, base) {
                     lease.clear_gp100_hbm_baseline();
@@ -2475,13 +2563,25 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
             // it this thread exits holding the lock and the next remove deadlocks.
             let _api = ApiGuard::acquire();
-            crate::rmapi_node::activate_legacy_runtime(
+            if let Err(err) = crate::rmapi_node::activate_legacy_runtime(
                 pci,
                 profile,
                 main_ctx_size,
                 vram_bytes,
                 probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024,
-            )?;
+            ) {
+                if let Some(saved) = saved_pcie {
+                    if let Ok(mut g) = lease.lock_register_io() {
+                        restore_xp_pcie_link(
+                            pci,
+                            &mut g,
+                            nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+                            saved,
+                        );
+                    }
+                }
+                return Err(err);
+            }
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
             loop {
@@ -2494,30 +2594,40 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
             }
             let mut restore_err: Option<i32> = None;
-            if profile.id.is_pascal() {
+            if profile.id.is_pascal() || saved_pcie.is_some() {
                 match lease.lock_register_io() {
                     Ok(mut g) => {
-                        if let Some(base) = lease.gp100_hbm_baseline() {
-                            if restore_gp100_hbm_baseline(pci, &mut g, base) {
-                                lease.clear_gp100_hbm_baseline();
-                            } else {
-                                restore_err = Some(-5);
-                            }
+                        if let Some(saved) = saved_pcie {
+                            restore_xp_pcie_link(
+                                pci,
+                                &mut g,
+                                nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+                                saved,
+                            );
                         }
-                        if let Some(snap) = load_retained_gddr5x_baseline(pci) {
-                            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut g, &snap)
-                                .is_ok()
-                            {
-                                clear_retained_gddr5x_baseline(pci);
-                            } else if restore_err.is_none() {
-                                restore_err = Some(-5);
+                        if profile.id.is_pascal() {
+                            if let Some(base) = lease.gp100_hbm_baseline() {
+                                if restore_gp100_hbm_baseline(pci, &mut g, base) {
+                                    lease.clear_gp100_hbm_baseline();
+                                } else {
+                                    restore_err = Some(-5);
+                                }
                             }
-                        }
-                        if let Ok(op) = mmu_v2_pascal::fault_intr_mmio(
-                            mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE,
-                            false,
-                        ) {
-                            let _ = exec_legacy_mmio_ops(&mut g, &[op]);
+                            if let Some(snap) = load_retained_gddr5x_baseline(pci) {
+                                if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut g, &snap)
+                                    .is_ok()
+                                {
+                                    clear_retained_gddr5x_baseline(pci);
+                                } else if restore_err.is_none() {
+                                    restore_err = Some(-5);
+                                }
+                            }
+                            if let Ok(op) = mmu_v2_pascal::fault_intr_mmio(
+                                mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE,
+                                false,
+                            ) {
+                                let _ = exec_legacy_mmio_ops(&mut g, &[op]);
+                            }
                         }
                     }
                     Err(err) => {
@@ -2542,9 +2652,17 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let mut restore_err: Option<i32> = None;
     let has_gp100_hbm = lease.gp100_hbm_baseline().is_some();
     let has_gddr5x = load_retained_gddr5x_baseline(pci).is_some();
-    if has_gp100_hbm || has_gddr5x {
+    if has_gp100_hbm || has_gddr5x || saved_pcie.is_some() {
         match unsafe { lease.lock_register_io() } {
             Ok(mut g) => {
+                if let Some(saved) = saved_pcie {
+                    restore_xp_pcie_link(
+                        pci,
+                        &mut g,
+                        nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+                        saved,
+                    );
+                }
                 if let Some(base) = lease.gp100_hbm_baseline() {
                     if restore_gp100_hbm_baseline(pci, &mut g, base) {
                         lease.clear_gp100_hbm_baseline();
