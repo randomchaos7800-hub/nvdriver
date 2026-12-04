@@ -2858,6 +2858,18 @@ fn try_gp107_signed_runtime_with_pcie(
     let _pcie_reservation = XpLinkReservation(pcie_slot);
     {
         let mut guard = unsafe { lease.lock_register_io()? };
+        if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102
+            && unsafe { nv_rs_gp102_cold_post() }
+        {
+            crate::gp102_devinit::post_if_cold(&mut guard)?;
+        }
+        if profile.id != nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107 {
+            let post = guard.read(nv_rs_core::gpu::legacy_hal::pre_gsp_boot::NV_PTOP_SCRATCH0)?;
+            if !nv_rs_core::gpu::legacy_hal::pre_gsp_boot::is_pascal_devinit_completed(post) {
+                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_UNPOSTED, post) };
+                return Err(-6);
+            }
+        }
         apply_xp_pcie_gen_override(pci, &mut guard, nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3, true, pcie_slot)?;
     }
     let result = try_gp107_signed_runtime(lease, profile);
@@ -2882,18 +2894,6 @@ fn try_gp107_signed_runtime(
     }
     let (fb_bytes, debug) = {
         let mut guard = unsafe { lease.lock_register_io()? };
-        if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102
-            && unsafe { nv_rs_gp102_cold_post() }
-        {
-            crate::gp102_devinit::post_if_cold(&mut guard)?;
-        }
-        if profile.id != nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107 {
-            let post = guard.read(nv_rs_core::gpu::legacy_hal::pre_gsp_boot::NV_PTOP_SCRATCH0)?;
-            if !nv_rs_core::gpu::legacy_hal::pre_gsp_boot::is_pascal_devinit_completed(post) {
-                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_UNPOSTED, post) };
-                return Err(-6);
-            }
-        }
         (
             nv_rs_core::mmu::vram::read_usable_bytes(|reg| guard.read(reg))?,
             guard.read(0x8_7408)? & 0x0010_0000 != 0,
