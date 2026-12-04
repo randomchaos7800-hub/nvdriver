@@ -592,9 +592,10 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     nv_rs_modeset_notify_suspend(gpu_id);
     lost = !diagnostic_locked || nv_rs_gpu_pm_verify_alive(gpu) != 0;
     nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
-    if (!(lost ? nv_rs_gpu_owner_gp107_runtime_retired(owner)
-               : (nv_rs_gpu_owner_runtime_stop(owner),
-                  nv_rs_gpu_owner_gp107_runtime_retired(owner)))) {
+    if (lost)
+        dev_warn(dev, "GPU appears lost during PM suspend\n");
+    if (!(lost ? nv_rs_gpu_owner_stop_lost_runtime(owner)
+               : nv_rs_gpu_owner_runtime_stop_for_remove(owner))) {
         nv_rs_gpu_pm_suspend_rollback(gpu);
         if (!lost)
             nv_rs_modeset_notify_resume(gpu_id);
@@ -607,7 +608,7 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     error = lost ? nv_rs_pm_suspend_lost(pdev, owner, gpu_id)
                  : nv_rs_pm_suspend_alive(pdev, owner, gpu_id);
 
-    if (error)
+    if (error && !nv_rs_gpu_owner_runtime_lost(owner))
         nv_rs_pm_do_resume(dev);
     if (diagnostic_locked)
         nv_rs_gpu_owner_unlock_diagnostic_open(owner);
@@ -709,6 +710,8 @@ static int nv_rs_pm_do_resume(struct device *dev)
     if (!owner)
         return 0;
     nv_rs_pm_flush_runtime_err_recovery(owner);
+    if (nv_rs_gpu_owner_runtime_lost(owner))
+        return -EIO;
     gpu = nv_rs_gpu_owner_state(owner);
     decision = nv_rs_gpu_pm_resume_begin(gpu, &flags, &gpu_id);
     if (decision < 0)
@@ -879,15 +882,14 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     if (decision == 1) {
         if (nv_rs_gpu_pm_verify_alive(gpu)) {
             nv_rs_rmapi_revoke_runtime_userd(gpu_id, true);
-            if (!nv_rs_gpu_owner_gp107_runtime_retired(owner)) {
+            if (!nv_rs_gpu_owner_stop_lost_runtime(owner)) {
                 nv_rs_gpu_pm_suspend_rollback(gpu);
                 nv_rs_gpu_owner_unlock_diagnostic_open(owner);
                 return -EIO;
             }
             error = nv_rs_pm_suspend_lost(pdev, owner, gpu_id);
         } else {
-            nv_rs_gpu_owner_runtime_stop(owner);
-            if (!nv_rs_gpu_owner_gp107_runtime_retired(owner)) {
+            if (!nv_rs_gpu_owner_runtime_stop_for_remove(owner)) {
                 nv_rs_gpu_pm_suspend_rollback(gpu);
                 nv_rs_gpu_owner_unlock_diagnostic_open(owner);
                 return -EIO;
@@ -915,6 +917,8 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
 
     if (!owner)
         return 0;
+    if (nv_rs_gpu_owner_runtime_lost(owner))
+        return -EIO;
     gpu_id = nv_rs_pdev_gpu_id(pdev);
     quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
     if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
@@ -1075,6 +1079,8 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
     u32 quarantine_state;
 
+    if (nv_rs_gpu_owner_runtime_lost(owner))
+        return PCI_ERS_RESULT_DISCONNECT;
     /* An admitted diagnostic open can still be on its way to reserving a boot slot. */
     if (!owner || !nv_rs_gpu_owner_wait_diagnostic_open(owner, 10000)) {
         pci_clear_master(pdev);

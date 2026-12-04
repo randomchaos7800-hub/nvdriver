@@ -2342,7 +2342,7 @@ pub extern "C" fn nv_rs_gp107_runtime_quarantined(_pci: *mut core::ffi::c_void) 
 fn park_legacy_runtime(
     pci: *mut core::ffi::c_void,
     mut clock: Option<&mut crate::gp107_firmware::RuntimeClockControl<'_, '_>>,
-) -> Option<i32> {
+) -> (bool, Option<i32>) {
     unsafe extern "C" {
         fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
         fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
@@ -2354,14 +2354,13 @@ fn park_legacy_runtime(
         fn nv_rs_runtime_get_clock_request(pci: *mut core::ffi::c_void, args: *mut u32) -> bool;
         fn nv_rs_runtime_complete_clock_request(pci: *mut core::ffi::c_void, status: u32);
     }
-    let mut park_err: Option<i32> = None;
     unsafe {
         if clock.is_some() {
             nv_rs_runtime_set_clock_available(pci, true);
         }
         loop {
             match nv_rs_runtime_park_wait(pci) {
-                0 => break,
+                0 => return (true, None),
                 1 => nv_rs_runtime_gr_reset_complete(pci, -95),
                 2 => {
                     if nv_rs_rmapi_node_trylock() != 0 {
@@ -2387,12 +2386,8 @@ fn park_legacy_runtime(
                     };
                     nv_rs_runtime_complete_clock_request(pci, status);
                 }
-                rc => {
-                    if rc < 0 {
-                        park_err = Some(rc);
-                    }
-                    break;
-                }
+                5 => return (false, None),
+                rc => return (true, (rc < 0).then_some(rc)),
             }
             if let Some(clock) = clock.as_deref_mut() {
                 // The node mutex also protects the PRAMIN window used by RM and UVM.
@@ -2407,7 +2402,6 @@ fn park_legacy_runtime(
             }
         }
     }
-    park_err
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2433,8 +2427,9 @@ fn serve_gp107_runtime(
             };
         }
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-        park_legacy_runtime(pci, clock);
-        crate::rmapi_node::deactivate_runtime_checked(pci).map_err(Gp107RuntimeError::Uncertain)
+        let (stopped, _) = park_legacy_runtime(pci, clock);
+        crate::rmapi_node::deactivate_runtime_checked(pci, !stopped)
+            .map_err(Gp107RuntimeError::Uncertain)
     }
 }
 
@@ -2832,7 +2827,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-            let park_err = park_legacy_runtime(pci, None);
+            let (_, park_err) = park_legacy_runtime(pci, None);
             let mut restore_err: Option<i32> = None;
             if profile.id.is_pascal() {
                 match lease.lock_register_io() {
