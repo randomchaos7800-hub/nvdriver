@@ -63,6 +63,12 @@ int nv_rs_pci_bar1_wc_write_sysmem_ptes(struct nv_rs_pci *pci, u64 rel_off, cons
                                         u64 flags, u32 count);
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
+/* Serializes BAR0 PRAMIN window (`0x1700` / `0x700000`) save/select/restore
+ * transactions across RM/UVM ioctls and the async runtime clock kthread.
+ * Lock order: outer locks (`nv_rs_rmapi_lock` or `owner->operation`) ->
+ * `pramin_lock` -> `pci->access`. */
+void nv_rs_pci_pramin_lock(struct nv_rs_pci *pci);
+void nv_rs_pci_pramin_unlock(struct nv_rs_pci *pci);
 int nv_rs_pci_bar0_fill32(struct nv_rs_pci *pci, u64 offset, u32 value, u32 count);
 int nv_rs_pci_bar0_write_vram_ptes(struct nv_rs_pci *pci, u64 offset, u64 phys_start,
                                    u64 step_bytes, u64 flags, u32 count);
