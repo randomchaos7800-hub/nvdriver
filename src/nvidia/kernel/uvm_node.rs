@@ -39,6 +39,13 @@ unsafe extern "C" {
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
     fn nv_rs_uvm_kvfree(ptr: *mut c_void);
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_page_dma_batch(
+        gpu_id: u32,
+        token: u64,
+        start_page: u64,
+        count: u64,
+        dmas_out: *mut u64,
+    ) -> u32;
 }
 
 const MAX_RANGES: usize = FILE_RANGES;
@@ -1143,14 +1150,38 @@ impl Backend for KernelUvmBackend {
         }
         let start_page = offset / PAGE_4K;
         let gpu_id = tree.gpu_id;
+        let pages_n = length / PAGE_4K;
+        let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
         let result = map_external_host_pages(
             length,
             |page| {
-                let mut dma = 0;
-                let rc = unsafe {
-                    nv_rs_rmapi_os_page_dma(gpu_id, token_or_vram, start_page + page, &mut dma)
-                };
-                (rc == 0).then_some(dma)
+                // The single-page lookup creates the whole-allocation scatterlist mapping.
+                if page == 0 {
+                    let mut first = 0;
+                    if unsafe {
+                        nv_rs_rmapi_os_page_dma(gpu_id, token_or_vram, start_page, &mut first)
+                    } != 0
+                    {
+                        return None;
+                    }
+                }
+                let ptr = batch.as_mut_ptr().cast::<u64>();
+                if page % 64 == 0 {
+                    let n = (pages_n - page).min(64);
+                    if unsafe {
+                        nv_rs_rmapi_os_page_dma_batch(
+                            gpu_id,
+                            token_or_vram,
+                            start_page + page,
+                            n,
+                            ptr,
+                        )
+                    } != 0
+                    {
+                        return None;
+                    }
+                }
+                Some(unsafe { ptr.add((page % 64) as usize).read() })
             },
             |bytes, dma| tree.map_page_4k_kind(base + bytes, dma, false, prot, cached, kind),
         );
