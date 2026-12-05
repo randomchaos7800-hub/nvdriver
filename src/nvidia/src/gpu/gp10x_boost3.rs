@@ -772,6 +772,38 @@ pub const fn resolve_effective_power_cap_mw(
     }
 }
 
+/// Runtime clock-path board profile for GP102.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gp102RuntimeClockProfile {
+    /// GTX 1080 Ti (`10de:1b06`): admitted whenever `gp107_pmu_runtime_clock_control` is on.
+    Gtx1080Ti,
+    /// Tesla P40 (`10de:1b38`): admitted as a separate profile only when `gp10x_boost3` opts in.
+    TeslaP40,
+}
+
+/// Decide whether a GP102 PCI vendor/device ID is admitted to `prepare_runtime_clock`.
+/// GTX 1080 Ti keeps existing default behavior; Tesla P40 defaults off until opted in via
+/// `gp10x_boost3` (or `gp10x_boost3_map`). Unlisted GP102 boards are always refused.
+pub const fn gp102_runtime_clock_profile(
+    pci_id: u32,
+    boost3_mode: Boost3Mode,
+) -> Option<Gp102RuntimeClockProfile> {
+    match pci_id {
+        PCI_ID_GTX_1080_TI => Some(Gp102RuntimeClockProfile::Gtx1080Ti),
+        PCI_ID_TESLA_P40 if matches!(boost3_mode, Boost3Mode::Enable) => {
+            Some(Gp102RuntimeClockProfile::TeslaP40)
+        }
+        _ => None,
+    }
+}
+
+/// Scope check for GP102 live hwmon telemetry (NAFLL clocks, VID, INA3221 power).
+/// GTX 1080 Ti is always in scope; Tesla P40 joins only when `gp10x_boost3` opts in.
+pub const fn gp102_telemetry_in_scope(boot0: u32, pci_id: u32, boost3_mode: Boost3Mode) -> bool {
+    gp102_boost3_in_scope(boot0, pci_id)
+        && gp102_runtime_clock_profile(pci_id, boost3_mode).is_some()
+}
+
 /// Scope check for GP102 boards with a Boost 3.0 profile (`arch == 0x130 && impl == 0x2`).
 pub const fn gp102_boost3_in_scope(boot0: u32, pci_id: u32) -> bool {
     boost3_board_profile(boot0, pci_id).is_some()
@@ -3870,5 +3902,54 @@ mod tests {
             assert_eq!(out.latched, expected_latched);
         }
         assert!(gov.is_latched());
+    }
+
+    #[test]
+    fn p40_runtime_clock_and_telemetry_admission_defaults_off_until_boost3_opt_in() {
+        // GTX 1080 Ti is unchanged: admitted regardless of boost3 opt-in.
+        assert_eq!(
+            gp102_runtime_clock_profile(PCI_ID_GTX_1080_TI, Boost3Mode::Off),
+            Some(Gp102RuntimeClockProfile::Gtx1080Ti)
+        );
+        assert_eq!(
+            gp102_runtime_clock_profile(PCI_ID_GTX_1080_TI, Boost3Mode::Enable),
+            Some(Gp102RuntimeClockProfile::Gtx1080Ti)
+        );
+        assert!(gp102_telemetry_in_scope(
+            0x1320_00a1,
+            PCI_ID_GTX_1080_TI,
+            Boost3Mode::Off
+        ));
+
+        // Tesla P40 defaults off until gp10x_boost3 opts in.
+        assert_eq!(
+            gp102_runtime_clock_profile(PCI_ID_TESLA_P40, Boost3Mode::Off),
+            None
+        );
+        assert!(!gp102_telemetry_in_scope(
+            0x1320_00a1,
+            PCI_ID_TESLA_P40,
+            Boost3Mode::Off
+        ));
+        assert_eq!(
+            gp102_runtime_clock_profile(PCI_ID_TESLA_P40, Boost3Mode::Enable),
+            Some(Gp102RuntimeClockProfile::TeslaP40)
+        );
+        assert!(gp102_telemetry_in_scope(
+            0x1320_00a1,
+            PCI_ID_TESLA_P40,
+            Boost3Mode::Enable
+        ));
+        // Wrong chip arch still refused even with opt-in.
+        assert!(!gp102_telemetry_in_scope(
+            0x1370_00a1,
+            PCI_ID_TESLA_P40,
+            Boost3Mode::Enable
+        ));
+        // Unlisted GP102 PCI IDs are always refused.
+        assert_eq!(
+            gp102_runtime_clock_profile(0x1b00_10de, Boost3Mode::Enable),
+            None
+        );
     }
 }

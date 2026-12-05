@@ -2096,7 +2096,17 @@ pub(crate) fn prepare_runtime_clock(
     let mut guard = unsafe { lease.lock_register_io()? };
     let pci = guard.pci_token();
     let gp102 = chip == ChipId::Gp102;
-    if gp102 && guard.read(0x0008_8000)? != 0x1b06_10de { return Err(-95); }
+    if gp102 {
+        let pci_id = guard.read(0x0008_8000)?;
+        let boost3_mode = nv_rs_core::gpu::gp10x_boost3::Boost3Mode::from_param(
+            crate::adapter_start::effective_gp10x_boost3(pci),
+        );
+        if nv_rs_core::gpu::gp10x_boost3::gp102_runtime_clock_profile(pci_id, boost3_mode)
+            .is_none()
+        {
+            return Err(-95);
+        }
+    }
     let fuses = pmu::read_vin_fuses(&mut guard, gp102)?;
     let debug = guard.read(PMU + 0xc08)? & (1 << 20) != 0;
     let registers = PmuFirmwareRegisters {
