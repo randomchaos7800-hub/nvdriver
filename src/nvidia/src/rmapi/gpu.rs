@@ -3053,34 +3053,34 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
         return status::INVALID_PARAM_STRUCT;
     }
     let flags = get(params, 0);
-    let name: &[u8] = match gpu.pci_device_id >> 16 {
-        0x1db5 => b"Tesla V100-SXM2-32GB",
-        0x1db1 => b"Tesla V100-SXM2-16GB",
-        0x1db4 => b"Tesla V100-PCIE-16GB",
-        0x1db6 => b"Tesla V100-PCIE-32GB",
-        0x1db8 => b"Tesla V100-SXM3-32GB",
-        0x1d81 => b"NVIDIA TITAN V",
-        0x1dba => b"Quadro GV100",
-        0x1b38 => b"Tesla P40",
-        0x1b06 => b"NVIDIA GeForce GTX 1080 Ti",
-        _ => {
-            let arch = (gpu.boot0 >> 20) & 0x1ff;
-            match arch {
-                0x110..=0x11f => b"NVIDIA Maxwell GM10x",
-                0x120..=0x12f => b"NVIDIA Maxwell GM20x",
-                0x130 => b"Tesla P100",
-                0x131..=0x13f => b"NVIDIA Pascal GP10x",
-                0x140..=0x14f => b"Tesla V100",
-                0x15b => b"NVIDIA Jetson AGX Xavier (GV11B)",
-                0x150..=0x15f => b"NVIDIA Volta Integrated GPU",
-                0x160..=0x16f => b"NVIDIA Turing GPU",
-                0x170 => b"NVIDIA A100",
-                0x171..=0x17f => b"NVIDIA Ampere GA10x",
-                0x190..=0x19f => b"NVIDIA Ada Lovelace AD10x",
-                0x180..=0x18f => b"NVIDIA H100",
-                0x1a0..=0x1bf => b"NVIDIA Blackwell GPU",
-                _ => b"Tesla V100",
-            }
+    let vendor = (gpu.pci_device_id & 0xffff) as u16;
+    let device = (gpu.pci_device_id >> 16) as u16;
+    let subvendor = (gpu.pci_subsystem_id & 0xffff) as u16;
+    let subdevice = (gpu.pci_subsystem_id >> 16) as u16;
+    let product_name = if device != 0 && (vendor == 0x10de || vendor == 0) {
+        crate::hardware::product(device, subvendor, subdevice).map(|p| p.name.as_bytes())
+    } else {
+        None
+    };
+    let name: &[u8] = if let Some(name) = product_name {
+        name
+    } else {
+        let arch = (gpu.boot0 >> 20) & 0x1ff;
+        match arch {
+            0x110..=0x11f => b"NVIDIA Maxwell GM10x",
+            0x120..=0x12f => b"NVIDIA Maxwell GM20x",
+            0x130 => b"Tesla P100",
+            0x131..=0x13f => b"NVIDIA Pascal GP10x",
+            0x140..=0x14f => b"Tesla V100",
+            0x15b => b"NVIDIA Jetson AGX Xavier (GV11B)",
+            0x150..=0x15f => b"NVIDIA Volta Integrated GPU",
+            0x160..=0x16f => b"NVIDIA Turing GPU",
+            0x170 => b"NVIDIA A100",
+            0x171..=0x17f => b"NVIDIA Ampere GA10x",
+            0x190..=0x19f => b"NVIDIA Ada Lovelace AD10x",
+            0x180..=0x18f => b"NVIDIA H100",
+            0x1a0..=0x1bf => b"NVIDIA Blackwell GPU",
+            _ => b"Tesla V100",
         }
     };
     let str_bytes = params.len() - 4;

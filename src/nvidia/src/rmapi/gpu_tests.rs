@@ -8165,12 +8165,84 @@ fn tesla_p40_name_strings_match_stock() {
     assert_eq!(gpu_short_name_string(&p40, &mut short), status::OK);
     assert_eq!(&short[..10], b"GP102GL-A\0");
 
-    // A GP102 board without a recorded entry (TITAN Xp) keeps the generic strings.
-    let other = GpuFacts::new(0x1320_00a1, 0x1b02_10de, 0, 0xa1);
-    assert_eq!(gpu_name_string(&other, &mut name), status::OK);
+    // TITAN Xp (0x1b02) resolves its stock product-table name; an unlisted GP102 ID
+    // falls back to the generic Pascal string while keeping the GP10x short name.
+    let titan_xp = GpuFacts::new(0x1320_00a1, 0x1b02_10de, 0, 0xa1);
+    assert_eq!(gpu_name_string(&titan_xp, &mut name), status::OK);
+    assert_eq!(&name[4..20], b"NVIDIA TITAN Xp\0");
+
+    let unlisted = GpuFacts::new(0x1320_00a1, 0x1bff_10de, 0, 0xa1);
+    assert_eq!(gpu_name_string(&unlisted, &mut name), status::OK);
     assert_eq!(&name[4..24], b"NVIDIA Pascal GP10x\0");
-    assert_eq!(gpu_short_name_string(&other, &mut short), status::OK);
+    assert_eq!(gpu_short_name_string(&unlisted, &mut short), status::OK);
     assert_eq!(&short[..6], b"GP10x\0");
+}
+
+/// Product-table name resolution covers Ada (RTX 4070 Ti SUPER 0x2705, #533),
+/// CMP unlock SKUs (CMP 100-210 0x1df4, #399), subsystem-specific SKUs,
+/// UTF-16LE output (`flags == 1`), and architecture fallback for unlisted IDs.
+#[test]
+fn product_table_gpu_name_strings_resolve_stock_and_subsystem_names() {
+    use crate::rmapi::gpu::gpu_name_string;
+
+    let cases: &[(u32, u32, u32, &[u8])] = &[
+        // Ada Lovelace AD103: GeForce RTX 4070 Ti SUPER (#533)
+        (
+            0x1930_00a1,
+            0x2705_10de,
+            0,
+            b"NVIDIA GeForce RTX 4070 Ti SUPER",
+        ),
+        // Ada Lovelace AD102: GeForce RTX 4090
+        (0x1920_00a1, 0x2684_10de, 0, b"NVIDIA GeForce RTX 4090"),
+        // Volta CMP 100-210 12 GB (#399, CMP_UNLOCK_PRODUCTS fallback)
+        (
+            0x1400_00a1,
+            0x1df4_10de,
+            0,
+            b"NVIDIA CMP 100-210 (GV100 Unlocked)",
+        ),
+        // Subsystem-specific SKU: Tesla V100-SXM2-32GB-LS (subvendor 0x10de, subdevice 0x1308)
+        (
+            0x1400_00a1,
+            0x1db5_10de,
+            0x1308_10de,
+            b"Tesla V100-SXM2-32GB-LS",
+        ),
+        // Subsystem-specific SKU: GA107M RTX 3050 Laptop GPU
+        (
+            0x1770_00a1,
+            0x25a2_10de,
+            0x0b19_1028,
+            b"NVIDIA GeForce RTX 3050 Laptop GPU",
+        ),
+        // Blackwell GB202: GeForce RTX 5090
+        (0x1b20_00a1, 0x2b85_10de, 0, b"NVIDIA GeForce RTX 5090"),
+        // Unlisted Ada device falls back to architecture name
+        (0x1930_00a1, 0x27ff_10de, 0, b"NVIDIA Ada Lovelace AD10x"),
+    ];
+    for &(boot0, pci_dev, pci_sub, expected) in cases {
+        let gpu = GpuFacts::new(boot0, pci_dev, pci_sub, 0xa1);
+        let mut ascii = [0xaa_u8; 132];
+        ascii[..4].fill(0);
+        assert_eq!(gpu_name_string(&gpu, &mut ascii), status::OK);
+        let nul = ascii[4..].iter().position(|&b| b == 0).unwrap();
+        assert_eq!(&ascii[4..4 + nul], expected);
+        assert!(ascii[4 + nul..].iter().all(|&b| b == 0));
+    }
+
+    // UTF-16LE encoding (flags == 1) for RTX 4070 Ti SUPER (0x2705)
+    let rtx4070tis = GpuFacts::new(0x1930_00a1, 0x2705_10de, 0, 0xa1);
+    let mut wide = [0xaa_u8; 132];
+    wide[..4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(gpu_name_string(&rtx4070tis, &mut wide), status::OK);
+    let expected = b"NVIDIA GeForce RTX 4070 Ti SUPER";
+    for (i, &b) in expected.iter().enumerate() {
+        assert_eq!(wide[4 + 2 * i], b);
+        assert_eq!(wide[4 + 2 * i + 1], 0);
+    }
+    assert_eq!(wide[4 + 2 * expected.len()], 0);
+    assert_eq!(wide[4 + 2 * expected.len() + 1], 0);
 }
 
 /// Both strings as stock 580.196.07 returns them on a GeForce GTX 1080 Ti
