@@ -781,7 +781,9 @@ impl BoardGroups {
                 {
                     let boot0 = io.register(0x0000_0000)?;
                     let pci_id = io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
-                    if gp10x_boost3::gp102_boost3_in_scope(boot0, pci_id) {
+                    if gp10x_boost3::Boost3VbiosConfig::from_rom(clock.rom.bytes(), boot0, pci_id)
+                        .is_ok()
+                    {
                         Self::load_fll(io, transport)?;
                     }
                 }
@@ -805,8 +807,10 @@ impl BoardGroups {
         rom: &[u8],
         fll: &[u8],
         status: &[u8],
+        anchor: gp107_clock_transition::BoostAnchor,
     ) -> Result<OperatingPoint, NvStatus> {
-        let point = gp107_clock_transition::boost_operating_point(rom, fll, status)?;
+        let point =
+            gp107_clock_transition::boost_operating_point_with_anchor(rom, fll, status, anchor)?;
         io.note(0x4c47_01a1, point.clocks.gpc_khz);
         io.note(0x4c47_01a2, point.clocks.xbar_khz);
         io.note(0x4c47_01a3, point.clocks.sys_khz);
@@ -1582,13 +1586,14 @@ impl Session {
                 .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
         let ladder =
             unsafe { &mut *ladder_buf.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>() };
-        let count = match ladder.populate_from_curve(
+        let count = match ladder.populate_from_curve_capped(
             tables.rom,
             tables.fll,
             status.bytes(),
             rated_peak,
             cfg.factory_delta_khz,
             vrel_uv,
+            cfg.max_gpc2_mhz,
         ) {
             Ok(n) if n >= 2 => n,
             _ => {
@@ -1650,7 +1655,10 @@ impl Session {
         pmgr_loaded: &mut bool,
     ) -> Result<RuntimeClock, NvStatus> {
         BoardGroups::read_clock_curve(io, transport, status.bytes_mut())?;
-        let point = BoardGroups::note_operating_point(io, tables.rom, tables.fll, status.bytes())?;
+        let pci_id = io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
+        let anchor = gp10x_boost3::boost_anchor_for_pci_id(pci_id);
+        let point =
+            BoardGroups::note_operating_point(io, tables.rom, tables.fll, status.bytes(), anchor)?;
         let vid = gp107_voltage::ThermalVid::from_groups(board.voltage.bytes())?;
         vid.expected_duty(point.rail.target_uv)?;
         let (duty, initial_uv) = BoardGroups::read_vid(io, &vid)?;
@@ -2535,7 +2543,12 @@ impl ClockHardware {
         let vf_bytes = b3.vf_status.bytes();
         // Refresh rated_point from live temperature-compensated VF curve so warm step-downs
         // never request a stale cold-boot voltage below the live VF floor.
-        if let Ok(live_rated) = gp107_clock_transition::boost_operating_point(rom, fll, vf_bytes) {
+        if let Ok(live_rated) = gp107_clock_transition::boost_operating_point_with_anchor(
+            rom,
+            fll,
+            vf_bytes,
+            b3.cfg.anchor,
+        ) {
             if live_rated.clocks.gpc_khz <= initial_peak.clocks.gpc_khz
                 && live_rated.rail.target_uv <= gp10x_boost3::MAX_BOOST3_VOLTAGE_UV
             {
@@ -2544,8 +2557,9 @@ impl ClockHardware {
         }
         let rated_point = b3.rated_point;
         let delta = b3.cfg.factory_delta_khz;
+        let max_gpc2_mhz = b3.cfg.max_gpc2_mhz;
         let ladder = unsafe { &mut *b3.ladder.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>() };
-        ladder.populate_from_curve(rom, fll, vf_bytes, rated_point, delta, vrel)?;
+        ladder.populate_from_curve_capped(rom, fll, vf_bytes, rated_point, delta, vrel, max_gpc2_mhz)?;
         let synced_idx = ladder.index_for_gpc_khz(current_gpc_khz);
         b3.gov.sync_current_idx(synced_idx);
         Ok(())
