@@ -2125,16 +2125,28 @@ pub(crate) unsafe fn activate_runtime(
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn poll_legacy_hwmon_locked(gpu_id: u32) {
     unsafe {
-        if RMAPI_NODE_PTR.is_null() || !(*RMAPI_NODE_PTR).gpus.facts(gpu_id)
-            .is_some_and(|f| (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de) {
+        if RMAPI_NODE_PTR.is_null() {
             return;
         }
         let pci = (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
             .map_or(ptr::null_mut(), |e| e.pci);
-        if !pci.is_null() {
-            update_live_telemetry(pci, 0, None, None, None);
+        if pci.is_null() {
+            return;
         }
+        let boost3_mode = nv_rs_core::gpu::gp10x_boost3::Boost3Mode::from_param(
+            crate::adapter_start::effective_gp10x_boost3(pci),
+        );
+        if !(*RMAPI_NODE_PTR).gpus.facts(gpu_id).is_some_and(|f| {
+            nv_rs_core::gpu::gp10x_boost3::gp102_telemetry_in_scope(
+                f.boot0,
+                f.pci_device_id,
+                boost3_mode,
+            )
+        }) {
+            return;
+        }
+        update_live_telemetry(pci, 0, None, None, None);
     }
 }
 
@@ -2294,9 +2306,16 @@ pub(crate) unsafe fn update_live_telemetry(
             f.temp_celsius = 0;
         }
         let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
-        let boost3_scope = (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de;
+        let boost3_mode = nv_rs_core::gpu::gp10x_boost3::Boost3Mode::from_param(
+            crate::adapter_start::effective_gp10x_boost3(pci),
+        );
+        let boost3_scope = nv_rs_core::gpu::gp10x_boost3::gp102_telemetry_in_scope(
+            f.boot0,
+            f.pci_device_id,
+            boost3_mode,
+        );
         let read_nafll_khz = |reg: u64| -> Option<u32> {
-            let boot0 = if (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de { f.boot0 } else { 0 };
+            let boot0 = if boost3_scope { f.boot0 } else { 0 };
             nv_rs_core::gpu::gp107_clock_fll::decode_nafll_khz(boot0, rd(reg))
         };
         if let Some(khz) = read_nafll_khz(0x13_2a58) {
