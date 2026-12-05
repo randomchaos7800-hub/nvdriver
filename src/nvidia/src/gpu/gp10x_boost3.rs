@@ -94,8 +94,16 @@ pub const MAX_FACTORY_DELTA_KHZ: i32 = 200_000;
 pub const MIN_POWER_LIMIT_MW: u32 = 125_000;
 pub const MAX_RATED_POWER_MW: u32 = 250_000;
 pub const MAX_POWER_LIMIT_MW: u32 = 350_000;
+/// Tesla P40 default power cap in mW (180 W, bounded between VBIOS min and rated).
+pub const P40_DEFAULT_POWER_CAP_MW: u32 = 180_000;
 pub const DEFAULT_THERMAL_TARGET_C: u32 = 84;
 pub const MIN_THERMAL_TARGET_C: u32 = 65;
+/// Tesla P40 thermal target hard cap (never exceeded regardless of stock observation).
+pub const P40_THERMAL_TARGET_HARD_CAP_C: u32 = 83;
+/// Tesla P40 first-test thermal target limit — pending stock observation run.
+pub const P40_THERMAL_TARGET_FIXED_LIMIT_C: u32 = 70;
+
+const _: () = assert!(P40_THERMAL_TARGET_FIXED_LIMIT_C <= P40_THERMAL_TARGET_HARD_CAP_C);
 
 /// Governor tick cadence while Boost 3.0 is active (matches VBIOS VFE 200 ms poll period).
 pub const BOOST3_TICK_INTERVAL_NS: u64 = 200_000_000;
@@ -561,10 +569,10 @@ impl Boost3Refusal {
             Self::BitOrPerfToken => "missing or unsupported BIT / Perf v2 token",
             Self::VoltRailTable => "unsupported or missing VoltRail table",
             Self::PowerPolicyTable => {
-                "unsupported Power Policy table (requires v3.0, header >= 38 B, entry >= 46 B, valid 0x21 total-GPU limits)"
+                "unsupported Power Policy table (requires v3.0, profile header size, entry >= 46 B, valid 0x21 total-GPU limits)"
             }
             Self::ThermalPolicyTable => {
-                "unsupported Thermal Policy table (requires v1.0 with valid target policy index and 65..=84 C target)"
+                "unsupported Thermal Policy table (requires v1.0 matching board profile rule and 65..=84 C entry)"
             }
             Self::Ina3221Vbios => "unsupported or missing INA3221 VBIOS sensor/DCB entry",
             Self::FactoryOcTable => "unsupported Factory OC table or out-of-range delta",
@@ -573,6 +581,33 @@ impl Boost3Refusal {
             Self::LadderBuild => "Boost 3.0 VF ladder has fewer than 2 operating points",
         }
     }
+}
+
+/// Per-board Power Policy v3.0 header size validation rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerPolicyHeaderRule {
+    /// GTX 1080 Ti: header size >= 38 bytes.
+    AtLeast38,
+    /// Tesla P40: exact 37-byte header only.
+    Exact37,
+}
+
+/// Per-board Thermal Policy v1.0 target selection rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThermalPolicyRule {
+    /// GTX 1080 Ti: `tbl[4]` indexes a type-1 entry in `65..=84 C`.
+    IndexedType1,
+    /// Tesla P40: `tbl[4] == 0xff` with exactly one type-0 entry in `65..=84 C`,
+    /// clamped by `min(fixed_limit_c, hard_cap_c)`. Never reads a 90 C entry.
+    UnindexedType0 { fixed_limit_c: u32, hard_cap_c: u32 },
+}
+
+/// Validated total-GPU Power Policy v3.0 limits (in mW).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerPolicyLimits {
+    pub min_mw: u32,
+    pub rated_mw: u32,
+    pub max_mw: u32,
 }
 
 /// Static per-board GP102 Boost 3.0 profile.
@@ -585,6 +620,10 @@ pub struct Boost3BoardProfile {
     pub anchor: BoostAnchor,
     pub max_gpc2_mhz: u16,
     pub max_rated_power_mw: u32,
+    pub default_power_cap_mw: u32,
+    pub power_header_rule: PowerPolicyHeaderRule,
+    pub thermal_policy_rule: ThermalPolicyRule,
+    pub requires_power_trust_opt_in: bool,
 }
 
 pub const BOOST3_BOARD_PROFILES: &[Boost3BoardProfile] = &[
@@ -596,6 +635,10 @@ pub const BOOST3_BOARD_PROFILES: &[Boost3BoardProfile] = &[
         anchor: BoostAnchor::TurboOrBase,
         max_gpc2_mhz: MAX_BOOST3_GPC2_MHZ,
         max_rated_power_mw: MAX_RATED_POWER_MW,
+        default_power_cap_mw: MAX_RATED_POWER_MW,
+        power_header_rule: PowerPolicyHeaderRule::AtLeast38,
+        thermal_policy_rule: ThermalPolicyRule::IndexedType1,
+        requires_power_trust_opt_in: false,
     },
     Boost3BoardProfile {
         name: "Tesla P40",
@@ -605,6 +648,13 @@ pub const BOOST3_BOARD_PROFILES: &[Boost3BoardProfile] = &[
         anchor: BoostAnchor::BaseOnly,
         max_gpc2_mhz: MAX_P40_BOOST3_GPC2_MHZ,
         max_rated_power_mw: MAX_RATED_POWER_MW,
+        default_power_cap_mw: P40_DEFAULT_POWER_CAP_MW,
+        power_header_rule: PowerPolicyHeaderRule::Exact37,
+        thermal_policy_rule: ThermalPolicyRule::UnindexedType0 {
+            fixed_limit_c: P40_THERMAL_TARGET_FIXED_LIMIT_C,
+            hard_cap_c: P40_THERMAL_TARGET_HARD_CAP_C,
+        },
+        requires_power_trust_opt_in: true,
     },
 ];
 
@@ -651,8 +701,11 @@ pub struct Boost3VbiosConfig {
     pub max_gpc2_mhz: u16,
     pub factory_delta_khz: i32,
     pub rel_vfe_idx: u8,
+    pub min_power_mw: u32,
     pub rated_power_mw: u32,
+    pub default_power_cap_mw: u32,
     pub thermal_target_c: u32,
+    pub requires_power_trust_opt_in: bool,
     pub ina3221: Ina3221Config,
 }
 
@@ -662,6 +715,7 @@ pub struct Boost3VbiosProbe {
     pub profile: Option<&'static Boost3BoardProfile>,
     pub factory_delta_khz: Result<i32, Boost3Refusal>,
     pub rel_vfe_idx: Result<u8, Boost3Refusal>,
+    pub power_limits_mw: Result<PowerPolicyLimits, Boost3Refusal>,
     pub rated_power_mw: Result<u32, Boost3Refusal>,
     pub thermal_target_c: Result<u32, Boost3Refusal>,
     pub ina3221: Result<Ina3221Config, Boost3Refusal>,
@@ -740,14 +794,17 @@ fn parse_rated_power_mw(
     rom: &[u8],
     perf: &[u8],
     max_rated_power_mw: u32,
-) -> Result<u32, Boost3Refusal> {
+    header_rule: PowerPolicyHeaderRule,
+) -> Result<PowerPolicyLimits, Boost3Refusal> {
     let ptr = read_u32(perf, BIT_P_POWER_POLICY_PTR)
         .filter(|&p| p != 0)
         .ok_or(Boost3Refusal::PowerPolicyTable)? as usize;
     let tbl = rom.get(ptr..).ok_or(Boost3Refusal::PowerPolicyTable)?;
-    // Fail closed on headers shorter than 38 B (e.g. Tesla P40's 37-byte header) rather than
-    // guessing unverified header/entry offsets or limits.
-    if tbl.len() < 38 || tbl[0] != 0x30 || tbl[1] < 38 || tbl[2] < 46 || tbl[3] == 0 {
+    let header_ok = match header_rule {
+        PowerPolicyHeaderRule::AtLeast38 => tbl.len() >= 38 && tbl[1] >= 38,
+        PowerPolicyHeaderRule::Exact37 => tbl.len() >= 37 && tbl[1] == 37,
+    };
+    if !header_ok || tbl[0] != 0x30 || tbl[2] < 46 || tbl[3] == 0 {
         return Err(Boost3Refusal::PowerPolicyTable);
     }
     let hsz = usize::from(tbl[1]);
@@ -760,20 +817,30 @@ fn parse_rated_power_mw(
             let min_mw = read_u32(entry, 2).ok_or(Boost3Refusal::PowerPolicyTable)?;
             let rated_mw = read_u32(entry, 6).ok_or(Boost3Refusal::PowerPolicyTable)?;
             let max_mw = read_u32(entry, 10).ok_or(Boost3Refusal::PowerPolicyTable)?;
+            let capped_rated_mw = rated_mw.min(max_rated_power_mw);
             if min_mw < MIN_POWER_LIMIT_MW
                 || min_mw > rated_mw
+                || min_mw > capped_rated_mw
                 || rated_mw > max_mw
                 || max_mw > MAX_POWER_LIMIT_MW
             {
                 return Err(Boost3Refusal::PowerPolicyTable);
             }
-            return Ok(rated_mw.min(max_rated_power_mw));
+            return Ok(PowerPolicyLimits {
+                min_mw,
+                rated_mw: capped_rated_mw,
+                max_mw,
+            });
         }
     }
     Err(Boost3Refusal::PowerPolicyTable)
 }
 
-fn parse_thermal_target_c(rom: &[u8], perf: &[u8]) -> Result<u32, Boost3Refusal> {
+fn parse_thermal_target_c(
+    rom: &[u8],
+    perf: &[u8],
+    rule: ThermalPolicyRule,
+) -> Result<u32, Boost3Refusal> {
     let ptr = read_u32(perf, BIT_P_THERM_POLICY_PTR)
         .filter(|&p| p != 0)
         .ok_or(Boost3Refusal::ThermalPolicyTable)? as usize;
@@ -784,23 +851,54 @@ fn parse_thermal_target_c(rom: &[u8], perf: &[u8]) -> Result<u32, Boost3Refusal>
     let hsz = usize::from(tbl[1]);
     let esz = usize::from(tbl[2]);
     let cnt = usize::from(tbl[3]);
-    let target_idx = usize::from(tbl[4]);
-    if target_idx >= cnt {
-        return Err(Boost3Refusal::ThermalPolicyTable);
+    match rule {
+        ThermalPolicyRule::IndexedType1 => {
+            let target_idx = usize::from(tbl[4]);
+            if target_idx >= cnt {
+                return Err(Boost3Refusal::ThermalPolicyTable);
+            }
+            let off = hsz + target_idx * esz;
+            let entry = tbl
+                .get(off..off + esz)
+                .ok_or(Boost3Refusal::ThermalPolicyTable)?;
+            if entry[0] != 1 {
+                return Err(Boost3Refusal::ThermalPolicyTable);
+            }
+            let raw = read_u16(entry, 2).ok_or(Boost3Refusal::ThermalPolicyTable)?;
+            let target_c = u32::from(raw >> 5);
+            if !(MIN_THERMAL_TARGET_C..=DEFAULT_THERMAL_TARGET_C).contains(&target_c) {
+                return Err(Boost3Refusal::ThermalPolicyTable);
+            }
+            Ok(target_c)
+        }
+        ThermalPolicyRule::UnindexedType0 {
+            fixed_limit_c,
+            hard_cap_c,
+        } => {
+            if tbl[4] != u8::MAX {
+                return Err(Boost3Refusal::ThermalPolicyTable);
+            }
+            let end = hsz.saturating_add(cnt.saturating_mul(esz));
+            let entries = tbl.get(hsz..end).ok_or(Boost3Refusal::ThermalPolicyTable)?;
+            let mut matched: Option<u32> = None;
+            for entry in entries.chunks_exact(esz) {
+                if entry[0] != 0 {
+                    continue;
+                }
+                let raw = read_u16(entry, 2).ok_or(Boost3Refusal::ThermalPolicyTable)?;
+                let temp_c = u32::from(raw >> 5);
+                if (MIN_THERMAL_TARGET_C..=DEFAULT_THERMAL_TARGET_C).contains(&temp_c) {
+                    if matched.is_some() {
+                        return Err(Boost3Refusal::ThermalPolicyTable);
+                    }
+                    matched = Some(temp_c);
+                }
+            }
+            let entry_c = matched.ok_or(Boost3Refusal::ThermalPolicyTable)?;
+            let cap_c = fixed_limit_c.min(hard_cap_c);
+            Ok(entry_c.min(cap_c))
+        }
     }
-    let off = hsz + target_idx * esz;
-    let entry = tbl
-        .get(off..off + esz)
-        .ok_or(Boost3Refusal::ThermalPolicyTable)?;
-    if entry[0] != 1 {
-        return Err(Boost3Refusal::ThermalPolicyTable);
-    }
-    let raw = read_u16(entry, 2).ok_or(Boost3Refusal::ThermalPolicyTable)?;
-    let target_c = u32::from(raw >> 5);
-    if !(MIN_THERMAL_TARGET_C..=DEFAULT_THERMAL_TARGET_C).contains(&target_c) {
-        return Err(Boost3Refusal::ThermalPolicyTable);
-    }
-    Ok(target_c)
 }
 
 fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3Refusal> {
@@ -909,16 +1007,27 @@ impl Boost3VbiosConfig {
             .map_err(|_| Boost3Refusal::BitOrPerfToken)?;
         let factory_delta_khz = parse_factory_oc_delta_khz(rom, perf)?;
         let rel_vfe_idx = parse_volt_rail_rel_vfe(rom, perf)?;
-        let rated_power_mw = parse_rated_power_mw(rom, perf, profile.max_rated_power_mw)?;
-        let thermal_target_c = parse_thermal_target_c(rom, perf)?;
+        let power = parse_rated_power_mw(
+            rom,
+            perf,
+            profile.max_rated_power_mw,
+            profile.power_header_rule,
+        )?;
+        let thermal_target_c = parse_thermal_target_c(rom, perf, profile.thermal_policy_rule)?;
         let ina3221 = parse_ina3221_vbios(rom, perf)?;
+        let default_power_cap_mw = profile
+            .default_power_cap_mw
+            .clamp(power.min_mw, power.rated_mw);
         Ok(Self {
             anchor: profile.anchor,
             max_gpc2_mhz: profile.max_gpc2_mhz,
             factory_delta_khz,
             rel_vfe_idx,
-            rated_power_mw,
+            min_power_mw: power.min_mw,
+            rated_power_mw: power.rated_mw,
+            default_power_cap_mw,
             thermal_target_c,
+            requires_power_trust_opt_in: profile.requires_power_trust_opt_in,
             ina3221,
         })
     }
@@ -937,6 +1046,7 @@ impl Boost3VbiosConfig {
                 profile,
                 factory_delta_khz: Err(Boost3Refusal::BitOrPerfToken),
                 rel_vfe_idx: Err(Boost3Refusal::BitOrPerfToken),
+                power_limits_mw: Err(Boost3Refusal::BitOrPerfToken),
                 rated_power_mw: Err(Boost3Refusal::BitOrPerfToken),
                 thermal_target_c: Err(Boost3Refusal::BitOrPerfToken),
                 ina3221: Err(Boost3Refusal::BitOrPerfToken),
@@ -948,16 +1058,21 @@ impl Boost3VbiosConfig {
             };
         };
         let max_power_mw = profile.map_or(MAX_RATED_POWER_MW, |p| p.max_rated_power_mw);
+        let power_rule = profile.map_or(PowerPolicyHeaderRule::AtLeast38, |p| p.power_header_rule);
+        let thermal_rule =
+            profile.map_or(ThermalPolicyRule::IndexedType1, |p| p.thermal_policy_rule);
         let factory_delta_khz = parse_factory_oc_delta_khz(rom, perf);
         let rel_vfe_idx = parse_volt_rail_rel_vfe(rom, perf);
-        let rated_power_mw = parse_rated_power_mw(rom, perf, max_power_mw);
-        let thermal_target_c = parse_thermal_target_c(rom, perf);
+        let power_limits_mw = parse_rated_power_mw(rom, perf, max_power_mw, power_rule);
+        let rated_power_mw = power_limits_mw.map(|p| p.rated_mw);
+        let thermal_target_c = parse_thermal_target_c(rom, perf, thermal_rule);
         let ina3221 = parse_ina3221_vbios(rom, perf);
         let config = Self::from_rom(rom, boot0, pci_id);
         Boost3VbiosProbe {
             profile,
             factory_delta_khz,
             rel_vfe_idx,
+            power_limits_mw,
             rated_power_mw,
             thermal_target_c,
             ina3221,
@@ -2919,9 +3034,10 @@ mod tests {
         assert!(!gov1.is_latched());
     }
 
-    fn make_synthetic_p40_vbios_tables_rom(
+    fn make_synthetic_p40_vbios_tables_rom_with_thermal(
         power_header_bytes: u8,
         thermal_target_idx: u8,
+        thermal_entries: &[(u8, u16)],
     ) -> std::vec::Vec<u8> {
         let mut rom = std::vec![0u8; 0x1000];
         let bit = 0x100usize;
@@ -2977,10 +3093,20 @@ mod tests {
         rom[pp + 6..pp + 10].copy_from_slice(&250_000u32.to_le_bytes());
         rom[pp + 10..pp + 14].copy_from_slice(&250_000u32.to_le_bytes());
 
-        // Thermal Policy v1.0: P40 carries target_idx = 0xff.
-        rom[0x0700..0x0706].copy_from_slice(&[0x10, 6, 28, 1, thermal_target_idx, 0xff]);
-        rom[0x0706] = 1;
-        rom[0x0708..0x070a].copy_from_slice(&(82u16 << 5).to_le_bytes());
+        // Thermal Policy v1.0: P40 carries target_idx = 0xff and type-0 entries.
+        rom[0x0700..0x0706].copy_from_slice(&[
+            0x10,
+            6,
+            28,
+            thermal_entries.len() as u8,
+            thermal_target_idx,
+            0xff,
+        ]);
+        for (i, &(kind, temp_c)) in thermal_entries.iter().enumerate() {
+            let off = 0x0706 + i * 28;
+            rom[off] = kind;
+            rom[off + 2..off + 4].copy_from_slice(&(temp_c << 5).to_le_bytes());
+        }
 
         // VoltRail v1.0: rel_vfe_idx = 0.
         rom[0x0800..0x0805].copy_from_slice(&[0x10, 5, 11, 1, 0]);
@@ -2991,6 +3117,17 @@ mod tests {
         rom[0x0880..0x0886].copy_from_slice(&[0x10, 6, 5, 1, 5, 0]);
         rom[0x0886] = 0;
         rom
+    }
+
+    fn make_synthetic_p40_vbios_tables_rom(
+        power_header_bytes: u8,
+        thermal_target_idx: u8,
+    ) -> std::vec::Vec<u8> {
+        make_synthetic_p40_vbios_tables_rom_with_thermal(
+            power_header_bytes,
+            thermal_target_idx,
+            &[(0, 82), (0, 90)],
+        )
     }
 
     fn make_synthetic_p40_clock_rom() -> std::vec::Vec<u8> {
@@ -3149,11 +3286,14 @@ mod tests {
     }
 
     #[test]
-    fn p40_board_profile_selects_base_anchor_and_refuses_unsupported_tables() {
+    fn p40_board_profile_parses_37b_power_and_0xff_thermal_while_keeping_1080ti_strict() {
         let p40 = boost3_board_profile(0x1320_00a1, PCI_ID_TESLA_P40).unwrap();
         assert_eq!(p40.anchor, BoostAnchor::BaseOnly);
         assert_eq!(p40.max_gpc2_mhz, MAX_P40_BOOST3_GPC2_MHZ);
         assert_eq!(p40.max_rated_power_mw, 250_000);
+        assert_eq!(p40.default_power_cap_mw, P40_DEFAULT_POWER_CAP_MW);
+        assert_eq!(p40.power_header_rule, PowerPolicyHeaderRule::Exact37);
+        assert!(p40.requires_power_trust_opt_in);
         assert!(gp102_boost3_in_scope(0x1320_00a1, PCI_ID_TESLA_P40));
         assert!(!gp102_boost3_in_scope(0x1370_00a1, PCI_ID_TESLA_P40));
         assert_eq!(
@@ -3165,31 +3305,160 @@ mod tests {
             BoostAnchor::TurboOrBase
         );
 
-        // P40 PROM shape: power header 37 B, thermal target index 0xff -> never UnsupportedDevice,
-        // fails closed on PowerPolicyTable first, and probe reports both unsupported tables.
-        let p40_rom = make_synthetic_p40_vbios_tables_rom(37, 0xff);
+        // Memory-clock and fan scopes stay GTX 1080 Ti only.
         assert_eq!(
-            Boost3VbiosConfig::from_rom(&p40_rom, 0x1320_00a1, PCI_ID_TESLA_P40),
-            Err(Boost3Refusal::PowerPolicyTable)
+            super::super::gp10x_mclk_p0::gp102_strap0_scope(
+                &super::super::gp10x_mclk_p0::ScopeProbe {
+                    boot0: 0x1320_00a1,
+                    pci_id: PCI_ID_TESLA_P40,
+                    strap: 0,
+                    fbp_count: 6,
+                    fuse_subp0: 0,
+                }
+            ),
+            None
         );
+        assert_eq!(
+            super::super::gp10x_fan::FanTables::from_rom(
+                &make_synthetic_p40_vbios_tables_rom(37, 0xff),
+                PCI_ID_TESLA_P40,
+                super::super::gp10x_fan::EXPECTED_PWM_CONFIG,
+                super::super::gp10x_fan::EXPECTED_THERM_REF,
+            ),
+            Err(super::super::gp10x_fan::FanRefusal::UnsupportedDevice)
+        );
+
+        // Greg's P40 PROM shape: 37-byte power header (125 / 250 / 250 W), thermal 0xff with
+        // one type-0 entry in 65..=84 C (82 C) + a 90 C entry -> parses cleanly with 70 C target.
+        let p40_rom = make_synthetic_p40_vbios_tables_rom(37, 0xff);
+        let cfg = Boost3VbiosConfig::from_rom(&p40_rom, 0x1320_00a1, PCI_ID_TESLA_P40).unwrap();
+        assert_eq!(cfg.anchor, BoostAnchor::BaseOnly);
+        assert_eq!(cfg.max_gpc2_mhz, 3_062);
+        assert_eq!(cfg.factory_delta_khz, 0);
+        assert_eq!(cfg.rel_vfe_idx, 0);
+        assert_eq!(cfg.min_power_mw, 125_000);
+        assert_eq!(cfg.rated_power_mw, 250_000);
+        assert_eq!(cfg.default_power_cap_mw, 180_000);
+        assert_eq!(cfg.thermal_target_c, P40_THERMAL_TARGET_FIXED_LIMIT_C);
+        assert_eq!(cfg.thermal_target_c, 70);
+        assert!(cfg.requires_power_trust_opt_in);
+        assert_eq!(cfg.ina3221.port, 2);
+        assert_eq!(cfg.ina3221.addr_7bit, 0x40);
+        assert_eq!(cfg.ina3221.shunt_mohm, [5, 5, 5]);
+
         let probe = Boost3VbiosConfig::probe_rom(&p40_rom, 0x1320_00a1, PCI_ID_TESLA_P40);
         assert_eq!(probe.profile, Some(p40));
-        assert_eq!(probe.factory_delta_khz, Ok(0));
-        assert_eq!(probe.rel_vfe_idx, Ok(0));
-        assert_eq!(probe.rated_power_mw, Err(Boost3Refusal::PowerPolicyTable));
         assert_eq!(
-            probe.thermal_target_c,
+            probe.power_limits_mw,
+            Ok(PowerPolicyLimits {
+                min_mw: 125_000,
+                rated_mw: 250_000,
+                max_mw: 250_000,
+            })
+        );
+        assert_eq!(probe.rated_power_mw, Ok(250_000));
+        assert_eq!(probe.thermal_target_c, Ok(70));
+        assert_eq!(probe.config, Ok(cfg));
+
+        // 1080 Ti still refuses the 37-byte power header and the 0xff thermal table.
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&p40_rom, 0x1320_00a1, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::PowerPolicyTable)
+        );
+        let ti_probe = Boost3VbiosConfig::probe_rom(&p40_rom, 0x1320_00a1, PCI_ID_GTX_1080_TI);
+        assert_eq!(
+            ti_probe.rated_power_mw,
+            Err(Boost3Refusal::PowerPolicyTable)
+        );
+        assert_eq!(
+            ti_probe.thermal_target_c,
             Err(Boost3Refusal::ThermalPolicyTable)
         );
-        assert_eq!(probe.config, Err(Boost3Refusal::PowerPolicyTable));
-        assert!(!Boost3Refusal::PowerPolicyTable.reason().is_empty());
-        assert!(!Boost3Refusal::ThermalPolicyTable.reason().is_empty());
+    }
 
-        // Even with a 38-byte power header, thermal index 0xff still fails closed.
-        let p40_therm_rom = make_synthetic_p40_vbios_tables_rom(38, 0xff);
+    #[test]
+    fn p40_power_policy_accepts_exact_37b_header_only_and_checks_entries() {
+        // 36-byte and 38-byte headers are refused on P40 (must be exact 37 B).
+        for bad_hdr in [36u8, 38u8, 40u8] {
+            let rom = make_synthetic_p40_vbios_tables_rom(bad_hdr, 0xff);
+            assert_eq!(
+                Boost3VbiosConfig::from_rom(&rom, 0x1320_00a1, PCI_ID_TESLA_P40),
+                Err(Boost3Refusal::PowerPolicyTable)
+            );
+        }
+
+        // Entry checks remain unchanged: min < 125 W, min > rated, rated > max, max > 350 W fail.
+        let mut bad_min = make_synthetic_p40_vbios_tables_rom(37, 0xff);
+        bad_min[0x0500 + 37 + 2..0x0500 + 37 + 6].copy_from_slice(&100_000u32.to_le_bytes());
         assert_eq!(
-            Boost3VbiosConfig::from_rom(&p40_therm_rom, 0x1320_00a1, PCI_ID_TESLA_P40),
+            Boost3VbiosConfig::from_rom(&bad_min, 0x1320_00a1, PCI_ID_TESLA_P40),
+            Err(Boost3Refusal::PowerPolicyTable)
+        );
+
+        let mut bad_max = make_synthetic_p40_vbios_tables_rom(37, 0xff);
+        bad_max[0x0500 + 37 + 10..0x0500 + 37 + 14].copy_from_slice(&400_000u32.to_le_bytes());
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&bad_max, 0x1320_00a1, PCI_ID_TESLA_P40),
+            Err(Boost3Refusal::PowerPolicyTable)
+        );
+    }
+
+    #[test]
+    fn p40_thermal_policy_0xff_rules_and_hard_cap() {
+        // Lower of VBIOS type-0 entry (68 C) and fixed limit (70 C) -> 68 C; 90 C entry ignored.
+        let rom_68 =
+            make_synthetic_p40_vbios_tables_rom_with_thermal(37, 0xff, &[(0, 68), (0, 90)]);
+        let cfg_68 = Boost3VbiosConfig::from_rom(&rom_68, 0x1320_00a1, PCI_ID_TESLA_P40).unwrap();
+        assert_eq!(cfg_68.thermal_target_c, 68);
+
+        // Only a 90 C entry -> never read as target, refused.
+        let rom_90_only = make_synthetic_p40_vbios_tables_rom_with_thermal(37, 0xff, &[(0, 90)]);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom_90_only, 0x1320_00a1, PCI_ID_TESLA_P40),
             Err(Boost3Refusal::ThermalPolicyTable)
+        );
+
+        // Two type-0 entries in 65..=84 C -> ambiguous, refused.
+        let rom_two = make_synthetic_p40_vbios_tables_rom_with_thermal(
+            37,
+            0xff,
+            &[(0, 75), (0, 82), (0, 90)],
+        );
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom_two, 0x1320_00a1, PCI_ID_TESLA_P40),
+            Err(Boost3Refusal::ThermalPolicyTable)
+        );
+
+        // Type-1 entry only with 0xff -> refused (P40 requires type-0).
+        let rom_type1 =
+            make_synthetic_p40_vbios_tables_rom_with_thermal(37, 0xff, &[(1, 82), (0, 90)]);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom_type1, 0x1320_00a1, PCI_ID_TESLA_P40),
+            Err(Boost3Refusal::ThermalPolicyTable)
+        );
+
+        // Non-0xff index on P40 -> refused.
+        let rom_idx0 = make_synthetic_p40_vbios_tables_rom_with_thermal(37, 0, &[(0, 82), (0, 90)]);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom_idx0, 0x1320_00a1, PCI_ID_TESLA_P40),
+            Err(Boost3Refusal::ThermalPolicyTable)
+        );
+
+        // Hard cap 83 C holds even if fixed_limit_c were ever raised above 83 C.
+        let rom_84 =
+            make_synthetic_p40_vbios_tables_rom_with_thermal(37, 0xff, &[(0, 84), (0, 90)]);
+        let bit = rom_bit::locate(&rom_84, 0).unwrap();
+        let perf = gp107_voltage::token_v2(&rom_84, bit.offset, rom_bit::BitTokenId::Perf).unwrap();
+        assert_eq!(
+            parse_thermal_target_c(
+                &rom_84,
+                perf,
+                ThermalPolicyRule::UnindexedType0 {
+                    fixed_limit_c: 84,
+                    hard_cap_c: P40_THERMAL_TARGET_HARD_CAP_C,
+                },
+            ),
+            Ok(83)
         );
     }
 
@@ -3326,5 +3595,92 @@ mod tests {
             )
             .unwrap();
         assert_eq!(collapsed_n, 1);
+    }
+
+    #[test]
+    fn p40_ceiling_clamps_to_3062_not_3974() {
+        let mut rom = make_synthetic_p40_clock_rom();
+        // Raise P0 GPC2 max to 3822 MHz (matching clock program 12's max) to prove the P40
+        // board ceiling (3062 MHz) clamps independently of P0 max, unlike 1080 Ti's 3974 MHz.
+        let p0_gpc_off = 0x30a + (3 + 9 * 6) + 3;
+        let lim = 1088u32 | (3822u32 << 14);
+        rom[p0_gpc_off + 2..p0_gpc_off + 6].copy_from_slice(&lim.to_le_bytes());
+
+        let domains = ClockDomains::from_rom(&rom).unwrap();
+        let mut fll_group = std::vec![0u8; gp107_clock_fll::GROUP_BYTES];
+        gp107_clock_fll::serialize_group(&rom, &domains, &mut fll_group).unwrap();
+
+        let mut status = std::vec![0u8; super::super::gp107_clock_points::STATUS_BYTES];
+        status[0] = 5;
+        status[1] = 0xff;
+        status[2] = 5;
+        status[4..6].copy_from_slice(&92u16.to_le_bytes());
+        for i in 0..usize::from(LUT_POINTS) {
+            status[8 + i / 8] |= 1 << (i % 8);
+            let off = 0x110 + i * 0xa0;
+            status[off] = 3;
+            let uv = 650_000u32 + (i as u32) * 5_000;
+            let mhz = (1088u32 + (i as u32) * 35).min(3822) as u16;
+            status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
+            status[off + 16..off + 20].copy_from_slice(&uv.to_le_bytes());
+        }
+        let mclk_freqs = [405u16, 810, 3003, 3615, 4513];
+        for (i, &mhz) in mclk_freqs.iter().enumerate() {
+            let idx = usize::from(LUT_POINTS) + i;
+            status[8 + idx / 8] |= 1 << (idx % 8);
+            let off = 0x110 + idx * 0xa0;
+            status[off] = 2;
+            status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
+            status[off + 16..off + 20].copy_from_slice(&775_000u32.to_le_bytes());
+        }
+        let dom7_freqs = [405u16, 540, 648, 810, 945, 1080, 1325];
+        for (i, &mhz) in dom7_freqs.iter().enumerate() {
+            let idx = usize::from(LUT_POINTS) + mclk_freqs.len() + i;
+            status[8 + idx / 8] |= 1 << (idx % 8);
+            let off = 0x110 + idx * 0xa0;
+            status[off] = 2;
+            status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
+            status[off + 16..off + 20].copy_from_slice(&750_000u32.to_le_bytes());
+        }
+
+        let rated = super::super::gp107_clock_transition::boost_operating_point_with_anchor(
+            &rom,
+            &fll_group,
+            &status,
+            BoostAnchor::BaseOnly,
+        )
+        .unwrap();
+        let mut p40_ladder = Boost3Ladder::empty();
+        let p40_n = p40_ladder
+            .populate_from_curve_capped(
+                &rom,
+                &fll_group,
+                &status,
+                rated,
+                0,
+                MAX_BOOST3_VOLTAGE_UV,
+                MAX_P40_BOOST3_GPC2_MHZ,
+            )
+            .unwrap();
+        assert!(p40_n >= 2);
+        let p40_top = p40_ladder.get(p40_n - 1).unwrap();
+        assert!(p40_top.clocks.gpc_khz <= u32::from(MAX_P40_BOOST3_GPC2_MHZ) * 1000);
+
+        let mut ti_ladder = Boost3Ladder::empty();
+        let ti_n = ti_ladder
+            .populate_from_curve_capped(
+                &rom,
+                &fll_group,
+                &status,
+                rated,
+                0,
+                MAX_BOOST3_VOLTAGE_UV,
+                MAX_BOOST3_GPC2_MHZ,
+            )
+            .unwrap();
+        assert!(
+            ti_ladder.get(ti_n - 1).unwrap().clocks.gpc_khz
+                > u32::from(MAX_P40_BOOST3_GPC2_MHZ) * 1000
+        );
     }
 }

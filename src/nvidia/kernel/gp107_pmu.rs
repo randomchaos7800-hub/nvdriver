@@ -2310,8 +2310,12 @@ impl ClockHardware {
         transport: &mut pmu_fbq::Transport,
         target: OperatingPoint,
     ) -> Result<(), NvStatus> {
+        let max_gpc2_mhz = self
+            .boost3
+            .as_ref()
+            .map_or(gp10x_boost3::MAX_BOOST3_GPC2_MHZ, |b3| b3.cfg.max_gpc2_mhz);
         if target.rail.target_uv > gp10x_boost3::MAX_BOOST3_VOLTAGE_UV
-            || target.clocks.gpc_khz > u32::from(gp10x_boost3::MAX_BOOST3_GPC2_MHZ) * 1000
+            || target.clocks.gpc_khz > u32::from(max_gpc2_mhz) * 1000
         {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
