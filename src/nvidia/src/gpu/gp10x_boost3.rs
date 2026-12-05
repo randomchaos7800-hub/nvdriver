@@ -2793,4 +2793,413 @@ mod tests {
         assert!(gov0.is_latched());
         assert!(!gov1.is_latched());
     }
+
+    fn make_synthetic_p40_vbios_tables_rom(
+        power_header_bytes: u8,
+        thermal_target_idx: u8,
+    ) -> std::vec::Vec<u8> {
+        let mut rom = std::vec![0u8; 0x1000];
+        let bit = 0x100usize;
+        rom[bit..bit + 6].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[bit + 6..bit + 8].copy_from_slice(&0x0100u16.to_le_bytes());
+        rom[bit + 8] = 12;
+        rom[bit + 9] = 6;
+        rom[bit + 10] = 1;
+        let sum = rom[bit..bit + 11]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[bit + 11] = 0u8.wrapping_sub(sum);
+        let tok = bit + 12;
+        rom[tok] = b'P';
+        rom[tok + 1] = 2;
+        rom[tok + 2..tok + 4].copy_from_slice(&0x9cu16.to_le_bytes());
+        rom[tok + 4..tok + 6].copy_from_slice(&0x0200u16.to_le_bytes());
+
+        rom[0x200 + BIT_P_ICCSENSE_PTR..0x200 + BIT_P_ICCSENSE_PTR + 4]
+            .copy_from_slice(&0x0400u32.to_le_bytes());
+        rom[0x200 + BIT_P_POWER_POLICY_PTR..0x200 + BIT_P_POWER_POLICY_PTR + 4]
+            .copy_from_slice(&0x0500u32.to_le_bytes());
+        rom[0x200 + BIT_P_THERM_POLICY_PTR..0x200 + BIT_P_THERM_POLICY_PTR + 4]
+            .copy_from_slice(&0x0700u32.to_le_bytes());
+        rom[0x200 + BIT_P_VOLT_RAIL_PTR..0x200 + BIT_P_VOLT_RAIL_PTR + 4]
+            .copy_from_slice(&0x0800u32.to_le_bytes());
+        rom[0x200 + BIT_P_FACTORY_OC_PTR..0x200 + BIT_P_FACTORY_OC_PTR + 4]
+            .copy_from_slice(&0x0880u32.to_le_bytes());
+
+        // DCB 4.1 + I2C + EXTDEV + ICCSENSE (INA3221).
+        rom[0x36..0x38].copy_from_slice(&0x0900u16.to_le_bytes());
+        rom[0x0900] = 0x41;
+        rom[0x0901] = 0x23;
+        rom[0x0904..0x0906].copy_from_slice(&0x0940u16.to_le_bytes());
+        rom[0x0912..0x0914].copy_from_slice(&0x0980u16.to_le_bytes());
+        rom[0x0940..0x0946].copy_from_slice(&[0x41, 6, 4, 4, 2, 0x0f]);
+        rom[0x0946 + 2 * 4..0x0946 + 2 * 4 + 4].copy_from_slice(&[0xe2, 0x03, 0x00, 0x30]);
+        rom[0x0980..0x0985].copy_from_slice(&[0x40, 5, 2, 4, 1]);
+        rom[0x0985..0x0989].copy_from_slice(&[0x4e, 0x80, 0x00, 0x00]);
+        rom[0x0400..0x0408].copy_from_slice(&[0x20, 8, 21, 1, 0, 0, 0, 0]);
+        rom[0x0408] = 1;
+        rom[0x0409] = 0;
+        rom[0x0408 + 6] = 5;
+        rom[0x0408 + 8] = 5;
+        rom[0x0408 + 10] = 5;
+
+        // Power Policy v3.0: P40 has a 37-byte header and 125 / 250 / 250 W limits.
+        rom[0x0500..0x0504].copy_from_slice(&[0x30, power_header_bytes, 46, 1]);
+        let pp = 0x0500 + usize::from(power_header_bytes);
+        rom[pp] = 0x21;
+        rom[pp + 1] = 0;
+        rom[pp + 2..pp + 6].copy_from_slice(&125_000u32.to_le_bytes());
+        rom[pp + 6..pp + 10].copy_from_slice(&250_000u32.to_le_bytes());
+        rom[pp + 10..pp + 14].copy_from_slice(&250_000u32.to_le_bytes());
+
+        // Thermal Policy v1.0: P40 carries target_idx = 0xff.
+        rom[0x0700..0x0706].copy_from_slice(&[0x10, 6, 28, 1, thermal_target_idx, 0xff]);
+        rom[0x0706] = 1;
+        rom[0x0708..0x070a].copy_from_slice(&(82u16 << 5).to_le_bytes());
+
+        // VoltRail v1.0: rel_vfe_idx = 0.
+        rom[0x0800..0x0805].copy_from_slice(&[0x10, 5, 11, 1, 0]);
+        rom[0x0805..0x0809].copy_from_slice(&800_000u32.to_le_bytes());
+        rom[0x0809] = 0;
+
+        // Factory OC v1.0: factory delta = 0.
+        rom[0x0880..0x0886].copy_from_slice(&[0x10, 6, 5, 1, 5, 0]);
+        rom[0x0886] = 0;
+        rom
+    }
+
+    fn make_synthetic_p40_clock_rom() -> std::vec::Vec<u8> {
+        // Synthetic Tesla P40 clock ROM (VBIOS 86.02.23.00.01 numbers):
+        // - P8 (initial): GPC2/XBAR2/SYS2 1088, memory 405
+        // - P0: GPC2 1088/1139/3062, XBAR2 1417/1417/2986, MCLK 3615, SYS2 1316/1316/2759, PCIe 3
+        // - VPState 2.0: row 0 = 2604 GPC2 (1302 SM), row 1 = 3060 GPC2 (1530 SM)
+        // - 30 ClockPrograms rows matching P40 layout, with 20 a1 07 00 2e 00 00 00 on FLL rows 12/25/26
+        let mut rom = std::vec![0u8; 0x1200];
+        let bit = 0x100usize;
+        rom[bit..bit + 6].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[bit + 6..bit + 8].copy_from_slice(&0x0100u16.to_le_bytes());
+        rom[bit + 8] = 12;
+        rom[bit + 9] = 6;
+        rom[bit + 10] = 2;
+        let sum = rom[bit..bit + 11]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[bit + 11] = 0u8.wrapping_sub(sum);
+
+        let t0 = bit + 12;
+        rom[t0] = b'P';
+        rom[t0 + 1] = 2;
+        rom[t0 + 2..t0 + 4].copy_from_slice(&0x40u16.to_le_bytes());
+        rom[t0 + 4..t0 + 6].copy_from_slice(&0x0200u16.to_le_bytes());
+        let t1 = t0 + 6;
+        rom[t1] = b'C';
+        rom[t1 + 1] = 2;
+        rom[t1 + 2..t1 + 4].copy_from_slice(&0x20u16.to_le_bytes());
+        rom[t1 + 4..t1 + 6].copy_from_slice(&0x0260u16.to_le_bytes());
+
+        // PState 5.0 @ 0x300, VPState 2.0 @ 0x480.
+        rom[0x200..0x204].copy_from_slice(&0x0300u32.to_le_bytes());
+        rom[0x238..0x23c].copy_from_slice(&0x0480u32.to_le_bytes());
+        rom[0x300..0x30a].copy_from_slice(&[0x50, 10, 3, 2, 6, 9, 0, 7, 0, 5]);
+        rom[0x30a] = 7; // P8
+        rom[0x30a + (3 + 9 * 6)] = 15; // P0
+        let mut write_ps_dom = |slot: usize, dom: usize, nom: u16, mn: u16, mx: u16| {
+            let co = 0x30a + slot * (3 + 9 * 6) + 3 + dom * 6;
+            rom[co..co + 2].copy_from_slice(&nom.to_le_bytes());
+            let lim = u32::from(mn) | (u32::from(mx) << 14);
+            rom[co + 2..co + 6].copy_from_slice(&lim.to_le_bytes());
+        };
+        for d in 0..9 {
+            write_ps_dom(0, d, 1088, 1088, 1088);
+            write_ps_dom(1, d, 1088, 1088, 3062);
+        }
+        write_ps_dom(0, 2, 405, 405, 405);
+        write_ps_dom(0, 8, 1, 1, 1);
+        write_ps_dom(1, 0, 1139, 1088, 3062);
+        write_ps_dom(1, 1, 1417, 1417, 2986);
+        write_ps_dom(1, 2, 3615, 3615, 3615);
+        write_ps_dom(1, 3, 1316, 1316, 2759);
+        write_ps_dom(1, 7, 1325, 405, 1325);
+        write_ps_dom(1, 8, 3, 3, 3);
+
+        // VPState 2.0 @ 0x480: row 0 = 2604 GPC2 (1302 SM), row 1 = 3060 GPC2 (1530 SM).
+        rom[0x480..0x490].copy_from_slice(&[
+            0x20, 0x10, 1, 2, 4, 10, 0, 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ]);
+        rom[0x490] = 15;
+        rom[0x493..0x495].copy_from_slice(&(2604u16 / 4).to_le_bytes());
+        let row1 = 0x490 + 41;
+        rom[row1] = 15;
+        rom[row1 + 3..row1 + 5].copy_from_slice(&(3060u16 / 4).to_le_bytes());
+
+        // ClockDomains @ 0x600, ClockPrograms @ 0x700 (30*27+8 = 818 B -> 0x0a32), FLL @ 0x0b00.
+        rom[0x268..0x26c].copy_from_slice(&0x0600u32.to_le_bytes());
+        rom[0x26c..0x270].copy_from_slice(&0x0700u32.to_le_bytes());
+        rom[0x270..0x274].copy_from_slice(&0x0b00u32.to_le_bytes());
+
+        // ClockDomains matching P40 programmable mask 0x19f.
+        rom[0x600..0x607].copy_from_slice(&[0x10, 7, 9, 9, 2, 0xe8, 0x03]);
+        for (i, (usage, first, last, master)) in [
+            (1u8, 12u8, 12u8, 0u8), // 0 GPC2 (prog 12)
+            (2, 25, 25, 0),         // 1 XBAR2 (prog 25, master 0)
+            (1, 7, 11, 0),          // 2 memory (progs 7..=11)
+            (2, 26, 26, 0),         // 3 SYS2 (prog 26, master 0)
+            (2, 13, 19, 7),         // 4 (progs 13..=19, master 7)
+            (0, 0, 0, 0),           // 5 none
+            (0, 0, 0, 0),           // 6 none
+            (1, 0, 6, 0),           // 7 (progs 0..=6)
+            (2, 20, 24, 2),         // 8 (progs 20..=24, master 2)
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let o = 0x607 + i * 9;
+            rom[o] = usage;
+            rom[o + 1] = first;
+            rom[o + 2] = last;
+            rom[o + 3] = master;
+        }
+
+        // 30-row P40 ClockPrograms table @ 0x700.
+        rom[0x700..0x708].copy_from_slice(&[0x10, 8, 13, 30, 3, 4, 2, 1]);
+        let p40_fll_tail = [0x20u8, 0xa1, 0x07, 0x00, 0x2e, 0x00, 0x00, 0x00];
+        let mut write_prog = |idx: usize, flags: u8, max_mhz: u16, tail: [u8; 8], vf: [u8; 2]| {
+            let o = 0x708 + idx * 27;
+            rom[o] = flags;
+            rom[o + 1..o + 3].copy_from_slice(&max_mhz.to_le_bytes());
+            rom[o + 5..o + 13].copy_from_slice(&tail);
+            rom[o + 13..o + 25].fill(0xff);
+            rom[o + 25..o + 27].copy_from_slice(&vf);
+        };
+        let zero_tail = [0u8; 8];
+        for (idx, (flags, mhz, vfe)) in [
+            (0usize, (0x11u8, 405u16, 0x16u8)),
+            (1, (0x11, 540, 0x1a)),
+            (2, (0x11, 648, 0x1e)),
+            (3, (0x01, 810, 0x22)),
+            (4, (0x01, 945, 0x26)),
+            (5, (0x01, 1080, 0x2a)),
+            (6, (0x01, 1325, 0x2e)),
+            (7, (0x01, 405, 0x46)),
+            (8, (0x01, 810, 0x35)),
+            (9, (0x81, 3003, 0x34)),
+            (10, (0x81, 3615, 0x33)),
+            (11, (0x81, 4513, 0x32)),
+        ] {
+            write_prog(idx, flags, mhz, zero_tail, [vfe, 0xff]);
+        }
+        // Row 12: GPC master-ratio FLL with 500000 / 46 tail and XBAR 97% / SYS 90%.
+        write_prog(12, 0xa0, 3822, p40_fll_tail, [0x07, 0x4a]);
+        for (idx, mhz) in [810u16, 1080, 1080, 1296, 1296, 1296, 1296]
+            .into_iter()
+            .enumerate()
+        {
+            write_prog(13 + idx, 0x12, mhz, zero_tail, [0xff, 0xff]);
+        }
+        for (idx, rate) in [1u16, 2, 3, 3, 3].into_iter().enumerate() {
+            write_prog(20 + idx, 0x02, rate, zero_tail, [0xff, 0xff]);
+        }
+        write_prog(25, 0x22, 3695, p40_fll_tail, [0xff, 0xff]);
+        write_prog(26, 0x22, 3417, p40_fll_tail, [0xff, 0xff]);
+        for idx in 27..30 {
+            write_prog(idx, 0x00, 0, zero_tail, [0xff, 0xff]);
+        }
+        let r12 = 0x708 + 12 * 27;
+        rom[r12 + 13..r12 + 16].copy_from_slice(&[1, 97, 0]);
+        rom[r12 + 16..r12 + 19].copy_from_slice(&[3, 90, 0]);
+
+        // FLL @ 0x0b00: GPC, SYS, XBAR controllers (ref=405, div=16).
+        rom[0x0b00..0x0b06].copy_from_slice(&[0x10, 6, 15, 3, 0, 0]);
+        for (slot, (dom, id)) in [(0u8, 3u8), (3, 0), (1, 2)].into_iter().enumerate() {
+            let o = 0x0b06 + slot * 15;
+            rom[o] = 1;
+            rom[o + 1] = dom;
+            rom[o + 2] = id;
+            rom[o + 3] = 0x29;
+            rom[o + 6] = 6;
+            rom[o + 7] = 16;
+            rom[o + 11..o + 13].copy_from_slice(&405u16.to_le_bytes());
+        }
+        rom
+    }
+
+    #[test]
+    fn p40_board_profile_selects_base_anchor_and_refuses_unsupported_tables() {
+        let p40 = boost3_board_profile(0x1320_00a1, PCI_ID_TESLA_P40).unwrap();
+        assert_eq!(p40.anchor, BoostAnchor::BaseOnly);
+        assert_eq!(p40.max_gpc2_mhz, MAX_P40_BOOST3_GPC2_MHZ);
+        assert_eq!(p40.max_rated_power_mw, 250_000);
+        assert!(gp102_boost3_in_scope(0x1320_00a1, PCI_ID_TESLA_P40));
+        assert!(!gp102_boost3_in_scope(0x1370_00a1, PCI_ID_TESLA_P40));
+        assert_eq!(
+            boost_anchor_for_pci_id(PCI_ID_TESLA_P40),
+            BoostAnchor::BaseOnly
+        );
+        assert_eq!(
+            boost_anchor_for_pci_id(PCI_ID_GTX_1080_TI),
+            BoostAnchor::TurboOrBase
+        );
+
+        // P40 PROM shape: power header 37 B, thermal target index 0xff -> never UnsupportedDevice,
+        // fails closed on PowerPolicyTable first, and probe reports both unsupported tables.
+        let p40_rom = make_synthetic_p40_vbios_tables_rom(37, 0xff);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&p40_rom, 0x1320_00a1, PCI_ID_TESLA_P40),
+            Err(Boost3Refusal::PowerPolicyTable)
+        );
+        let probe = Boost3VbiosConfig::probe_rom(&p40_rom, 0x1320_00a1, PCI_ID_TESLA_P40);
+        assert_eq!(probe.profile, Some(p40));
+        assert_eq!(probe.factory_delta_khz, Ok(0));
+        assert_eq!(probe.rel_vfe_idx, Ok(0));
+        assert_eq!(probe.rated_power_mw, Err(Boost3Refusal::PowerPolicyTable));
+        assert_eq!(
+            probe.thermal_target_c,
+            Err(Boost3Refusal::ThermalPolicyTable)
+        );
+        assert_eq!(probe.config, Err(Boost3Refusal::PowerPolicyTable));
+        assert!(!Boost3Refusal::PowerPolicyTable.reason().is_empty());
+        assert!(!Boost3Refusal::ThermalPolicyTable.reason().is_empty());
+
+        // Even with a 38-byte power header, thermal index 0xff still fails closed.
+        let p40_therm_rom = make_synthetic_p40_vbios_tables_rom(38, 0xff);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&p40_therm_rom, 0x1320_00a1, PCI_ID_TESLA_P40),
+            Err(Boost3Refusal::ThermalPolicyTable)
+        );
+    }
+
+    #[test]
+    fn p40_synthetic_clock_rom_builds_ladder_from_base_row_to_3062_ceiling() {
+        let rom = make_synthetic_p40_clock_rom();
+        let pstates = ClockPstates::from_rom(&rom).unwrap();
+        assert_eq!(pstates.initial_id(), 8);
+        assert_eq!(pstates.highest_target(), 1);
+        let p8 = pstates.state_by_id(8).unwrap();
+        assert_eq!(p8.clocks[0].min_mhz, 1088);
+        assert_eq!(p8.clocks[0].max_mhz, 1088);
+        assert_eq!(p8.clocks[2].nominal_mhz, 405);
+        let p0 = pstates.state_by_id(0).unwrap();
+        assert_eq!(p0.clocks[0].min_mhz, 1088);
+        assert_eq!(p0.clocks[0].nominal_mhz, 1139);
+        assert_eq!(p0.clocks[0].max_mhz, 3062);
+        assert_eq!(p0.clocks[1].max_mhz, 2986);
+        assert_eq!(p0.clocks[2].nominal_mhz, 3615);
+        assert_eq!(p0.clocks[3].max_mhz, 2759);
+        assert_eq!(p0.pcie.nominal, 3);
+        assert_eq!(pstates.boost_clock(0).unwrap().frequency_mhz, 2604);
+        assert_eq!(pstates.turbo_boost_clock(0).unwrap().frequency_mhz, 3060);
+        for slot in 1..4 {
+            assert_eq!(pstates.boost_clock(slot), None);
+            assert_eq!(pstates.turbo_boost_clock(slot), None);
+        }
+
+        let domains = ClockDomains::from_rom(&rom).unwrap();
+        assert_eq!(domains.programmable_mask(), 0x19f);
+        let programs = ClockPrograms::from_rom(&rom).unwrap();
+        assert_eq!(programs.len(), 30);
+        assert_eq!(programs.slave_ratio(12, 1), Some(97));
+        assert_eq!(programs.slave_ratio(12, 3), Some(90));
+        let mut total_vf_points = 0u16;
+        programs
+            .visit_vf_programs(&domains, LUT_POINTS, |prog| {
+                total_vf_points += prog.last - prog.first + 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(total_vf_points, 92); // 80 GPC FLL + 12 frequency points (5 MCLK + 7 domain 7)
+
+        let mut fll_group = std::vec![0u8; gp107_clock_fll::GROUP_BYTES];
+        gp107_clock_fll::serialize_group(&rom, &domains, &mut fll_group).unwrap();
+
+        // Populate 92 evaluated VF points: 0..80 GPC FLL (1088..3062 MHz), 80..85 MCLK, 85..92 domain 7.
+        let mut status = std::vec![0u8; super::super::gp107_clock_points::STATUS_BYTES];
+        status[0] = 5;
+        status[1] = 0xff;
+        status[2] = 5;
+        status[4..6].copy_from_slice(&total_vf_points.to_le_bytes());
+        for i in 0..usize::from(LUT_POINTS) {
+            status[8 + i / 8] |= 1 << (i % 8);
+            let off = 0x110 + i * 0xa0;
+            status[off] = 3;
+            let uv = 650_000u32 + (i as u32) * 5_000;
+            let mhz = (1088u32 + (i as u32) * 26).min(3062) as u16;
+            status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
+            status[off + 16..off + 20].copy_from_slice(&uv.to_le_bytes());
+        }
+        let mclk_freqs = [405u16, 810, 3003, 3615, 4513];
+        for (i, &mhz) in mclk_freqs.iter().enumerate() {
+            let idx = usize::from(LUT_POINTS) + i;
+            status[8 + idx / 8] |= 1 << (idx % 8);
+            let off = 0x110 + idx * 0xa0;
+            status[off] = 2;
+            status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
+            status[off + 16..off + 20].copy_from_slice(&775_000u32.to_le_bytes());
+        }
+        let dom7_freqs = [405u16, 540, 648, 810, 945, 1080, 1325];
+        for (i, &mhz) in dom7_freqs.iter().enumerate() {
+            let idx = usize::from(LUT_POINTS) + mclk_freqs.len() + i;
+            status[8 + idx / 8] |= 1 << (idx % 8);
+            let off = 0x110 + idx * 0xa0;
+            status[off] = 2;
+            status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
+            status[off + 16..off + 20].copy_from_slice(&750_000u32.to_le_bytes());
+        }
+
+        // Anchoring on P40's first row (BaseOnly -> 2604 GPC2) yields a multi-point ladder up to 3062 MHz.
+        let p40_rated = super::super::gp107_clock_transition::boost_operating_point_with_anchor(
+            &rom,
+            &fll_group,
+            &status,
+            boost_anchor_for_pci_id(PCI_ID_TESLA_P40),
+        )
+        .unwrap();
+        assert!(p40_rated.clocks.gpc_khz >= 2_604_000 && p40_rated.clocks.gpc_khz < 2_650_000);
+        let mut ladder = Boost3Ladder::empty();
+        let n = ladder
+            .populate_from_curve_capped(
+                &rom,
+                &fll_group,
+                &status,
+                p40_rated,
+                0,
+                MAX_BOOST3_VOLTAGE_UV,
+                MAX_P40_BOOST3_GPC2_MHZ,
+            )
+            .unwrap();
+        assert!(n >= 2);
+        assert_eq!(ladder.get(0), Some(p40_rated));
+        let top = ladder.get(n - 1).unwrap();
+        assert!(top.clocks.gpc_khz <= u32::from(MAX_P40_BOOST3_GPC2_MHZ) * 1000);
+        assert!(top.clocks.xbar_khz <= 2_986_000);
+        assert!(top.clocks.sys_khz <= 2_759_000);
+        assert!(top.rail.target_uv <= MAX_BOOST3_VOLTAGE_UV);
+        for i in 1..n {
+            assert!(
+                ladder.get(i).unwrap().clocks.gpc_khz > ladder.get(i - 1).unwrap().clocks.gpc_khz
+            );
+        }
+
+        // Anchoring on the second row (TurboOrBase -> 3060 GPC2) pins entry 0 at 3062 MHz and leaves n == 1.
+        let turbo_rated = super::super::gp107_clock_transition::boost_operating_point_with_anchor(
+            &rom,
+            &fll_group,
+            &status,
+            BoostAnchor::TurboOrBase,
+        )
+        .unwrap();
+        assert_eq!(turbo_rated.clocks.gpc_khz, 3_062_000);
+        let mut collapsed = Boost3Ladder::empty();
+        let collapsed_n = collapsed
+            .populate_from_curve_capped(
+                &rom,
+                &fll_group,
+                &status,
+                turbo_rated,
+                0,
+                MAX_BOOST3_VOLTAGE_UV,
+                MAX_P40_BOOST3_GPC2_MHZ,
+            )
+            .unwrap();
+        assert_eq!(collapsed_n, 1);
+    }
 }
