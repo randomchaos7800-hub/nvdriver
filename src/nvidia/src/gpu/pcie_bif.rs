@@ -170,6 +170,7 @@ pub struct XpLinkSwitchOutcome {
     pub target: PcieSpeed,
     pub after: PcieSpeed,
     pub width: u8,
+    pub before_width: u8,
     pub changed: bool,
     pub saved_upstream_tls: Option<u32>,
     pub saved_registers: Option<[u32; 3]>,
@@ -310,6 +311,7 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
             target,
             after: before,
             width,
+            before_width: width,
             changed: false,
             saved_upstream_tls: None,
             saved_registers: None,
@@ -329,6 +331,7 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
         target,
         after: before,
         width,
+        before_width: width,
         changed: true,
         saved_upstream_tls: None,
         saved_registers: Some(registers),
@@ -350,6 +353,7 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
     }
     match bif.switch_xp_link_speed(io, target, delay_us) {
         Ok(mut out) => {
+            out.before_width = saved.before_width;
             out.saved_upstream_tls = saved.saved_upstream_tls;
             out.saved_registers = saved.saved_registers;
             *recovery = Some(out);
@@ -393,7 +397,10 @@ pub fn restore_xp_pcie_link_with_upstream<R: RegisterIo>(
     let out = res?;
     wait_xp_idle(io, &mut delay_us)?;
     let lcs = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
-    if lcs == u32::MAX || (lcs >> 16) & 0xf != saved.before as u32 {
+    if lcs == u32::MAX
+        || (lcs >> 16) & 0xf != saved.before as u32
+        || (lcs >> 20) & 0x3f != u32::from(saved.before_width)
+    {
         return Err(NvStatus(0x65));
     }
     Ok(out)
@@ -560,6 +567,7 @@ impl PcieBifState {
                 target,
                 after: before,
                 width,
+                before_width: width,
                 changed: false,
                 saved_upstream_tls: None,
                 saved_registers: None,
@@ -646,6 +654,7 @@ impl PcieBifState {
             target,
             after,
             width: final_width,
+            before_width: width,
             changed: after != before,
             saved_upstream_tls: None,
             saved_registers: None,
@@ -909,6 +918,7 @@ mod tests {
         link_cfg0: u32,
         dl_mgr0: u32,
         train_to: Option<u32>,
+        train_width: Option<u8>,
         stuck_directive: bool,
         writes: usize,
         saw_aspm_masked: bool,
@@ -935,6 +945,7 @@ mod tests {
                 link_cfg0: 0x8008_5800,
                 dl_mgr0: 0x0003_0036,
                 train_to: None,
+                train_width: None,
                 stuck_directive: false,
                 writes: 0,
                 saw_aspm_masked: false,
@@ -1017,6 +1028,9 @@ mod tests {
                             };
                             let next_gen = self.train_to.unwrap_or(rate_gen);
                             self.lcs = (self.lcs & !(0xf << 16)) | (next_gen << 16);
+                            if let Some(width) = self.train_width {
+                                self.lcs = (self.lcs & !(0x3f << 20)) | (u32::from(width) << 20);
+                            }
                         }
                     } else if !self.reject_cfg {
                         self.link_cfg0 = value;
@@ -1055,6 +1069,7 @@ mod tests {
                 target: PcieSpeed::Gen3,
                 after: PcieSpeed::Gen3,
                 width: 16,
+                before_width: 16,
                 changed: true,
                 saved_upstream_tls: None,
                 saved_registers: Some([0x8008_5800, 0xe000_0015, 0x0064_0003]),
@@ -1631,6 +1646,7 @@ mod tests {
                 target: PcieSpeed::Gen3,
                 after: PcieSpeed::Gen1,
                 width: 16,
+                before_width: 16,
                 changed: true,
                 saved_upstream_tls: Some(1),
                 saved_registers: Some([regs.link_cfg0, regs.xv0, regs.b8c0]),
@@ -1695,6 +1711,64 @@ mod tests {
         }
     }
     #[test]
+    fn xp_restore_rejects_narrower_link_with_or_without_retraining() {
+        for already_at_baseline_speed in [false, true] {
+            let mut regs = MockXpRegs::gp102_gen1_x16();
+            regs.train_width = Some(8);
+            let mut recovery = None;
+            let saved = apply_xp_pcie_gen_override_with_upstream(
+                0,
+                true,
+                PcieSpeed::Gen3,
+                3,
+                || 3,
+                |_| 0,
+                &mut regs,
+                |_| {},
+                &mut recovery,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(saved.before_width, 16);
+            assert_eq!(saved.width, 8);
+            assert_eq!(recovery, Some(saved));
+            if already_at_baseline_speed {
+                regs.lcs = (regs.lcs & !(0xf << 16)) | (1 << 16);
+            }
+            let triggers = regs.triggers;
+            assert_eq!(
+                restore_xp_pcie_link_with_upstream(
+                    saved,
+                    PcieSpeed::Gen3,
+                    |_| 0,
+                    &mut regs,
+                    |_| {},
+                ),
+                Err(NvStatus(0x65))
+            );
+            assert_eq!(
+                regs.triggers - triggers,
+                usize::from(!already_at_baseline_speed)
+            );
+            assert_eq!((regs.lcs >> 16) & 0xf, 1);
+            assert_eq!((regs.lcs >> 20) & 0x3f, 8);
+            assert_eq!(
+                Some([regs.link_cfg0, regs.xv0, regs.b8c0]),
+                saved.saved_registers
+            );
+            regs.lcs = (regs.lcs & !(0x3f << 20)) | (16 << 20);
+            assert!(restore_xp_pcie_link_with_upstream(
+                saved,
+                PcieSpeed::Gen3,
+                |_| 0,
+                &mut regs,
+                |_| {},
+            )
+            .is_ok());
+        }
+    }
+
+    #[test]
     fn xp_restore_propagates_final_speed_read_failure() {
         let mut regs = MockXpRegs::gp102_gen1_x16();
         let saved = XpLinkSwitchOutcome {
@@ -1702,6 +1776,7 @@ mod tests {
             target: PcieSpeed::Gen3,
             after: PcieSpeed::Gen1,
             width: 16,
+            before_width: 16,
             changed: true,
             saved_upstream_tls: None,
             saved_registers: Some([regs.link_cfg0, regs.xv0, regs.b8c0]),

@@ -1848,6 +1848,7 @@ mod xp_recovery_tests {
             target: PcieSpeed::Gen3,
             after: PcieSpeed::Gen2,
             width: 16,
+            before_width: 16,
             changed: true,
             saved_upstream_tls: Some(1),
             saved_registers: Some([0x480000, 0x1234, 0x5678]),
