@@ -2049,6 +2049,7 @@ pub(crate) fn gp10x_publish_power_volt(
     volt_uv: u32,
     power_mw: u32,
     power_cap_mw: u32,
+    temp_limits_c: (u32, u32),
     gpc_mhz: Option<u32>,
 ) {
     #[cfg(not(test))]
@@ -2076,8 +2077,8 @@ pub(crate) fn gp10x_publish_power_volt(
                     nv_rs_hwmon_set_limits(
                         gpu_id,
                         power_cap_mw,
-                        nv_rs_core::gpu::gp10x_mclk_p0::THERMAL_COOLDOWN_DEFAULT_C,
-                        nv_rs_core::gpu::gp10x_mclk_p0::THERMAL_HARD_LATCH_C,
+                        temp_limits_c.0,
+                        temp_limits_c.1,
                     );
                 }
                 nv_rs_hwmon_update_gp10x_telemetry(
@@ -2091,7 +2092,7 @@ pub(crate) fn gp10x_publish_power_volt(
     }
     #[cfg(test)]
     {
-        let _ = (pci, volt_uv, power_mw, power_cap_mw, gpc_mhz);
+        let _ = (pci, volt_uv, power_mw, power_cap_mw, temp_limits_c, gpc_mhz);
     }
 }
 

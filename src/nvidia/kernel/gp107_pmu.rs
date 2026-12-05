@@ -1585,11 +1585,13 @@ impl Session {
             io.note(0x4c47_0265, top.rail.target_uv);
         }
         let power_cap_mw = cfg.effective_power_cap_mw(unsafe { nv_rs_gp10x_boost3_power_cap_w() });
+        let guard_cfg = gp10x_mclk_p0::ThermalGuard::for_pci_id(pci_id);
         crate::rmapi_node::gp10x_publish_power_volt(
             io.aperture.guard.pci_token(),
             initial_uv,
             idle_power_mw,
             power_cap_mw,
+            (guard_cfg.cooldown_default_c(), guard_cfg.hard_latch_c()),
             None,
         );
         Ok(Some(Boost3Box::new(
@@ -1661,7 +1663,18 @@ impl Session {
         let (vid_period, vid_base_uv, vid_scale_uv) = vid.calibration();
         let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
         let boost3 = if board.gp102 { Self::try_init_boost3(io, transport, tables, status, point, initial_uv)? } else { None };
-        let clock = RuntimeClock::allocate(tables.fll, tables.rom, vid, baseline, point, levels.highest_target(), board.gp102, boost3);
+        let thermal_guard = gp10x_mclk_p0::ThermalGuard::for_pci_id(pci_id);
+        let clock = RuntimeClock::allocate(
+            tables.fll,
+            tables.rom,
+            vid,
+            baseline,
+            point,
+            levels.highest_target(),
+            board.gp102,
+            thermal_guard,
+            boost3,
+        );
         if board.gp102 {
             let pci = io.aperture.guard.pci_token();
             if clock.is_ok() {
@@ -1693,7 +1706,11 @@ impl Session {
         let latched_before = clock.data().hardware.mclk_restore_failed;
         let restored = clock.data().hardware.restore(&mut io, &mut self.transport);
         let pci = io.aperture.guard.pci_token();
-        crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, 0, None);
+        let temp_limits = (
+            clock.data().hardware.thermal_guard.cooldown_default_c(),
+            clock.data().hardware.thermal_guard.hard_latch_c(),
+        );
+        crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, 0, temp_limits, None);
         crate::rmapi_node::gp10x_clear_vid_calibration(pci);
         if clock.data().hardware.boost3.is_some() && !self.transport.has_failed() {
             let _ = Self::unload_pmgr_power(&mut io, &mut self.transport);
@@ -1941,6 +1958,7 @@ impl RuntimeClock {
         self.data().hardware.has_pending_rollback()
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn allocate(
         fll: &[u8],
@@ -1950,6 +1968,7 @@ impl RuntimeClock {
         peak: OperatingPoint,
         highest_target: u32,
         gp102: bool,
+        thermal_guard: gp10x_mclk_p0::ThermalGuard,
         boost3: Option<Boost3Box>,
     ) -> Result<Self, NvStatus> {
         let allocation =
@@ -1995,7 +2014,7 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).mclk_touched).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_scope_checked).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_supported).write(false);
-            core::ptr::addr_of_mut!((*hardware).thermal_guard).write(gp10x_mclk_p0::ThermalGuard::new());
+            core::ptr::addr_of_mut!((*hardware).thermal_guard).write(thermal_guard);
             core::ptr::addr_of_mut!((*hardware).thermal_last_sample_ns).write(0);
             core::ptr::addr_of_mut!((*hardware).boost_tick_last_ns).write(0);
             core::ptr::addr_of_mut!((*hardware).boost3).write(boost3);
@@ -2246,11 +2265,16 @@ impl ClockHardware {
                 };
                 let power_cap_mw =
                     b3.cfg.effective_power_cap_mw(unsafe { nv_rs_gp10x_boost3_power_cap_w() });
+                let temp_limits = (
+                    self.thermal_guard.cooldown_default_c(),
+                    self.thermal_guard.hard_latch_c(),
+                );
                 crate::rmapi_node::gp10x_publish_power_volt(
                     pci,
                     self.baseline.rail.target_uv,
                     idle_mw,
                     power_cap_mw,
+                    temp_limits,
                     Some(self.baseline.clocks.gpc_khz / 2000),
                 );
             }
@@ -2327,11 +2351,16 @@ impl ClockHardware {
         } else {
             0
         };
+        let temp_limits = (
+            self.thermal_guard.cooldown_default_c(),
+            self.thermal_guard.hard_latch_c(),
+        );
         crate::rmapi_node::gp10x_publish_power_volt(
             io.aperture.guard.pci_token(),
             point.rail.target_uv,
             power_mw.unwrap_or(0),
             power_cap_mw,
+            temp_limits,
             Some(point.clocks.gpc_khz / 2000),
         );
     }
@@ -2348,6 +2377,10 @@ impl ClockHardware {
         let rated_power_mw = self.boost3.as_ref().map_or(0, |b3| {
             b3.cfg.effective_power_cap_mw(unsafe { nv_rs_gp10x_boost3_power_cap_w() })
         });
+        let temp_limits = (
+            self.thermal_guard.cooldown_default_c(),
+            self.thermal_guard.hard_latch_c(),
+        );
         if !self.raised {
             if let Some(b3) = self.boost3.as_mut() {
                 b3.inject_transition_56 = false;
@@ -2357,6 +2390,7 @@ impl ClockHardware {
                 self.current.rail.target_uv,
                 power_mw.unwrap_or(0),
                 rated_power_mw,
+                temp_limits,
                 None,
             );
             return;
@@ -2403,6 +2437,7 @@ impl ClockHardware {
                     hw.current.rail.target_uv,
                     power_mw.unwrap_or(0),
                     rated_power_mw,
+                    temp_limits,
                     Some(hw.current.clocks.gpc_khz / 2000),
                 );
             }
@@ -2458,6 +2493,7 @@ impl ClockHardware {
                     volt_uv,
                     0,
                     rated_power_mw,
+                    temp_limits,
                     gpc_mhz,
                 );
             }
@@ -2555,6 +2591,10 @@ impl ClockHardware {
             return;
         }
         let pci = io.aperture.guard.pci_token();
+        let temp_limits = (
+            self.thermal_guard.cooldown_default_c(),
+            self.thermal_guard.hard_latch_c(),
+        );
         let power_cap_mw = cfg.effective_power_cap_mw(unsafe { nv_rs_gp10x_boost3_power_cap_w() });
         let power_trusted =
             cfg.power_telemetry_trusted(unsafe { nv_rs_gp10x_boost3_p40_power_trust() });
@@ -2584,6 +2624,7 @@ impl ClockHardware {
                     self.baseline.rail.target_uv,
                     mw,
                     power_cap_mw,
+                    temp_limits,
                     None,
                 );
             }
@@ -2670,7 +2711,7 @@ impl ClockHardware {
                 b3.fast_tick_on = false;
             }
             unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
-            crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, power_cap_mw, Some(0));
+            crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, power_cap_mw, temp_limits, Some(0));
             io.note(0x4c47_026f, INVALID_STATE.0);
             return;
         }
@@ -2687,7 +2728,7 @@ impl ClockHardware {
                     b3.fast_tick_on = false;
                 }
                 unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
-                crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, power_cap_mw, Some(0));
+                crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, power_cap_mw, temp_limits, Some(0));
                 io.note(0x4c47_026f, INVALID_STATE.0);
                 return;
             }
@@ -2707,7 +2748,7 @@ impl ClockHardware {
                 cap_idx,
                 power_cap_mw,
                 cfg.thermal_target_c,
-                self.thermal_guard.p0_denied(),
+                self.thermal_guard.boost_denied(),
                 power_trusted,
             );
             let target = b3.ladder().get(outcome.target_idx).unwrap_or(b3.rated_point);
@@ -2742,6 +2783,7 @@ impl ClockHardware {
             self.current.rail.target_uv,
             power_mw.unwrap_or(0),
             power_cap_mw,
+            temp_limits,
             None,
         );
 
@@ -3230,7 +3272,8 @@ impl ClockHardware {
         has_active_owner: bool,
     ) {
         let pci = io.aperture.guard.pci_token();
-        let active = crate::adapter_start::effective_gp10x_mclk_p0(pci) != 0
+        let active = self.thermal_guard.always_active()
+            || crate::adapter_start::effective_gp10x_mclk_p0(pci) != 0
             || crate::adapter_start::effective_gp10x_boost3(pci) != 0
             || self.mclk_p0_active
             || self.boost3.is_some()
@@ -3255,16 +3298,24 @@ impl ClockHardware {
             .ok()
             .and_then(gp10x_mclk_p0::decode_gp100_temp_c);
         let trip_override_c = unsafe { nv_rs_gp10x_thermal_trip_c() };
+        let boost_active =
+            self.boost3_above_rated() || (self.thermal_guard.always_active() && self.raised);
         match self.thermal_guard.step_context(
             temp_c,
             self.mclk_p0_active,
-            self.boost3_above_rated(),
+            boost_active,
             trip_override_c,
         ) {
             gp10x_mclk_p0::ThermalAction::None => {}
             gp10x_mclk_p0::ThermalAction::StepDownMclkP8 => {
                 io.note(0x4c47_0240, temp_c.unwrap_or(0));
                 self.step_down_boost3_to_rated(io, transport);
+                if self.thermal_guard.context_boost_ended() {
+                    if let Some(b3) = self.boost3.as_mut() {
+                        b3.fast_tick_on = false;
+                    }
+                    unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
+                }
                 if let Err(err) = self.restore_mclk_p8(io, transport) {
                     io.note(0x4c47_0243, err.0);
                 }
