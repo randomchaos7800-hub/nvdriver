@@ -990,6 +990,7 @@ pub(crate) unsafe fn scrub_protected_video(lease: &GpuLease, chip: ChipId) -> Re
         Err(Error::Image) => (2, -22),
         Err(Error::NoEngine) => (3, -19),
         Err(Error::Timeout) => (4, -110),
+        Err(Error::RecoveryFailed) => (7, -5),
         Err(Error::Mailbox(mailbox)) => {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_0231, mailbox) };
             (5, -5)

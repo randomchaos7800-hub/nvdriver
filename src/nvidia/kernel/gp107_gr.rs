@@ -319,8 +319,8 @@ impl Topology {
     /// gf100_gr_oneinit: GPC/TPC/PPC discovery from hardware, then the screen tile map.
     fn read(guard: &mut LockedGpuRegisters, id: ChipId) -> Result<Self, i32> {
         let chip = chip_gr(id);
-        let gpc_config = guard.read(0x409604)?;
-        let rop_config = guard.read(0x12006c)?;
+        let gpc_config = super::gp107_firmware::read_pri_status(guard, 0x409604)?;
+        let rop_config = super::gp107_firmware::read_pri_status(guard, 0x12006c)?;
         let gpcs = (gpc_config & 0x1f) as usize;
         let rops = rop_config & 0xff;
         let pci = guard.pci_token();
@@ -337,7 +337,8 @@ impl Topology {
             tpc_total: 0, tpc_max: 0, ppc_tpc_min: 0, ppc_tpc_max: 0, row_offset: 1,
         };
         for gpc in 0..gpcs {
-            let tpc_config = guard.read(gpc_register(gpc, 0x2608))?;
+            let tpc_config =
+                super::gp107_firmware::read_pri_status(guard, gpc_register(gpc, 0x2608))?;
             unsafe { nv_rs_bringup_note(pci, 0x4c47_00f0 + gpc as u32, tpc_config) };
             let tpcs = tpc_config & 0xff;
             if !(1..=chip.tpc_nr.min(MAX_TPCS_PER_GPC)).contains(&tpcs) {
@@ -347,7 +348,10 @@ impl Topology {
             t.tpc_total += tpcs as u8;
             t.tpc_max = t.tpc_max.max(tpcs as u8);
             for ppc in 0..chip.ppc_nr {
-                let mask = guard.read(gpc_register(gpc, 0x0c30 + ppc as u32 * 4))? & 0xff;
+                let mask = super::gp107_firmware::read_pri_status(
+                    guard,
+                    gpc_register(gpc, 0x0c30 + ppc as u32 * 4),
+                )? & 0xff;
                 if mask == 0 {
                     continue;
                 }

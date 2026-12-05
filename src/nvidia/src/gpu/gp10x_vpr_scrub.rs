@@ -18,6 +18,7 @@ pub const TOP_NVDEC: u32 = 0x10;
 const TOP: u32 = 0x2_2700;
 const PMC_ENABLE: u32 = 0x200;
 const BLOCK: usize = 0x100;
+const IMEM_LIMIT: u32 = 0x1_0000;
 
 pub trait Io: RegisterIo {
     fn delay_us(&mut self, microseconds: u32);
@@ -31,6 +32,8 @@ pub enum Error {
     /// The TOP table has no NVDEC with an address and a reset bit.
     NoEngine,
     Timeout,
+    /// NVDEC did not halt and could not be confirmed disabled afterward.
+    RecoveryFailed,
     /// The scrubber halted with this value in mailbox 0 instead of 0.
     Mailbox(u32),
     StillLocked,
@@ -139,10 +142,17 @@ impl<'a> Scrubber<'a> {
         if !blocks(plain_size)
             || !blocks(secure_size)
             || !(plain_base as usize).is_multiple_of(BLOCK)
+            || secure_offset & 3 != 0
         {
             return None;
         }
         if data_size == 0 || data_size & 3 != 0 || data_base & 3 != 0 {
+            return None;
+        }
+        let secure_base = secure_offset.checked_next_multiple_of(BLOCK as u32)?;
+        if plain_base.checked_add(plain_size)? > IMEM_LIMIT
+            || secure_base.checked_add(secure_size)? > IMEM_LIMIT
+        {
             return None;
         }
         range(image, 0, plain_size)?;
@@ -157,7 +167,7 @@ impl<'a> Scrubber<'a> {
             patch: patch as usize,
             plain_base,
             plain_bytes: plain_size as usize,
-            secure_base: secure_offset.checked_next_multiple_of(BLOCK as u32)?,
+            secure_base,
             secure: (secure_offset as usize, secure_size as usize),
             data: (data_base as usize, data_size as usize),
         })
@@ -200,6 +210,16 @@ fn disable<I: Io>(io: &mut I, engine: Engine) -> Result<(), Error> {
     mask(io, engine.base + 0x048, 3, 0)?;
     io.write32(engine.base + 0x014, u32::MAX)?;
     Ok(mask(io, PMC_ENABLE, engine.reset, 0)?)
+}
+
+fn disable_and_verify<I: Io>(io: &mut I, engine: Engine) -> bool {
+    if disable(io, engine).is_err() {
+        return false;
+    }
+    matches!(
+        io.read32(PMC_ENABLE),
+        Ok(pmc) if pmc != u32::MAX && (pmc >> 20) != 0xbad && pmc & engine.reset == 0
+    )
 }
 
 /// gm200_flcn_pio_imem_wr_init and _wr (falcon/gm200.c:97-112) under nvkm_falcon_pio_wr.
@@ -267,17 +287,31 @@ fn boot<I: Io>(io: &mut I, scrubber: &Scrubber<'_>, engine: Engine) -> Result<()
     io.write32(engine.base + 0x100, 2)?;
     let mut halted = false;
     for _ in 0..200_000 {
-        if io.read32(engine.base + 0x100)? & 0x10 != 0 {
+        let status = match io.read32(engine.base + 0x100) {
+            Ok(v) => v,
+            Err(err) => {
+                if !disable_and_verify(io, engine) {
+                    return Err(Error::RecoveryFailed);
+                }
+                return Err(Error::Register(err));
+            }
+        };
+        if status & 0x10 != 0 {
             halted = true;
             break;
         }
         io.delay_us(10);
     }
-    let mailbox = io.read32(engine.base + 0x040)?;
-    io.read32(engine.base + 0x044)?;
     if !halted {
+        let _ = io.read32(engine.base + 0x040);
+        let _ = io.read32(engine.base + 0x044);
+        if !disable_and_verify(io, engine) {
+            return Err(Error::RecoveryFailed);
+        }
         return Err(Error::Timeout);
     }
+    let mailbox = io.read32(engine.base + 0x040)?;
+    io.read32(engine.base + 0x044)?;
     if mailbox != 0 {
         return Err(Error::Mailbox(mailbox));
     }
@@ -315,6 +349,7 @@ mod tests {
         started: bool,
         halts: bool,
         releases: bool,
+        ignore_pmc_disable: bool,
         mailbox: u32,
         top: [u32; 6],
     }
@@ -330,6 +365,7 @@ mod tests {
                 started: false,
                 halts: true,
                 releases: true,
+                ignore_pmc_disable: false,
                 mailbox: 0,
                 top: [
                     // GR: type 0, a chain of three entries.
@@ -362,7 +398,11 @@ mod tests {
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             self.writes.push((offset, value));
             match offset {
-                PMC_ENABLE => self.pmc = value,
+                PMC_ENABLE => {
+                    if !self.ignore_pmc_disable || (value & (1 << 15)) != 0 {
+                        self.pmc = value;
+                    }
+                }
                 VPR_INFO => self.vpr_index = value & 3,
                 o if o == NVDEC + 0x100 && value == 2 => {
                     self.started = true;
@@ -566,5 +606,35 @@ mod tests {
         let mut device = Device::new();
         device.halts = false;
         assert_eq!(scrub(&mut device, &blob(0x100)), Err(Error::Timeout));
+        assert_eq!(device.pmc & (1 << 15), 0);
+
+        let mut device = Device::new();
+        device.halts = false;
+        device.ignore_pmc_disable = true;
+        assert_eq!(scrub(&mut device, &blob(0x100)), Err(Error::RecoveryFailed));
+        assert_ne!(device.pmc & (1 << 15), 0);
+    }
+
+    #[test]
+    fn rejects_unaligned_secure_offset_and_out_of_range_imem_addresses() {
+        let mut bad = blob(0x200);
+        // Set secure_offset (entry 5 at 0x148 + 20 = 0x15c) to 0x101 (unaligned) and patch to 0x100.
+        bad[0x140..0x144].copy_from_slice(&0x100u32.to_le_bytes());
+        bad[0x15c..0x160].copy_from_slice(&0x101u32.to_le_bytes());
+        let mut device = Device::new();
+        assert_eq!(scrub(&mut device, &bad), Err(Error::Image));
+        assert!(device.writes.is_empty());
+
+        // plain_base with bit 28 (IMEMC SECURE flag) set must be rejected.
+        let mut bad = blob(0x100);
+        bad[0x148..0x14c].copy_from_slice(&(1u32 << 28).to_le_bytes());
+        assert_eq!(scrub(&mut device, &bad), Err(Error::Image));
+        assert!(device.writes.is_empty());
+
+        // plain_base + plain_size past 64 KiB IMEM address field must be rejected.
+        let mut bad = blob(0x100);
+        bad[0x148..0x14c].copy_from_slice(&0x1_0000u32.to_le_bytes());
+        assert_eq!(scrub(&mut device, &bad), Err(Error::Image));
+        assert!(device.writes.is_empty());
     }
 }
