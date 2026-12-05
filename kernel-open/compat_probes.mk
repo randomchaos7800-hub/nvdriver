@@ -70,6 +70,14 @@ ifeq ($(shell grep -A4 '\*fb_create' $(NV_RS_DRM_MODE_CFG_H) 2>/dev/null | grep 
 ccflags-y += -DNV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO
 endif
 
+# The atomic state container was renamed from struct drm_atomic_state to
+# struct drm_atomic_commit (seen in 7.3); the plane and CRTC helper callbacks
+# take the renamed type there.
+NV_RS_DRM_ATOMIC_H := $(srctree)/include/drm/drm_atomic.h
+ifeq ($(shell grep -Eq '^struct[[:space:]]+drm_atomic_commit[[:space:]]*\{' $(NV_RS_DRM_ATOMIC_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_ATOMIC_COMMIT
+endif
+
 NV_RS_DRM_GEM_H := $(srctree)/include/drm/drm_gem.h
 ifeq ($(shell grep -q 'struct iosys_map' $(NV_RS_DRM_GEM_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_IOSYS_MAP
