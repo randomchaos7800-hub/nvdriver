@@ -4905,6 +4905,27 @@ impl LiveEngine {
         }
     }
 
+    /// One idle step of a PFIFO PENDING wait (runlist update `0x2284 + 8*rl`, TSG preempt
+    /// `0x2634`) made under the RM API node lock: 1 us delay, and on Pascal every 64th poll
+    /// a look at PGRAPH's stall interrupt.
+    ///
+    /// Both PENDING bits clear only once the engine has saved the running TSG's context.
+    /// A channel that executed a software method (`0x400100` bit 4) holds PGRAPH until
+    /// `service_interrupts` emulates the method and acknowledges it, so the context
+    /// switch (`0x2640` busy | chsw | save | load) cannot finish. The GP102 IRQ thread
+    /// (`gp102_events`) services that interrupt under a *tried* node lock, and the caller
+    /// of this wait holds that lock, so without servicing here the wait can only time out.
+    #[inline(never)]
+    fn pfifo_wait_idle(&mut self, polls: u32) {
+        unsafe { nv_rs_os_busy_us(1) };
+        if (polls & 63) == 63 && self.arch_mode.is_pascal() {
+            let gr_intr = self.rd32(0x40_0100);
+            if gr_intr != 0 && gr_intr != u32::MAX {
+                self.service_interrupts();
+            }
+        }
+    }
+
     /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`) and PGRAPH
     /// interrupts/SW methods (`0x400100`, `_nv032696rm` -> `_nv031677rm`:
     /// `0x023c` `_nv033593rm`, `0x0238` `_nv033606rm`, `0x0250` `_nv033585rm`).
@@ -5021,31 +5042,39 @@ impl RegisterIo for LiveEngine {
     }
 }
 
+/// Polls `NV_PFIFO_ENG_RUNLIST` PENDING (bit 20) for up to 50 ms. `idle` gets the context and
+/// the number of polls done so far; it delays 1 us and may service interrupts (see
+/// `LiveEngine::pfifo_wait_idle`).
 #[inline]
-fn runlist_wait_loop(mut read_eng_rl: impl FnMut() -> u32, mut delay_1us: impl FnMut()) -> bool {
-    for _ in 0..50_000 {
-        let v = read_eng_rl();
+fn runlist_wait_loop<C: ?Sized>(
+    ctx: &mut C,
+    mut read_eng_rl: impl FnMut(&mut C) -> u32,
+    mut idle: impl FnMut(&mut C, u32),
+) -> bool {
+    for i in 0..50_000 {
+        let v = read_eng_rl(ctx);
         if v == u32::MAX {
             return false;
         }
         if (v & (1 << 20)) == 0 {
             return true;
         }
-        delay_1us();
+        idle(ctx, i);
     }
     false
 }
 
 #[inline]
-fn preempt_wait_loop(
+fn preempt_wait_loop<C: ?Sized>(
+    ctx: &mut C,
     timeout_us: Option<u32>,
-    mut read_preempt: impl FnMut() -> u32,
-    mut delay_1us: impl FnMut(),
+    mut read_preempt: impl FnMut(&mut C) -> u32,
+    mut idle: impl FnMut(&mut C, u32),
 ) -> NvStatus {
     let budget = timeout_us.unwrap_or(50_000);
     let mut elapsed = 0u32;
     loop {
-        let v = read_preempt();
+        let v = read_preempt(ctx);
         if v == u32::MAX {
             return NvStatus(0x65);
         }
@@ -5055,7 +5084,7 @@ fn preempt_wait_loop(
         if elapsed >= budget {
             return NvStatus(0x65);
         }
-        delay_1us();
+        idle(ctx, elapsed);
         elapsed += 1;
     }
 }
@@ -5563,8 +5592,9 @@ impl Engine for LiveEngine {
         }
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
         let cleared = runlist_wait_loop(
-            || self.rd32(eng_rl_reg),
-            || unsafe { nv_rs_os_busy_us(1) },
+            self,
+            |eng| eng.rd32(eng_rl_reg),
+            |eng, polls| eng.pfifo_wait_idle(polls),
         );
         if cleared {
             self.runlist_pending[rl] = [false; 2];
@@ -5738,18 +5768,11 @@ impl Engine for LiveEngine {
         // clear before returning, so subsequent CCSR unbind (`0x800000 + 8*ch = 0`) never races
         // with PFIFO runlist parsing and raises NV_PFIFO_INTR_0_BIND_ERROR (0x2100 bit 0).
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
-        let mut cleared = false;
-        for _ in 0..50_000 {
-            let v = self.rd32(eng_rl_reg);
-            if v == u32::MAX {
-                break;
-            }
-            if v & (1 << 20) == 0 {
-                cleared = true;
-                break;
-            }
-            unsafe { nv_rs_os_busy_us(1) };
-        }
+        let cleared = runlist_wait_loop(
+            self,
+            |eng| eng.rd32(eng_rl_reg),
+            |eng, polls| eng.pfifo_wait_idle(polls),
+        );
         if cleared {
             self.runlist_pending[rl] = [false; 2];
         } else {
@@ -5820,9 +5843,10 @@ impl Engine for LiveEngine {
         self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
         if wait {
             let st = preempt_wait_loop(
+                self,
                 timeout_us,
-                || self.rd32(TSG_PREEMPT_REG),
-                || unsafe { nv_rs_os_busy_us(1) },
+                |eng| eng.rd32(TSG_PREEMPT_REG),
+                |eng, polls| eng.pfifo_wait_idle(polls),
             );
             self.flush_bus();
             return st;
@@ -7858,41 +7882,79 @@ mod tests {
     #[test]
     fn preempt_wait_honors_manual_timeout_budget_and_default() {
         let mut sleeps = 0u32;
-        let st_5ms = preempt_wait_loop(Some(5_000), || 1 << 20, || sleeps += 1);
+        let st_5ms = preempt_wait_loop(&mut sleeps, Some(5_000), |_| 1 << 20, |n, _| *n += 1);
         assert_eq!(st_5ms, NvStatus(0x65));
         assert_eq!(sleeps, 5_000);
 
         let mut zero_sleeps = 0u32;
-        let st_0 = preempt_wait_loop(Some(0), || 1 << 20, || zero_sleeps += 1);
+        let st_0 = preempt_wait_loop(&mut zero_sleeps, Some(0), |_| 1 << 20, |n, _| *n += 1);
         assert_eq!(st_0, NvStatus(0x65));
         assert_eq!(zero_sleeps, 0);
 
-        let ok_sleeps = Cell::new(0u32);
+        let mut ok_sleeps = 0u32;
         let st_ok = preempt_wait_loop(
+            &mut ok_sleeps,
             Some(5_000),
-            || if ok_sleeps.get() >= 3 { 0 } else { 1 << 20 },
-            || ok_sleeps.set(ok_sleeps.get() + 1),
+            |n| if *n >= 3 { 0 } else { 1 << 20 },
+            |n, _| *n += 1,
         );
         assert_eq!(st_ok, status::OK);
-        assert_eq!(ok_sleeps.get(), 3);
+        assert_eq!(ok_sleeps, 3);
 
         let mut def_sleeps = 0u32;
-        let st_def = preempt_wait_loop(None, || 1 << 20, || def_sleeps += 1);
+        let st_def = preempt_wait_loop(&mut def_sleeps, None, |_| 1 << 20, |n, _| *n += 1);
         assert_eq!(st_def, NvStatus(0x65));
         assert_eq!(def_sleeps, 50_000);
     }
 
+    /// The idle step sees every poll index, so a servicer hooked into it (the GR
+    /// software-method service of `pfifo_wait_idle`) can unblock the PENDING bit.
+    #[test]
+    fn pfifo_waits_clear_once_the_idle_step_services_the_blocker() {
+        // (gr_intr_pending, polls seen)
+        let mut state = (true, 0u32);
+        let cleared = runlist_wait_loop(
+            &mut state,
+            |s| if s.0 { 1 << 20 } else { 0 },
+            |s, polls| {
+                assert_eq!(polls, s.1);
+                s.1 += 1;
+                if (polls & 63) == 63 {
+                    s.0 = false;
+                }
+            },
+        );
+        assert!(cleared);
+        assert_eq!(state.1, 64);
+
+        let mut state = (true, 0u32);
+        let st = preempt_wait_loop(
+            &mut state,
+            None,
+            |s| if s.0 { 1 << 20 } else { 0 },
+            |s, polls| {
+                s.1 += 1;
+                if (polls & 63) == 63 {
+                    s.0 = false;
+                }
+            },
+        );
+        assert_eq!(st, status::OK);
+        assert_eq!(state.1, 64);
+    }
+
     #[test]
     fn runlist_wait_loop_clears_or_times_out() {
-        let sleeps = Cell::new(0u32);
+        let mut sleeps = 0u32;
         assert!(runlist_wait_loop(
-            || if sleeps.get() >= 2 { 0 } else { 1 << 20 },
-            || sleeps.set(sleeps.get() + 1),
+            &mut sleeps,
+            |n| if *n >= 2 { 0 } else { 1 << 20 },
+            |n, _| *n += 1,
         ));
-        assert_eq!(sleeps.get(), 2);
+        assert_eq!(sleeps, 2);
 
         let mut timeout_sleeps = 0u32;
-        assert!(!runlist_wait_loop(|| 1 << 20, || timeout_sleeps += 1));
+        assert!(!runlist_wait_loop(&mut timeout_sleeps, |_| 1 << 20, |n, _| *n += 1));
         assert_eq!(timeout_sleeps, 50_000);
     }
 
