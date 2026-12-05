@@ -86,6 +86,10 @@ static int nv_rs_rmapi_read32(void *cookie, u64 offset, u32 *value)
 {
     return nv_rs_pci_read32(cookie, offset, value);
 }
+static int nv_rs_rmapi_write32(void *cookie, u64 offset, u32 value)
+{
+    return nv_rs_pci_write32(cookie, offset, value);
+}
 static void nv_rs_rmapi_release(void *cookie)
 {
     nv_rs_pci_put(cookie);
@@ -212,9 +216,12 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (error < 0)
         dev_warn(&pdev->dev, "not listed on the RM API control node (%d)\n", error);
     else {
-        if (nv_rs_pci_get(lease) &&
-            nv_rs_rmapi_node_gpu_reader(pdev, nv_rs_rmapi_read32, nv_rs_rmapi_release, lease))
-            nv_rs_pci_put(lease);
+        if (nv_rs_pci_get(lease)) {
+            if (nv_rs_rmapi_node_gpu_reader(pdev, nv_rs_rmapi_read32, nv_rs_rmapi_release, lease))
+                nv_rs_pci_put(lease);
+            else
+                nv_rs_rmapi_node_gpu_writer(pdev, nv_rs_rmapi_write32);
+        }
         nv_rs_rmapi_node_gpu_runtime(pdev, owner);
     }
     if (nv_rs_hwmon_register(pdev) < 0)
