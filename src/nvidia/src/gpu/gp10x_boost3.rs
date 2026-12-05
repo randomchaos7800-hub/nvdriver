@@ -30,7 +30,8 @@ use super::{
     gp107_clock_programs::ClockPrograms,
     gp107_clock_pstate::ClockPstates,
     gp107_clock_transition::{
-        slave_frequency, FllClocks, LogicRail, OperatingPoint, GPC2CLK, SYS2CLK, XBAR2CLK,
+        slave_frequency, BoostAnchor, FllClocks, LogicRail, OperatingPoint, GPC2CLK, SYS2CLK,
+        XBAR2CLK,
     },
     gp107_voltage,
     gp10x_mclk_p0::PCI_ID_GTX_1080_TI,
@@ -83,8 +84,11 @@ pub const PMGR_PWR_CHANNEL_STATUS_SCRATCH: usize = 0x60;
 /// observed in mmiotrace L809692 as `0x00104ece` = 1,068,750 uV).
 pub const MAX_BOOST3_VOLTAGE_UV: u32 = 1_068_750;
 pub const MIN_BOOST3_VREL_UV: u32 = 900_000;
-/// Hard ceiling matching stock `nvidia-smi` Max Clocks (1987 MHz SM = 3974 MHz GPC2CLK).
+/// Hard ceiling matching stock `nvidia-smi` Max Clocks on GTX 1080 Ti (1987 MHz SM = 3974 MHz GPC2CLK).
 pub const MAX_BOOST3_GPC2_MHZ: u16 = 3_974;
+/// Tesla P40 (`10de:1b38`) PCI vendor/device word and P0 GPC2CLK ceiling (1531 MHz SM = 3062 MHz GPC2CLK).
+pub const PCI_ID_TESLA_P40: u32 = 0x1b38_10de;
+pub const MAX_P40_BOOST3_GPC2_MHZ: u16 = 3_062;
 pub const MAX_FACTORY_DELTA_KHZ: i32 = 200_000;
 
 pub const MIN_POWER_LIMIT_MW: u32 = 125_000;
@@ -549,6 +553,91 @@ pub enum Boost3Refusal {
     LadderBuild = 10,
 }
 
+impl Boost3Refusal {
+    /// Human-readable explanation for clean Boost 3.0 refusal.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::UnsupportedDevice => "unsupported device (no Boost 3.0 board profile)",
+            Self::BitOrPerfToken => "missing or unsupported BIT / Perf v2 token",
+            Self::VoltRailTable => "unsupported or missing VoltRail table",
+            Self::PowerPolicyTable => {
+                "unsupported Power Policy table (requires v3.0, header >= 38 B, entry >= 46 B, valid 0x21 total-GPU limits)"
+            }
+            Self::ThermalPolicyTable => {
+                "unsupported Thermal Policy table (requires v1.0 with valid target policy index and 65..=84 C target)"
+            }
+            Self::Ina3221Vbios => "unsupported or missing INA3221 VBIOS sensor/DCB entry",
+            Self::FactoryOcTable => "unsupported Factory OC table or out-of-range delta",
+            Self::Ina3221LiveProbe => "INA3221 live PMGR probe failed",
+            Self::PmuVfeMonitor => "PMU VFE monitor RPC failed",
+            Self::LadderBuild => "Boost 3.0 VF ladder has fewer than 2 operating points",
+        }
+    }
+}
+
+/// Static per-board GP102 Boost 3.0 profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Boost3BoardProfile {
+    pub name: &'static str,
+    pub pci_id: u32,
+    pub boot0_arch: u32,
+    pub boot0_impl: u32,
+    pub anchor: BoostAnchor,
+    pub max_gpc2_mhz: u16,
+    pub max_rated_power_mw: u32,
+}
+
+pub const BOOST3_BOARD_PROFILES: &[Boost3BoardProfile] = &[
+    Boost3BoardProfile {
+        name: "GTX 1080 Ti",
+        pci_id: PCI_ID_GTX_1080_TI,
+        boot0_arch: 0x130,
+        boot0_impl: 0x2,
+        anchor: BoostAnchor::TurboOrBase,
+        max_gpc2_mhz: MAX_BOOST3_GPC2_MHZ,
+        max_rated_power_mw: MAX_RATED_POWER_MW,
+    },
+    Boost3BoardProfile {
+        name: "Tesla P40",
+        pci_id: PCI_ID_TESLA_P40,
+        boot0_arch: 0x130,
+        boot0_impl: 0x2,
+        anchor: BoostAnchor::BaseOnly,
+        max_gpc2_mhz: MAX_P40_BOOST3_GPC2_MHZ,
+        max_rated_power_mw: MAX_RATED_POWER_MW,
+    },
+];
+
+/// Look up the static Boost 3.0 board profile matching `(boot0, pci_id)`.
+pub const fn boost3_board_profile(boot0: u32, pci_id: u32) -> Option<&'static Boost3BoardProfile> {
+    let id = BootId::decode(boot0, 0);
+    let mut i = 0usize;
+    while i < BOOST3_BOARD_PROFILES.len() {
+        let profile = &BOOST3_BOARD_PROFILES[i];
+        if profile.pci_id == pci_id
+            && id.boot0_arch == profile.boot0_arch
+            && id.boot0_impl == profile.boot0_impl
+        {
+            return Some(profile);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Select the VPState base-clock anchor row for a PCI vendor/device ID.
+/// Defaults to `TurboOrBase` so GTX 1080 Ti, GP107, and unlisted boards keep existing behavior.
+pub const fn boost_anchor_for_pci_id(pci_id: u32) -> BoostAnchor {
+    let mut i = 0usize;
+    while i < BOOST3_BOARD_PROFILES.len() {
+        if BOOST3_BOARD_PROFILES[i].pci_id == pci_id {
+            return BOOST3_BOARD_PROFILES[i].anchor;
+        }
+        i += 1;
+    }
+    BoostAnchor::TurboOrBase
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ina3221Config {
     pub port: u32,
@@ -558,11 +647,25 @@ pub struct Ina3221Config {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Boost3VbiosConfig {
+    pub anchor: BoostAnchor,
+    pub max_gpc2_mhz: u16,
     pub factory_delta_khz: i32,
     pub rel_vfe_idx: u8,
     pub rated_power_mw: u32,
     pub thermal_target_c: u32,
     pub ina3221: Ina3221Config,
+}
+
+/// Independent per-table parse results for offline diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Boost3VbiosProbe {
+    pub profile: Option<&'static Boost3BoardProfile>,
+    pub factory_delta_khz: Result<i32, Boost3Refusal>,
+    pub rel_vfe_idx: Result<u8, Boost3Refusal>,
+    pub rated_power_mw: Result<u32, Boost3Refusal>,
+    pub thermal_target_c: Result<u32, Boost3Refusal>,
+    pub ina3221: Result<Ina3221Config, Boost3Refusal>,
+    pub config: Result<Boost3VbiosConfig, Boost3Refusal>,
 }
 
 fn read_u16(bytes: &[u8], off: usize) -> Option<u16> {
@@ -580,13 +683,9 @@ fn read_i32(bytes: &[u8], off: usize) -> Option<i32> {
     Some(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-/// Scope check for GP102 GTX 1080 Ti (`10de:1b06`, `arch == 0x130 && impl == 0x2`).
+/// Scope check for GP102 boards with a Boost 3.0 profile (`arch == 0x130 && impl == 0x2`).
 pub const fn gp102_boost3_in_scope(boot0: u32, pci_id: u32) -> bool {
-    if pci_id != PCI_ID_GTX_1080_TI {
-        return false;
-    }
-    let id = BootId::decode(boot0, 0);
-    id.boot0_arch == 0x130 && id.boot0_impl == 0x2
+    boost3_board_profile(boot0, pci_id).is_some()
 }
 
 fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refusal> {
@@ -637,11 +736,17 @@ fn parse_volt_rail_rel_vfe(rom: &[u8], perf: &[u8]) -> Result<u8, Boost3Refusal>
     Ok(rel_vfe)
 }
 
-fn parse_rated_power_mw(rom: &[u8], perf: &[u8]) -> Result<u32, Boost3Refusal> {
+fn parse_rated_power_mw(
+    rom: &[u8],
+    perf: &[u8],
+    max_rated_power_mw: u32,
+) -> Result<u32, Boost3Refusal> {
     let ptr = read_u32(perf, BIT_P_POWER_POLICY_PTR)
         .filter(|&p| p != 0)
         .ok_or(Boost3Refusal::PowerPolicyTable)? as usize;
     let tbl = rom.get(ptr..).ok_or(Boost3Refusal::PowerPolicyTable)?;
+    // Fail closed on headers shorter than 38 B (e.g. Tesla P40's 37-byte header) rather than
+    // guessing unverified header/entry offsets or limits.
     if tbl.len() < 38 || tbl[0] != 0x30 || tbl[1] < 38 || tbl[2] < 46 || tbl[3] == 0 {
         return Err(Boost3Refusal::PowerPolicyTable);
     }
@@ -662,7 +767,7 @@ fn parse_rated_power_mw(rom: &[u8], perf: &[u8]) -> Result<u32, Boost3Refusal> {
             {
                 return Err(Boost3Refusal::PowerPolicyTable);
             }
-            return Ok(rated_mw.min(MAX_RATED_POWER_MW));
+            return Ok(rated_mw.min(max_rated_power_mw));
         }
     }
     Err(Boost3Refusal::PowerPolicyTable)
@@ -793,9 +898,9 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
 impl Boost3VbiosConfig {
     /// Parse and structurally validate all VBIOS inputs required for GP102 Boost 3.0.
     pub fn from_rom(rom: &[u8], boot0: u32, pci_id: u32) -> Result<Self, Boost3Refusal> {
-        if !gp102_boost3_in_scope(boot0, pci_id) {
+        let Some(profile) = boost3_board_profile(boot0, pci_id) else {
             return Err(Boost3Refusal::UnsupportedDevice);
-        }
+        };
         let bit = rom_bit::locate(rom, 0).map_err(|_| Boost3Refusal::BitOrPerfToken)?;
         if bit.status != NvStatus::OK {
             return Err(Boost3Refusal::BitOrPerfToken);
@@ -804,16 +909,60 @@ impl Boost3VbiosConfig {
             .map_err(|_| Boost3Refusal::BitOrPerfToken)?;
         let factory_delta_khz = parse_factory_oc_delta_khz(rom, perf)?;
         let rel_vfe_idx = parse_volt_rail_rel_vfe(rom, perf)?;
-        let rated_power_mw = parse_rated_power_mw(rom, perf)?;
+        let rated_power_mw = parse_rated_power_mw(rom, perf, profile.max_rated_power_mw)?;
         let thermal_target_c = parse_thermal_target_c(rom, perf)?;
         let ina3221 = parse_ina3221_vbios(rom, perf)?;
         Ok(Self {
+            anchor: profile.anchor,
+            max_gpc2_mhz: profile.max_gpc2_mhz,
             factory_delta_khz,
             rel_vfe_idx,
             rated_power_mw,
             thermal_target_c,
             ina3221,
         })
+    }
+
+    /// Evaluate each Boost 3.0 VBIOS table independently without short-circuiting.
+    pub fn probe_rom(rom: &[u8], boot0: u32, pci_id: u32) -> Boost3VbiosProbe {
+        let profile = boost3_board_profile(boot0, pci_id);
+        let perf = rom_bit::locate(rom, 0)
+            .ok()
+            .filter(|bit| bit.status == NvStatus::OK)
+            .and_then(|bit| {
+                gp107_voltage::token_v2(rom, bit.offset, rom_bit::BitTokenId::Perf).ok()
+            });
+        let Some(perf) = perf else {
+            return Boost3VbiosProbe {
+                profile,
+                factory_delta_khz: Err(Boost3Refusal::BitOrPerfToken),
+                rel_vfe_idx: Err(Boost3Refusal::BitOrPerfToken),
+                rated_power_mw: Err(Boost3Refusal::BitOrPerfToken),
+                thermal_target_c: Err(Boost3Refusal::BitOrPerfToken),
+                ina3221: Err(Boost3Refusal::BitOrPerfToken),
+                config: if profile.is_none() {
+                    Err(Boost3Refusal::UnsupportedDevice)
+                } else {
+                    Err(Boost3Refusal::BitOrPerfToken)
+                },
+            };
+        };
+        let max_power_mw = profile.map_or(MAX_RATED_POWER_MW, |p| p.max_rated_power_mw);
+        let factory_delta_khz = parse_factory_oc_delta_khz(rom, perf);
+        let rel_vfe_idx = parse_volt_rail_rel_vfe(rom, perf);
+        let rated_power_mw = parse_rated_power_mw(rom, perf, max_power_mw);
+        let thermal_target_c = parse_thermal_target_c(rom, perf);
+        let ina3221 = parse_ina3221_vbios(rom, perf);
+        let config = Self::from_rom(rom, boot0, pci_id);
+        Boost3VbiosProbe {
+            profile,
+            factory_delta_khz,
+            rel_vfe_idx,
+            rated_power_mw,
+            thermal_target_c,
+            ina3221,
+            config,
+        }
     }
 }
 
@@ -1125,6 +1274,29 @@ impl Boost3Ladder {
         factory_delta_khz: i32,
         vrel_uv: u32,
     ) -> Result<usize, NvStatus> {
+        self.populate_from_curve_capped(
+            rom,
+            fll,
+            status,
+            rated_peak,
+            factory_delta_khz,
+            vrel_uv,
+            MAX_BOOST3_GPC2_MHZ,
+        )
+    }
+
+    /// Populate ladder in-place with an explicit per-board GPC2CLK ceiling (in MHz).
+    #[inline(never)]
+    pub fn populate_from_curve_capped(
+        &mut self,
+        rom: &[u8],
+        fll: &[u8],
+        status: &[u8],
+        rated_peak: OperatingPoint,
+        factory_delta_khz: i32,
+        vrel_uv: u32,
+        max_board_gpc2_mhz: u16,
+    ) -> Result<usize, NvStatus> {
         let pstates = ClockPstates::from_rom(rom)?;
         let active = pstates.state_by_id(0).ok_or(NvStatus::NOT_SUPPORTED)?;
         let domains = ClockDomains::from_rom(rom)?;
@@ -1140,7 +1312,7 @@ impl Boost3Ladder {
         let max_gpc_mhz = active.clocks[usize::from(GPC_DOMAIN)]
             .max_mhz
             .saturating_add(delta_mhz)
-            .min(MAX_BOOST3_GPC2_MHZ);
+            .min(max_board_gpc2_mhz.min(MAX_BOOST3_GPC2_MHZ));
         let max_uv = vrel_uv.min(MAX_BOOST3_VOLTAGE_UV);
         let min_uv = rated_peak.rail.minimum_uv;
 
