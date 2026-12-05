@@ -8390,7 +8390,13 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
     let mut writes = UserWrites::default();
     let user = caller(42, true, 1);
     let client = root(&mut node, &user);
-    let (rc, device) = alloc(&mut node, &user, client, CLASS_DEVICE, &device_block(client));
+    let (rc, device) = alloc(
+        &mut node,
+        &user,
+        client,
+        CLASS_DEVICE,
+        &device_block(client),
+    );
     assert_eq!(rc, 0);
     let (rc, subdevice) = alloc(&mut node, &user, device, CLASS_SUBDEVICE, &[0; 4]);
     assert_eq!(rc, 0);
@@ -8469,7 +8475,10 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
             escape: escape::RM_ALLOC,
             control_node: true,
         };
-        assert_eq!(node.execute_with(os, &call, &mut t, &mut p, &mut UserWrites::default()), 0);
+        assert_eq!(
+            node.execute_with(os, &call, &mut t, &mut p, &mut UserWrites::default()),
+            0
+        );
         assert_eq!(word(&t, 40), status::OK.0);
     };
     alloc_sys(&mut node, &mut os, 0x3001, true);
@@ -8487,7 +8496,10 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
         t[0..4].copy_from_slice(&client.to_le_bytes());
         t[4..8].copy_from_slice(&device.to_le_bytes());
         t[8..12].copy_from_slice(&h.to_le_bytes());
-        assert_eq!(node.execute_with(&mut os, &free_call, &mut t, &mut [], &mut writes), 0);
+        assert_eq!(
+            node.execute_with(&mut os, &free_call, &mut t, &mut [], &mut writes),
+            0
+        );
         assert_eq!(word(&t, 12), status::OK.0);
         assert_eq!(os.flushes.len(), expect_flushes);
     }

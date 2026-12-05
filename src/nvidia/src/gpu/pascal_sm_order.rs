@@ -395,6 +395,8 @@ impl PesMasks {
 }
 
 #[cfg(test)]
+// The reference loops mirror the original indexed register-programming code on purpose.
+#[allow(clippy::needless_range_loop)]
 mod tests {
     use super::*;
     extern crate std;
