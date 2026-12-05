@@ -2778,6 +2778,7 @@ fn serve_gp107_runtime(
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     fb_bytes: u64,
     resources: &crate::gp107_firmware::Gp107RuntimeResources,
+    golden: Option<crate::gp107_firmware::ImageBuffer>,
     clock: Option<&mut crate::gp107_firmware::RuntimeClockControl<'_, '_>>,
 ) -> Result<(), crate::gp107_firmware::Gp107RuntimeError> {
     use crate::gp107_firmware::Gp107RuntimeError;
@@ -2785,7 +2786,13 @@ fn serve_gp107_runtime(
     unsafe {
         let _api = ApiGuard::acquire();
         if let Err(error) = crate::rmapi_node::activate_legacy_runtime(
-            pci, profile, resources.template_bytes, fb_bytes, true, Some(resources),
+            pci,
+            profile,
+            resources.template_bytes,
+            fb_bytes,
+            true,
+            Some(resources),
+            golden.as_ref().map(|buf| buf.bytes()),
         ) {
             return if crate::rmapi_node::legacy_bar1_retained(pci) {
                 Err(Gp107RuntimeError::Uncertain(error))
@@ -2793,6 +2800,7 @@ fn serve_gp107_runtime(
                 Err(Gp107RuntimeError::Clean(error))
             };
         }
+        drop(golden);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
         let gp102 = profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102;
         if gp102 {
@@ -2854,7 +2862,9 @@ fn try_gp107_runtime_clock(
     note_gp107_firmware(pci, &firmware)?;
     let result = firmware.run_runtime_with_clock(
         lease, shadow, fb_bytes, graphics, &board,
-        |resources, clock| serve_gp107_runtime(pci, profile, fb_bytes, resources, Some(clock)),
+        |resources, golden, clock| {
+            serve_gp107_runtime(pci, profile, fb_bytes, resources, golden, Some(clock))
+        },
     );
     note_gp107_retirement(pci);
     match result {
@@ -2953,8 +2963,8 @@ fn try_gp107_signed_runtime(
         Err(error) => return Err(error),
     };
     note_gp107_firmware(pci, &firmware)?;
-    let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources| {
-        serve_gp107_runtime(pci, profile, fb_bytes, resources, None)
+    let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources, golden| {
+        serve_gp107_runtime(pci, profile, fb_bytes, resources, golden, None)
     });
     note_gp107_retirement(pci);
     result.map(|()| true)
@@ -3222,6 +3232,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 main_ctx_size,
                 vram_bytes,
                 probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024,
+                None,
                 None,
             ) {
                 let restored = restore_xp_pcie_after_unlock(lease, pcie_slot);

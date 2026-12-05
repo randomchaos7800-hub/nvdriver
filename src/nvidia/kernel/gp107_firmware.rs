@@ -45,7 +45,7 @@ unsafe extern "C" {
     fn nv_rs_gpu_registry_unlock(flags: usize);
 }
 
-struct ImageBuffer {
+pub(crate) struct ImageBuffer {
     ptr: NonNull<u8>,
     size: usize,
 }
@@ -59,7 +59,7 @@ impl ImageBuffer {
         })
     }
 
-    fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.size) }
     }
 
@@ -1715,7 +1715,7 @@ fn verify_context_transfer(
     channel: &ScratchChannel,
     main_bytes: usize,
     graphics: &NonContextInit,
-) -> Result<(), i32> {
+) -> Result<ImageBuffer, i32> {
     use nv_rs_core::gpu::gr_fecs_start::FECS_HOST_INTERRUPT_ENABLE;
     use nv_rs_core::gpu::gr_golden::{
         inst_block_word_vidmem, FECS_METHOD_BIND, FECS_METHOD_GOLDEN_SAVE,
@@ -1773,7 +1773,7 @@ fn verify_context_reuse(
     aperture: &mut Aperture<'_>,
     channel: &ScratchChannel,
     main_bytes: usize,
-) -> Result<(), i32> {
+) -> Result<ImageBuffer, i32> {
     const REUSE_INSTANCE_OFFSET: u64 = 0x20000;
     const PUSH_OFFSET: u64 = 0x40000;
     const OUTPUT_OFFSET: u64 = 0x41000;
@@ -1850,7 +1850,7 @@ fn verify_context_reuse(
     submit_context_probe(aperture, channel, instance, output, MARKER)?;
     check_image(aperture, image, original.bytes())?;
     unsafe { nv_rs_bringup_note(aperture.guard.pci_token(), 0x4c47_00bf, MARKER) };
-    Ok(())
+    Ok(original)
 }
 
 #[inline(never)]
@@ -2097,11 +2097,16 @@ impl PreparedFirmware {
         shadow: u64,
         fb_bytes: u64,
         graphics: &NonContextInit,
-        run: impl FnOnce(&Gp107RuntimeResources) -> Result<(), Gp107RuntimeError>,
+        run: impl FnOnce(&Gp107RuntimeResources, Option<ImageBuffer>) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), i32> {
-        self.run_runtime_inner(lease, shadow, fb_bytes, graphics, None, |resources, _| {
-            run(resources)
-        })
+        self.run_runtime_inner(
+            lease,
+            shadow,
+            fb_bytes,
+            graphics,
+            None,
+            |resources, golden, _| run(resources, golden),
+        )
         .map_err(|err| match err {
             Gp107ClockRunError::Fallback(error) | Gp107ClockRunError::Fatal(error) => error,
         })
@@ -2117,6 +2122,7 @@ impl PreparedFirmware {
         board: &RuntimeClockBoard,
         run: impl FnOnce(
             &Gp107RuntimeResources,
+            Option<ImageBuffer>,
             &mut RuntimeClockControl<'_, '_>,
         ) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), Gp107ClockRunError> {
@@ -2126,7 +2132,9 @@ impl PreparedFirmware {
             fb_bytes,
             graphics,
             Some(board),
-            |resources, control| run(resources, control.ok_or(Gp107RuntimeError::Clean(-5))?),
+            |resources, golden, control| {
+                run(resources, golden, control.ok_or(Gp107RuntimeError::Clean(-5))?)
+            },
         )
     }
 
@@ -2140,6 +2148,7 @@ impl PreparedFirmware {
         board: Option<&RuntimeClockBoard>,
         run: impl FnOnce(
             &Gp107RuntimeResources,
+            Option<ImageBuffer>,
             Option<&mut RuntimeClockControl<'_, '_>>,
         ) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), Gp107ClockRunError> {
@@ -2193,6 +2202,7 @@ impl PreparedFirmware {
             .resources()
             .map_err(Gp107RuntimeError::Clean)
             .and_then(|resources| {
+                let golden = cycle.state.golden_image.take();
                 let mut control = cycle.clock.as_mut().and_then(|clock| {
                     cycle.pmu.as_mut().map(|session| RuntimeClockControl {
                         lease,
@@ -2201,7 +2211,7 @@ impl PreparedFirmware {
                         aperture_lost: false,
                     })
                 });
-                let result = run(&resources, control.as_mut());
+                let result = run(&resources, golden, control.as_mut());
                 aperture_lost = control.is_some_and(|control| control.aperture_lost);
                 result
             });
@@ -2526,6 +2536,7 @@ struct AcrState {
     touched_vram: bool,
     graphics_state: Option<u32>,
     channel: Option<ScratchChannel>,
+    golden_image: Option<ImageBuffer>,
     context_bytes: usize,
     global_bytes: usize,
     floorsweeping: Option<nv_rs_core::rmapi::gpu::GrFloorsweeping>,
@@ -2673,7 +2684,7 @@ fn start_graphics(
     } else {
         verify_graphics_falcons(aperture.guard)?
     };
-    verify_context_transfer(aperture, channel, main_bytes, graphics)?;
+    state.golden_image = Some(verify_context_transfer(aperture, channel, main_bytes, graphics)?);
     state.context_bytes = main_bytes;
     Ok(())
 }
