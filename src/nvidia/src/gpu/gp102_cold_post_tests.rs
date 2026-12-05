@@ -126,6 +126,7 @@ struct FakeGp102 {
     prom_corrupt_on_second_read: Option<usize>,
     prom_reads_at_offset: BTreeMap<usize, u32>,
     flip_once: Option<(u32, u32)>,
+    fail_write: Option<(u32, u32)>,
 }
 
 impl FakeGp102 {
@@ -158,6 +159,7 @@ impl FakeGp102 {
             prom_corrupt_on_second_read: None,
             prom_reads_at_offset: BTreeMap::new(),
             flip_once: None,
+            fail_write: None,
         }
     }
 
@@ -227,6 +229,9 @@ impl Io for FakeGp102 {
 
     fn write32(&mut self, register: u32, value: u32) -> Result<(), i32> {
         self.writes.push((register, value));
+        if self.fail_write == Some((register, value)) {
+            return Err(-5);
+        }
         match register {
             pio::IMEMC => self.imemc = value,
             pio::IMEMT => self.imemt = value,
@@ -409,6 +414,37 @@ fn restores_rom_shadow_on_both_success_and_prom_mismatch() {
     assert!(!err.wrote_pmu);
     assert_eq!(dev.resets, 0);
     assert_eq!(dev.regs[&ROM_SHADOW], 0x0000_0001);
+}
+
+#[test]
+fn failed_rom_shadow_restore_is_reported_and_spends_latch() {
+    let rom = gp102_rom(GP102_DEVICE_ID);
+    let mut buf = vec![0u8; rom.len()];
+
+    // Even when PROM verification fails, a failed ROM_SHADOW restore must be reported
+    // and block retries while bit 0 remains clear.
+    let mut dev = FakeGp102::cold(rom.clone());
+    dev.regs.insert(ROM_SHADOW, 0x0000_0001);
+    dev.prom_corrupt_on_second_read = Some(0x100);
+    dev.fail_write = Some((ROM_SHADOW, 0x0000_0001));
+    let mut latch = TestLatch::default();
+    let err = post_if_cold(&mut dev, Some(&mut buf), &mut latch).unwrap_err();
+    assert_eq!(err.code(), reason::ACCESS);
+    assert_eq!(err.reason & 0x00ff_ffff, ROM_SHADOW);
+    assert_eq!(latch.state, Some(false));
+    let err2 = post_if_cold(&mut dev, Some(&mut buf), &mut latch).unwrap_err();
+    assert_eq!(err2.class, Class::Spent);
+
+    // Same fail-closed latch behavior when PROM succeeded but ROM_SHADOW restore failed.
+    let mut dev = FakeGp102::cold(rom);
+    dev.regs.insert(ROM_SHADOW, 0x0000_0001);
+    dev.fail_write = Some((ROM_SHADOW, 0x0000_0001));
+    let mut latch = TestLatch::default();
+    let err = post_if_cold(&mut dev, Some(&mut buf), &mut latch).unwrap_err();
+    assert_eq!(err.code(), reason::ACCESS);
+    assert_eq!(err.reason & 0x00ff_ffff, ROM_SHADOW);
+    assert_eq!(latch.state, Some(false));
+    assert_eq!(dev.resets, 0);
 }
 
 #[test]
