@@ -306,14 +306,16 @@ pub enum MmioOp {
 /// - `_nv040836rm`: `gmmuInstBlkInitPdb_GM20X` (adds per-VAS big page size bit 11)
 /// - `_nv040839rm`: `gmmuInstBlkInitVaLimit_GM10X`
 /// - `_nv040940rm`: `gmmuInvalidateTlbPdb_GM10X` (`0x100cb8` only)
-/// - `_nv040663rm`: `gmmuInvalidateTlbTrigger_GM10X` (`0x100cbc` + `0x100c80` bit 15)
+/// - `_nv040663rm`: `gmmuInvalidateTlbTrigger_GM10X` (`0x100cbc`, then wait for `0x100c80` bit 15 `PRI_FIFO_EMPTY`)
 pub mod mmu_v1 {
     use super::chip::ChipId;
     use super::MmioOp;
     use nv_rs_abi::NvStatus;
 
     pub const NV_PFB_PRI_MMU_CTRL: u32 = 0x0010_0c80;
-    pub const NV_PFB_PRI_MMU_CTRL_ATOMIC_CAPABILITY_BUSY_BIT: u32 = 1 << 15;
+    /// `NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY` (bit 15, `_TRUE` = 1) in NVIDIA's published
+    /// `dev_fb.h`. Set while the MMU PRI FIFO is empty, i.e. when an invalidate has drained.
+    pub const NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY: u32 = 1 << 15;
     pub const NV_PFB_PRI_MMU_INVALIDATE_PDB: u32 = 0x0010_0cb8;
     pub const NV_PFB_PRI_MMU_INVALIDATE: u32 = 0x0010_0cbc;
     /// `_nv041678rm`: `NV_PFB_CSTATUS` / `NV_USABLE_FB_SIZE_IN_MB` (`reg << 20`).
@@ -726,8 +728,8 @@ pub mod mmu_v1 {
             },
             MmioOp::Poll32 {
                 reg: NV_PFB_PRI_MMU_CTRL,
-                mask: NV_PFB_PRI_MMU_CTRL_ATOMIC_CAPABILITY_BUSY_BIT,
-                expect: 0,
+                mask: NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY,
+                expect: NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY,
             },
         ]
     }
@@ -756,6 +758,8 @@ pub mod mmu_v2_pascal {
     pub const NV_PFB_PRI_MMU_INVALIDATE_PDB: u32 = 0x0010_0cb8;
     pub const NV_PFB_PRI_MMU_INVALIDATE: u32 = 0x0010_0cbc;
     pub const NV_PFB_PRI_MMU_INVALIDATE_UPPER_PDB: u32 = 0x0010_0cec;
+    /// See `mmu_v1::NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY`.
+    pub const NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY: u32 = 1 << 15;
 
     /// Pascal fault interrupt control via `NV_PMC_INTR_EN_SET(0)` / `NV_PMC_INTR_EN_CLEAR(0)`
     /// (`_nv040696rm` / `_nv040684rm`), vs Volta `NV_PFB_PRI_MMU_FAULT_BUFFER_*` (`0x100a2c`/`0x100a34`).
@@ -1223,8 +1227,8 @@ pub mod mmu_v2_pascal {
             },
             MmioOp::Poll32 {
                 reg: NV_PFB_PRI_MMU_CTRL,
-                mask: 1 << 15,
-                expect: 0,
+                mask: NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY,
+                expect: NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY,
             },
         ]
     }
@@ -2245,6 +2249,15 @@ mod tests {
                 val: 0x8000_00c1
             }
         );
+        // The invalidate has drained once PRI_FIFO_EMPTY (bit 15) reads 1; idle hardware reads it set.
+        assert_eq!(
+            ops[2],
+            MmioOp::Poll32 {
+                reg: 0x100c80,
+                mask: 1 << 15,
+                expect: 1 << 15
+            }
+        );
     }
 
     #[test]
@@ -2382,6 +2395,14 @@ mod tests {
             MmioOp::Write32 {
                 reg: 0x100cec,
                 val: 0x0000_0005
+            }
+        );
+        assert_eq!(
+            ops[3],
+            MmioOp::Poll32 {
+                reg: 0x100c80,
+                mask: 1 << 15,
+                expect: 1 << 15
             }
         );
 
