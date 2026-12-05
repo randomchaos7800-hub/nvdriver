@@ -1486,6 +1486,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
             total_ptes.min(cap_ptes)
         };
         #[cfg(not(nv_rs_edu_guest))]
+        let mut evict_gpu: Option<u32> = None;
+        #[cfg(not(nv_rs_edu_guest))]
         if to_write > 0 {
             use nv_rs_core::uvm::mmu_v2;
             let vas_gpu_id = iface.vas_hw_info(va_space).map_or(0, |(gid, _, _, _)| gid);
@@ -1615,12 +1617,26 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                             let pte = mmu_v2::make_pte_4k_kind(p, false, prot, cached, kind);
                             *pte_buf.add(i as usize) = pte;
                         }
+                        if cached {
+                            evict_gpu = Some(vas_gpu_id);
+                        }
                     }
                 }
             }
         }
         *num_written_out = to_write;
         *num_remaining_out = total_ptes.saturating_sub(to_write);
+        drop(_guard);
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(gpu_id) = evict_gpu {
+            unsafe extern "C" {
+                fn nv_rs_rmapi_node_lock();
+                fn nv_rs_rmapi_node_unlock();
+            }
+            nv_rs_rmapi_node_lock();
+            let _ = crate::rmapi_node::flush_gpu_l2_sysmem(gpu_id);
+            nv_rs_rmapi_node_unlock();
+        }
         NvStatus::OK.0
     }
 }

@@ -9,6 +9,7 @@
 #include <linux/cpumask.h>
 #include <linux/cred.h>
 #include <linux/ctype.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/fdtable.h>
@@ -513,8 +514,9 @@ struct nv_rs_rmapi_gpu_node {
     bool userd_runtime_live;
     bool userd_pm_lost;
     unsigned int generation;
-    /* Register access of the GPU (nv_rs_rmapi_node_gpu_reader); NULL without one. */
+    /* Register access of the GPU (nv_rs_rmapi_node_gpu_reader/writer); NULL without one. */
     int (*read32)(void *cookie, u64 offset, u32 *value);
+    int (*write32)(void *cookie, u64 offset, u32 value);
     void (*release)(void *cookie);
     void *cookie;
     struct nv_rs_gpu_owner *owner;
@@ -679,6 +681,11 @@ struct nv_rs_rmapi_alloc {
 /* The user mappings of system memory (nv_rs_rmapi_mmap); vm_private_data is the allocation. */
 static const struct vm_operations_struct nv_rs_rmapi_vm_operations;
 static unsigned long nv_rs_rmapi_gpu_cache_flushes;
+static unsigned long nv_rs_rmapi_gpu_cache_flush_errors;
+module_param_named(gpu_cache_flushes, nv_rs_rmapi_gpu_cache_flushes, ulong, 0444);
+MODULE_PARM_DESC(gpu_cache_flushes, "Count of completed GPU L2 cache flush/evict requests");
+module_param_named(gpu_cache_flush_errors, nv_rs_rmapi_gpu_cache_flush_errors, ulong, 0444);
+MODULE_PARM_DESC(gpu_cache_flush_errors, "Count of failed or timed-out GPU L2 cache flush/evict requests");
 static atomic64_t nv_rs_rmapi_kvalloc_live = ATOMIC64_INIT(0);
 
 /*
@@ -1795,7 +1802,7 @@ u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t l
 u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
 u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out);
-void nv_rs_rmapi_os_flush_gpu_cache(void);
+int nv_rs_rmapi_os_flush_gpu_cache(u32 gpu_id, u32 op_mask);
 
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id)
 {
@@ -3504,12 +3511,94 @@ void nv_rs_current_comm(u8 *out, size_t len)
     rcu_read_unlock();
 }
 
-/* The release of GPU-cacheable system memory. The original writes 1 to the BAR0
- * registers 0x70000, 0x70010 and 0x70004 and polls each; that needs the GPU's register
- * mapping, which these nodes do not have. Counted, nothing else. */
-void nv_rs_rmapi_os_flush_gpu_cache(void)
+/* Hardware L2 cache flush / sysmem eviction via BAR0 NV_UFLUSH_* registers
+ * (0x70000 FB_FLUSH, 0x70010 L2_FLUSH_DIRTY, 0x70004 L2_SYSMEM_INVALIDATE,
+ * 0x70008 L2_PEERMEM_INVALIDATE, 0x7000c L2_CLEAN_COMPTAGS).
+ * Caller holds nv_rs_rmapi_lock. Returns 0 on success (or if no BAR0 writer
+ * is attached), -ENODEV on bus/I/O loss (0xffffffff or error), -ETIMEDOUT on
+ * bounded poll timeout (~100 ms per register). */
+static int nv_rs_rmapi_flush_one_gpu(struct nv_rs_rmapi_gpu_node *node, u32 op_mask)
 {
+    static const struct {
+        u32 bit;
+        u32 reg;
+    } steps[] = {
+        { 1u << 0, 0x00070000u }, /* NV_UFLUSH_FB_FLUSH */
+        { 1u << 1, 0x00070010u }, /* NV_UFLUSH_L2_FLUSH_DIRTY */
+        { 1u << 2, 0x00070004u }, /* NV_UFLUSH_L2_SYSMEM_INVALIDATE */
+        { 1u << 3, 0x00070008u }, /* NV_UFLUSH_L2_PEERMEM_INVALIDATE */
+        { 1u << 4, 0x0007000cu }, /* NV_UFLUSH_L2_CLEAN_COMPTAGS */
+    };
+    size_t s;
+
+    if (!node->live || !node->read32 || !node->write32)
+        return 0;
+
+    for (s = 0; s < ARRAY_SIZE(steps); s++) {
+        u32 val = 1;
+        unsigned int poll;
+        bool done = false;
+        int err;
+
+        if (!(op_mask & steps[s].bit))
+            continue;
+        err = node->write32(node->cookie, steps[s].reg, 1u);
+        if (err) {
+            nv_rs_rmapi_gpu_cache_flush_errors++;
+            pr_err_ratelimited("nvidia_rs: GPU 0x%x L2 flush write BAR0 0x%x failed (%d)\n",
+                               node->gpu_id, steps[s].reg, err);
+            return -ENODEV;
+        }
+        /* Fast spin first (~6 us typical on silicon), then 1 us paced up to ~100 ms. */
+        for (poll = 0; poll < 101000u; poll++) {
+            err = node->read32(node->cookie, steps[s].reg, &val);
+            if (err || val == U32_MAX) {
+                nv_rs_rmapi_gpu_cache_flush_errors++;
+                pr_err_ratelimited("nvidia_rs: GPU 0x%x L2 flush lost on BAR0 0x%x (err=%d val=0x%x)\n",
+                                   node->gpu_id, steps[s].reg, err, val);
+                return -ENODEV;
+            }
+            if ((val & 0x3u) == 0) {
+                done = true;
+                break;
+            }
+            if (poll < 1000u)
+                cpu_relax();
+            else
+                udelay(1);
+        }
+        if (!done) {
+            nv_rs_rmapi_gpu_cache_flush_errors++;
+            pr_err_ratelimited("nvidia_rs: GPU 0x%x L2 flush timed out on BAR0 0x%x (last=0x%x)\n",
+                               node->gpu_id, steps[s].reg, val);
+            return -ETIMEDOUT;
+        }
+    }
+    return 0;
+}
+
+int nv_rs_rmapi_os_flush_gpu_cache(u32 gpu_id, u32 op_mask)
+{
+    int i, first_err = 0;
+
     nv_rs_rmapi_gpu_cache_flushes++;
+    if (!op_mask)
+        return 0;
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
+        int err;
+
+        if (!node->live)
+            continue;
+        if (gpu_id != 0 && node->gpu_id != gpu_id)
+            continue;
+        err = nv_rs_rmapi_flush_one_gpu(node, op_mask);
+        if (err && !first_err)
+            first_err = err;
+        if (gpu_id != 0)
+            break;
+    }
+    return first_err;
 }
 
 /* Resolves a POSIX fd belonging to the calling process to the `owner` token of the
@@ -4546,6 +4635,25 @@ int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev,
     return minor;
 }
 
+int nv_rs_rmapi_node_gpu_writer(struct pci_dev *pdev,
+                                int (*write32)(void *cookie, u64 offset, u32 value))
+{
+    int minor;
+    if (!nv_rs_rmapi_state)
+        return -ENODEV;
+    mutex_lock(&nv_rs_rmapi_lock);
+    minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, pci_domain_nr(pdev->bus),
+                                  pdev->bus->number, PCI_SLOT(pdev->devfn));
+    if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
+        nv_rs_rmapi_gpu_nodes[minor].write32 = write32;
+        minor = 0;
+    } else {
+        minor = -ENOENT;
+    }
+    mutex_unlock(&nv_rs_rmapi_lock);
+    return minor;
+}
+
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
 {
     int minor;
@@ -4610,6 +4718,7 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
         release = nv_rs_rmapi_gpu_nodes[minor].release;
         cookie = nv_rs_rmapi_gpu_nodes[minor].cookie;
         nv_rs_rmapi_gpu_nodes[minor].read32 = NULL;
+        nv_rs_rmapi_gpu_nodes[minor].write32 = NULL;
         nv_rs_rmapi_gpu_nodes[minor].release = NULL;
         nv_rs_rmapi_gpu_nodes[minor].cookie = NULL;
 #ifdef CONFIG_PROC_FS
@@ -4944,6 +5053,7 @@ void nv_rs_rmapi_node_exit(void)
                 if (nv_rs_rmapi_gpu_nodes[gpu].release)
                     nv_rs_rmapi_gpu_nodes[gpu].release(nv_rs_rmapi_gpu_nodes[gpu].cookie);
                 nv_rs_rmapi_gpu_nodes[gpu].read32 = NULL;
+                nv_rs_rmapi_gpu_nodes[gpu].write32 = NULL;
                 nv_rs_rmapi_gpu_nodes[gpu].release = NULL;
             }
         }

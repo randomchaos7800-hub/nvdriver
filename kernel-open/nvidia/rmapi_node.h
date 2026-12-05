@@ -22,6 +22,8 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0);
 int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev,
                                 int (*read32)(void *cookie, u64 offset, u32 *value),
                                 void (*release)(void *cookie), void *cookie);
+int nv_rs_rmapi_node_gpu_writer(struct pci_dev *pdev,
+                                int (*write32)(void *cookie, u64 offset, u32 value));
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
 void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);

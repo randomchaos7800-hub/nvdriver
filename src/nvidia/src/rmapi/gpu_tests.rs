@@ -8299,3 +8299,206 @@ fn gp102_recorded_engine_list_is_board_scoped() {
         assert_eq!(params, expected, "boot={boot:08x} pci={pci:08x}");
     }
 }
+
+#[test]
+fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
+    use super::memory::{self, MappingContext, OsMemory, OsToken};
+    use crate::mmu::l2_flush;
+    use nv_rs_abi::NvStatus;
+
+    struct RecordingOs {
+        next_token: u64,
+        flushes: std::vec::Vec<(u32, u32)>,
+        op_status: NvStatus,
+    }
+    impl OsMemory for RecordingOs {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<OsToken, NvStatus> {
+            self.next_token += 1;
+            Ok(self.next_token)
+        }
+        fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
+        fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+        fn user_map(
+            &mut self,
+            _: OsToken,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, NvStatus> {
+            Ok(0x1000)
+        }
+        fn user_unmap(&mut self, _: OsToken, _: u64) {}
+        fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+            Some(0)
+        }
+        fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+            status::OK
+        }
+        fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            status::OK
+        }
+        fn flush_gpu_cache(&mut self, gpu: u32) {
+            self.flushes.push((gpu, l2_flush::OP_EVICT_SYSMEM));
+        }
+        fn flush_gpu_cache_op(&mut self, gpu: u32, op_mask: u32) -> NvStatus {
+            self.flushes.push((gpu, op_mask));
+            self.op_status
+        }
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+    }
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut os = RecordingOs {
+        next_token: 0x100,
+        flushes: std::vec::Vec::new(),
+        op_status: status::OK,
+    };
+    let mut writes = UserWrites::default();
+    let user = caller(42, true, 1);
+    let client = root(&mut node, &user);
+    let (rc, device) = alloc(&mut node, &user, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &user, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+
+    // 1. NV2080_CTRL_CMD_FB_FLUSH_GPU_CACHE (0x2080130e) dispatches to flush_gpu_cache_op.
+    let mut ctrl_req = [0u8; 32];
+    ctrl_req[..4].copy_from_slice(&client.to_le_bytes());
+    ctrl_req[4..8].copy_from_slice(&subdevice.to_le_bytes());
+    ctrl_req[8..12].copy_from_slice(&0x2080_130eu32.to_le_bytes());
+    ctrl_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    ctrl_req[24..28].copy_from_slice(&4024u32.to_le_bytes());
+    let ctrl_call = Call {
+        caller: user,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut flush_p = std::vec![0u8; 4024];
+    // APERTURE_SYSTEM_MEMORY (1) | WRITE_BACK_YES (1<<3) | INVALIDATE_YES (1<<4) | FULL_CACHE (1<<5)
+    let evict_flags: u32 = 1 | (1 << 3) | (1 << 4) | (1 << 5);
+    flush_p[4016..4020].copy_from_slice(&evict_flags.to_le_bytes());
+    let mut top = ctrl_req;
+    assert_eq!(
+        node.execute_with(&mut os, &ctrl_call, &mut top, &mut flush_p, &mut writes),
+        0
+    );
+    assert_eq!(word(&top, 28), status::OK.0);
+    assert_eq!(os.flushes, std::vec![(0xb300, l2_flush::OP_EVICT_SYSMEM)]);
+
+    // 2. Timeout / GPU_IS_LOST propagate out of 0x2080130e.
+    os.op_status = status::TIMEOUT;
+    let mut top = ctrl_req;
+    assert_eq!(
+        node.execute_with(&mut os, &ctrl_call, &mut top, &mut flush_p, &mut writes),
+        0
+    );
+    assert_eq!(word(&top, 28), status::TIMEOUT.0);
+
+    os.op_status = status::GPU_IS_LOST;
+    let mut top = ctrl_req;
+    assert_eq!(
+        node.execute_with(&mut os, &ctrl_call, &mut top, &mut flush_p, &mut writes),
+        0
+    );
+    assert_eq!(word(&top, 28), status::GPU_IS_LOST.0);
+
+    // 3. Invalid aperture returns INVALID_ARGUMENT without invoking hardware flush.
+    os.flushes.clear();
+    os.op_status = status::OK;
+    flush_p[4016..4020].copy_from_slice(&(7u32 | (1 << 5)).to_le_bytes());
+    let mut top = ctrl_req;
+    assert_eq!(
+        node.execute_with(&mut os, &ctrl_call, &mut top, &mut flush_p, &mut writes),
+        0
+    );
+    assert_eq!(word(&top, 28), status::INVALID_ARGUMENT.0);
+    assert!(os.flushes.is_empty());
+
+    // 4. GPU_CACHEABLE_YES sysmem (0x3e) flushes on explicit RM_FREE and on process teardown (close_with).
+    let alloc_sys = |node: &mut Node, os: &mut RecordingOs, handle: u32, cacheable: bool| {
+        let mut p = [0u8; memory::PARAMS];
+        p[0..4].copy_from_slice(&0x4355_0000u32.to_le_bytes());
+        // flags=0xc001 (ALLOC_NO_USER_ALLOC | PHYSICAL), attr=0x3a000000 (SYSMEM coherent)
+        p[8..12].copy_from_slice(&0xc001u32.to_le_bytes());
+        p[24..28].copy_from_slice(&0x3a00_0000u32.to_le_bytes());
+        p[28..32].copy_from_slice(&(if cacheable { 4u32 } else { 0u32 }).to_le_bytes());
+        p[64..72].copy_from_slice(&0x1000u64.to_le_bytes());
+        let mut t = [0u8; 48];
+        t[0..4].copy_from_slice(&client.to_le_bytes());
+        t[4..8].copy_from_slice(&device.to_le_bytes());
+        t[8..12].copy_from_slice(&handle.to_le_bytes());
+        t[12..16].copy_from_slice(&memory::CLASS_SYSTEM.to_le_bytes());
+        t[16..24].copy_from_slice(&1u64.to_le_bytes());
+        t[24..28].copy_from_slice(&(p.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: user,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        assert_eq!(node.execute_with(os, &call, &mut t, &mut p, &mut UserWrites::default()), 0);
+        assert_eq!(word(&t, 40), status::OK.0);
+    };
+    alloc_sys(&mut node, &mut os, 0x3001, true);
+    alloc_sys(&mut node, &mut os, 0x3002, false);
+    alloc_sys(&mut node, &mut os, 0x3003, true);
+
+    // Explicit RM_FREE of uncached 0x3002 -> no L2 flush; cacheable 0x3001 -> 1 L2 flush.
+    let free_call = Call {
+        caller: user,
+        escape: escape::RM_FREE,
+        control_node: true,
+    };
+    for (h, expect_flushes) in [(0x3002u32, 0usize), (0x3001u32, 1usize)] {
+        let mut t = [0u8; 16];
+        t[0..4].copy_from_slice(&client.to_le_bytes());
+        t[4..8].copy_from_slice(&device.to_le_bytes());
+        t[8..12].copy_from_slice(&h.to_le_bytes());
+        assert_eq!(node.execute_with(&mut os, &free_call, &mut t, &mut [], &mut writes), 0);
+        assert_eq!(word(&t, 12), status::OK.0);
+        assert_eq!(os.flushes.len(), expect_flushes);
+    }
+
+    // Process teardown (close_with) with 0x3003 still live -> flushes L2 before freeing.
+    assert_eq!(node.close_with(&mut os, user.owner), 1);
+    assert_eq!(
+        os.flushes,
+        std::vec![
+            (0xb300, l2_flush::OP_EVICT_SYSMEM),
+            (0xb300, l2_flush::OP_EVICT_SYSMEM),
+        ]
+    );
+}

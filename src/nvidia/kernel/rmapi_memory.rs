@@ -123,7 +123,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize)
         -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
-    fn nv_rs_rmapi_os_flush_gpu_cache();
+    fn nv_rs_rmapi_os_flush_gpu_cache(gpu_id: u32, op_mask: u32) -> i32;
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
     fn nv_rs_rmapi_os_pages_uc(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_os_pages_wb(pages: *mut c_void, count: u64) -> bool;
@@ -247,11 +247,19 @@ impl OsMemory for KernelOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    /// Counts the request and touches nothing. The original writes 1 to BAR0 0x70000,
-    /// 0x70010 and 0x70004 and polls each; that needs the GPU's register mapping.
-    fn flush_gpu_cache(&mut self, _gpu: u32) {
-        // SAFETY: no arguments; node mutex held.
-        unsafe { nv_rs_rmapi_os_flush_gpu_cache() }
+    /// Executes the hardware BAR0 L2 write-back + sysmem eviction (`0x70000` -> `0x70010` -> `0x70004`).
+    fn flush_gpu_cache(&mut self, gpu: u32) {
+        let _ = self.flush_gpu_cache_op(gpu, nv_rs_core::mmu::l2_flush::OP_EVICT_SYSMEM);
+    }
+    /// Executes the requested BAR0 `NV_UFLUSH_*` operations (`op_mask`) with bounded polling.
+    fn flush_gpu_cache_op(&mut self, gpu: u32, op_mask: u32) -> NvStatus {
+        // SAFETY: node mutex held by caller; C helper validates live GPU slot and BAR0 lease.
+        match unsafe { nv_rs_rmapi_os_flush_gpu_cache(gpu, op_mask) } {
+            0 => status::OK,
+            -19 => status::GPU_IS_LOST,
+            -110 => status::TIMEOUT,
+            _ => status::INVALID_STATE,
+        }
     }
     fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
         // SAFETY: node mutex held; C helper validates fd via fget/fput.
