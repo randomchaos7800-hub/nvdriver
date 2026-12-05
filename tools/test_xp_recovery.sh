@@ -47,7 +47,7 @@ fn no_touch_blocks_replay_before_any_register_access() {
     use nv_rs_core::gpu::pcie_bif::{PcieSpeed, XpLinkSwitchOutcome, PCIE_GEN_NO_TOUCH};
     let slot = xp_link_slot(9010).unwrap();
     save_xp_link(slot, Some(XpLinkSwitchOutcome { before: PcieSpeed::Gen1,
-        target: PcieSpeed::Gen3, after: PcieSpeed::Gen2, width: 16, changed: true,
+        target: PcieSpeed::Gen3, after: PcieSpeed::Gen2, width: 16, before_width: 16, changed: true,
         saved_upstream_tls: Some(1), saved_registers: Some([0; 3]) }));
     REQUEST.store(PCIE_GEN_NO_TOUCH, core::sync::atomic::Ordering::Relaxed);
     let pci = core::ptr::null_mut();
@@ -98,6 +98,36 @@ fn apply_failure_keeps_pending_directive_recovery_and_returns_error() {
     assert!(saved_xp_link(slot).is_some());
     assert_ne!(regs.link_cfg0 & XP_LINK_CONFIG_DIRECTIVE_MASK, 0);
     unsafe { nv_rs_retire_link_recovery(9021); }
+}
+
+#[test]
+fn narrower_link_retains_recovery_until_original_width_returns() {
+    let _guard = xp_recovery_tests::RECOVERY_TEST_LOCK.lock().unwrap();
+    use core::sync::atomic::Ordering::Relaxed;
+    for already_at_baseline_speed in [false, true] {
+        REQUEST.store(0, Relaxed);
+        TLS.store(3, Relaxed);
+        let mut regs = MockXpRegs::gp102_gen1_x16();
+        regs.train_width = Some(8);
+        let slot = xp_link_slot(9022).unwrap();
+        assert_eq!(apply_xp_pcie_gen_override(core::ptr::null_mut(), &mut regs,
+            PcieSpeed::Gen3, true, slot), Ok(()));
+        let saved = saved_xp_link(slot).unwrap();
+        assert_eq!(saved.before_width, 16);
+        assert_eq!(saved.width, 8);
+        if already_at_baseline_speed {
+            regs.lcs = (regs.lcs & !(0xf << 16)) | (1 << 16);
+        }
+        assert_eq!(restore_xp_pcie_link(core::ptr::null_mut(), &mut regs,
+            PcieSpeed::Gen3, slot), Err(-5));
+        drop(XpLinkReservation(slot));
+        assert_eq!(saved_xp_link(slot), Some(saved));
+        regs.lcs = (regs.lcs & !(0x3f << 20)) | (16 << 20);
+        assert_eq!(restore_xp_pcie_link(core::ptr::null_mut(), &mut regs,
+            PcieSpeed::Gen3, slot), Ok(()));
+        assert!(saved_xp_link(slot).is_none());
+        drop(XpLinkReservation(slot));
+    }
 }
 '''
 imports = 'use nv_rs_core::gpu::{pcie_bif::*, registers::RegisterIo};\n'
