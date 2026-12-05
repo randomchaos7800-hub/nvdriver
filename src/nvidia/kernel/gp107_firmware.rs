@@ -2454,6 +2454,7 @@ impl ActiveAcrCycle {
             global_bytes: self.state.global_bytes as u64,
             graphics_runlist: channel.runlist,
             floorsweeping: self.state.floorsweeping.ok_or(-5)?,
+            pes_masks: self.state.pes_masks.ok_or(-5)?,
         })
     }
 
@@ -2528,6 +2529,7 @@ struct AcrState {
     context_bytes: usize,
     global_bytes: usize,
     floorsweeping: Option<nv_rs_core::rmapi::gpu::GrFloorsweeping>,
+    pes_masks: Option<nv_rs_core::gpu::pascal_sm_order::PesMasks>,
 }
 
 /// GPU allocations borrowed from the active firmware transaction. The RM
@@ -2541,6 +2543,7 @@ pub(crate) struct Gp107RuntimeResources {
     global_bytes: u64,
     pub(crate) graphics_runlist: u32,
     pub(crate) floorsweeping: nv_rs_core::rmapi::gpu::GrFloorsweeping,
+    pub(crate) pes_masks: nv_rs_core::gpu::pascal_sm_order::PesMasks,
 }
 
 impl Gp107RuntimeResources {
@@ -2660,8 +2663,9 @@ fn start_graphics(
         aperture.guard.write(0x2100, u32::MAX)?;
     }
     channel.publish(aperture.guard)?;
-    let (floorsweeping, global_bytes) = graphics.initialize(aperture.guard)?;
+    let (floorsweeping, pes_masks, global_bytes) = graphics.initialize(aperture.guard)?;
     state.floorsweeping = Some(floorsweeping);
+    state.pes_masks = Some(pes_masks);
     state.global_bytes = global_bytes;
     let main_bytes = if let Some(pmu) = pmu {
         pmu.start_graphics(aperture)?;

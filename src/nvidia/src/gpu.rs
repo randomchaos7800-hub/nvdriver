@@ -162,6 +162,7 @@ pub mod nvls_multicast;
 pub mod ofa_nvjpg;
 pub mod pascal_cold_devinit;
 pub mod pascal_cold_devinit_pio;
+pub mod pascal_sm_order;
 pub mod pascal_vbios_devinit;
 pub mod pcie_bif;
 pub mod pf;
