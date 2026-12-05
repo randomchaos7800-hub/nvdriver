@@ -22,6 +22,14 @@
 #include <linux/sched/task.h>
 #include "pci_adapter.h"
 #include "gpu_owner.h"
+#define NV_RS_CLOCK_QUEUE_CAP 64
+
+struct nv_rs_clock_req {
+    u32 args[5];
+    struct completion *done;
+    u32 *status_out;
+};
+
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
@@ -40,13 +48,16 @@ struct nv_rs_gpu_owner {
     struct completion runtime_gr_reset_done;
     struct completion runtime_hshub_done;
     struct mutex runtime_clock_lock;
-    struct completion runtime_clock_done;
+    wait_queue_head_t runtime_clock_space_wq;
     bool runtime_clock_available;
-    bool runtime_clock_pending;
-    bool runtime_clock_busy;
+    bool runtime_clock_blocked;
+    bool runtime_clock_in_flight;
     unsigned long runtime_clock_tick;
-    u32 runtime_clock_args[5];
-    u32 runtime_clock_status;
+    struct nv_rs_clock_req runtime_clock_cur;
+    struct nv_rs_clock_req runtime_clock_queue[NV_RS_CLOCK_QUEUE_CAP];
+    u32 runtime_clock_head;
+    u32 runtime_clock_tail;
+    u32 runtime_clock_queued;
     wait_queue_head_t runtime_wq;
     atomic_t runtime_starting;
     struct task_struct *runtime_task;
@@ -773,7 +784,7 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
                        READ_ONCE(owner->runtime_stop_req) ||
                            READ_ONCE(owner->runtime_gr_reset_req) ||
                            READ_ONCE(owner->runtime_hshub_req) ||
-                           READ_ONCE(owner->runtime_clock_pending),
+                           READ_ONCE(owner->runtime_clock_queued) > 0,
                        msecs_to_jiffies(READ_ONCE(owner->runtime_fast_tick) ? 200 : 1000));
     if (READ_ONCE(owner->runtime_gr_reset_req) && !READ_ONCE(owner->runtime_stop_req)) {
         WRITE_ONCE(owner->runtime_gr_reset_req, false);
@@ -785,8 +796,12 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     }
     mutex_lock(&owner->runtime_clock_lock);
     stopping = READ_ONCE(owner->runtime_stop_req);
-    if (!stopping && owner->runtime_clock_pending) {
-        WRITE_ONCE(owner->runtime_clock_pending, false);
+    if (!stopping && owner->runtime_clock_queued > 0 && !owner->runtime_clock_in_flight) {
+        owner->runtime_clock_cur = owner->runtime_clock_queue[owner->runtime_clock_head];
+        owner->runtime_clock_head = (owner->runtime_clock_head + 1) % NV_RS_CLOCK_QUEUE_CAP;
+        WRITE_ONCE(owner->runtime_clock_queued, owner->runtime_clock_queued - 1);
+        owner->runtime_clock_in_flight = true;
+        wake_up(&owner->runtime_clock_space_wq);
         mutex_unlock(&owner->runtime_clock_lock);
         return 4;
     }
@@ -812,6 +827,23 @@ void nv_rs_runtime_park(struct nv_rs_pci *pci)
     }
 }
 
+/* Caller holds owner->runtime_clock_lock. */
+static void cancel_queued_clock_requests_locked(struct nv_rs_gpu_owner *owner)
+{
+    while (owner->runtime_clock_queued > 0) {
+        struct nv_rs_clock_req req = owner->runtime_clock_queue[owner->runtime_clock_head];
+        owner->runtime_clock_head = (owner->runtime_clock_head + 1) % NV_RS_CLOCK_QUEUE_CAP;
+        WRITE_ONCE(owner->runtime_clock_queued, owner->runtime_clock_queued - 1);
+        if (req.status_out)
+            *req.status_out = 0x56; /* NV_ERR_NOT_SUPPORTED */
+        if (req.done)
+            complete(req.done);
+    }
+    owner->runtime_clock_head = 0;
+    owner->runtime_clock_tail = 0;
+    wake_up_all(&owner->runtime_clock_space_wq);
+}
+
 void nv_rs_runtime_set_clock_available(struct nv_rs_pci *pci, bool available)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
@@ -819,9 +851,22 @@ void nv_rs_runtime_set_clock_available(struct nv_rs_pci *pci, bool available)
     if (!owner)
         return;
     mutex_lock(&owner->runtime_clock_lock);
-    owner->runtime_clock_available = available && !READ_ONCE(owner->runtime_stop_req);
+    WRITE_ONCE(owner->runtime_clock_available, available && !READ_ONCE(owner->runtime_stop_req));
     if (owner->runtime_clock_available)
         owner->runtime_clock_tick = jiffies + msecs_to_jiffies(1000);
+    else
+        cancel_queued_clock_requests_locked(owner);
+    mutex_unlock(&owner->runtime_clock_lock);
+}
+
+void nv_rs_runtime_set_clock_blocked(struct nv_rs_pci *pci, bool blocked)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+
+    if (!owner)
+        return;
+    mutex_lock(&owner->runtime_clock_lock);
+    owner->runtime_clock_blocked = blocked;
     mutex_unlock(&owner->runtime_clock_lock);
 }
 
@@ -857,9 +902,9 @@ bool nv_rs_runtime_get_clock_request(struct nv_rs_pci *pci, u32 *args)
     if (!owner || READ_ONCE(owner->runtime_task) != current || !args)
         return false;
     mutex_lock(&owner->runtime_clock_lock);
-    ready = owner->runtime_clock_busy && !owner->runtime_clock_pending;
+    ready = owner->runtime_clock_in_flight;
     if (ready)
-        memcpy(args, owner->runtime_clock_args, sizeof(owner->runtime_clock_args));
+        memcpy(args, owner->runtime_clock_cur.args, sizeof(owner->runtime_clock_cur.args));
     mutex_unlock(&owner->runtime_clock_lock);
     return ready;
 }
@@ -871,43 +916,92 @@ void nv_rs_runtime_complete_clock_request(struct nv_rs_pci *pci, u32 status)
     if (!owner)
         return;
     mutex_lock(&owner->runtime_clock_lock);
-    owner->runtime_clock_status = status;
-    complete(&owner->runtime_clock_done);
+    if (owner->runtime_clock_in_flight) {
+        if (owner->runtime_clock_cur.status_out)
+            *owner->runtime_clock_cur.status_out = status;
+        if (owner->runtime_clock_cur.done)
+            complete(owner->runtime_clock_cur.done);
+        owner->runtime_clock_cur.done = NULL;
+        owner->runtime_clock_cur.status_out = NULL;
+        owner->runtime_clock_in_flight = false;
+    }
     mutex_unlock(&owner->runtime_clock_lock);
 }
 
-/* The live RM path retains the PCI owner. Wait until the worker has applied
- * the bounded transition or cancelled the request before acquiring the RM API lock. */
+/* The live RM path retains the PCI owner.
+ * Non-destroy PERF_BOOST requests enqueue in FIFO order and return immediately
+ * so CUDA context startup does not block on the PMU clock transition.
+ * Destroy/teardown requests wait synchronously so all prior queued requests
+ * for the closing Subdevice and its owner-table removal finish before the
+ * handle can be recycled or runtime teardown proceeds. */
 u32 nv_rs_runtime_request_clock(struct nv_rs_pci *pci, u32 client, u32 handle,
                                 u32 flags, u32 duration, bool destroy)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
-    u32 status;
+    DECLARE_COMPLETION_ONSTACK(done);
+    u32 status = 0x56; /* NV_ERR_NOT_SUPPORTED */
+    struct nv_rs_clock_req req;
 
     if (!owner)
         return 0x56; /* NV_ERR_NOT_SUPPORTED */
-    mutex_lock(&owner->runtime_clock_lock);
-    if (!READ_ONCE(owner->runtime_parked) || !owner->runtime_clock_available ||
-        READ_ONCE(owner->runtime_stop_req) || owner->runtime_clock_busy) {
+
+    req.args[0] = client;
+    req.args[1] = handle;
+    req.args[2] = flags;
+    req.args[3] = duration;
+    req.args[4] = destroy ? 1u : 0u;
+
+    if (!destroy) {
+        req.done = NULL;
+        req.status_out = NULL;
+        mutex_lock(&owner->runtime_clock_lock);
+        if (!READ_ONCE(owner->runtime_parked) || !owner->runtime_clock_available ||
+            READ_ONCE(owner->runtime_stop_req)) {
+            mutex_unlock(&owner->runtime_clock_lock);
+            return 0x56; /* NV_ERR_NOT_SUPPORTED */
+        }
+        if (owner->runtime_clock_blocked) {
+            mutex_unlock(&owner->runtime_clock_lock);
+            return 0x40; /* NV_ERR_INVALID_STATE */
+        }
+        if (owner->runtime_clock_queued >= NV_RS_CLOCK_QUEUE_CAP) {
+            mutex_unlock(&owner->runtime_clock_lock);
+            return 0x56; /* NV_ERR_NOT_SUPPORTED */
+        }
+        owner->runtime_clock_queue[owner->runtime_clock_tail] = req;
+        owner->runtime_clock_tail = (owner->runtime_clock_tail + 1) % NV_RS_CLOCK_QUEUE_CAP;
+        WRITE_ONCE(owner->runtime_clock_queued, owner->runtime_clock_queued + 1);
         mutex_unlock(&owner->runtime_clock_lock);
-        return 0x56;
+        wake_up(&owner->runtime_wq);
+        return 0; /* NV_OK */
     }
-    reinit_completion(&owner->runtime_clock_done);
-    owner->runtime_clock_busy = true;
-    owner->runtime_clock_args[0] = client;
-    owner->runtime_clock_args[1] = handle;
-    owner->runtime_clock_args[2] = flags;
-    owner->runtime_clock_args[3] = duration;
-    owner->runtime_clock_args[4] = destroy;
-    WRITE_ONCE(owner->runtime_clock_pending, true);
+
+    req.done = &done;
+    req.status_out = &status;
+    mutex_lock(&owner->runtime_clock_lock);
+    for (;;) {
+        if (!READ_ONCE(owner->runtime_parked) || !owner->runtime_clock_available ||
+            READ_ONCE(owner->runtime_stop_req)) {
+            mutex_unlock(&owner->runtime_clock_lock);
+            return 0x56; /* NV_ERR_NOT_SUPPORTED */
+        }
+        if (owner->runtime_clock_queued < NV_RS_CLOCK_QUEUE_CAP)
+            break;
+        mutex_unlock(&owner->runtime_clock_lock);
+        wait_event(owner->runtime_clock_space_wq,
+                   READ_ONCE(owner->runtime_clock_queued) < NV_RS_CLOCK_QUEUE_CAP ||
+                       READ_ONCE(owner->runtime_stop_req) ||
+                       !READ_ONCE(owner->runtime_clock_available) ||
+                       !READ_ONCE(owner->runtime_parked));
+        mutex_lock(&owner->runtime_clock_lock);
+    }
+    owner->runtime_clock_queue[owner->runtime_clock_tail] = req;
+    owner->runtime_clock_tail = (owner->runtime_clock_tail + 1) % NV_RS_CLOCK_QUEUE_CAP;
+    WRITE_ONCE(owner->runtime_clock_queued, owner->runtime_clock_queued + 1);
     mutex_unlock(&owner->runtime_clock_lock);
     wake_up(&owner->runtime_wq);
 
-    wait_for_completion(&owner->runtime_clock_done);
-    mutex_lock(&owner->runtime_clock_lock);
-    status = owner->runtime_clock_status;
-    owner->runtime_clock_busy = false;
-    mutex_unlock(&owner->runtime_clock_lock);
+    wait_for_completion(&done);
     return status;
 }
 
@@ -1042,6 +1136,16 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     owner->runtime_error = 0;
     owner->runtime_exit_error = 0;
     WRITE_ONCE(owner->runtime_fast_tick, false);
+    mutex_lock(&owner->runtime_clock_lock);
+    WRITE_ONCE(owner->runtime_clock_available, false);
+    owner->runtime_clock_blocked = false;
+    owner->runtime_clock_in_flight = false;
+    owner->runtime_clock_cur.done = NULL;
+    owner->runtime_clock_cur.status_out = NULL;
+    owner->runtime_clock_head = 0;
+    owner->runtime_clock_tail = 0;
+    WRITE_ONCE(owner->runtime_clock_queued, 0);
+    mutex_unlock(&owner->runtime_clock_lock);
     mutex_lock(&runtime_owner_lock);
     for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
         if (nv_rs_runtime_owners[i] == owner) {
@@ -1131,15 +1235,12 @@ static void request_runtime_stop(struct nv_rs_gpu_owner *owner)
     smp_store_release(&owner->runtime_stopping, true);
     smp_store_release(&owner->runtime_started, false);
     mutex_lock(&owner->runtime_clock_lock);
-    owner->runtime_clock_available = false;
+    WRITE_ONCE(owner->runtime_clock_available, false);
+    owner->runtime_clock_blocked = false;
     WRITE_ONCE(owner->runtime_fast_tick, false);
     WRITE_ONCE(owner->runtime_stop_req, true);
-    if (owner->runtime_clock_pending) {
-        /* A request already taken by the worker still completes there. */
-        WRITE_ONCE(owner->runtime_clock_pending, false);
-        owner->runtime_clock_status = 0x56; /* NV_ERR_NOT_SUPPORTED */
-        complete(&owner->runtime_clock_done);
-    }
+    /* Any request already taken by the worker still completes there. */
+    cancel_queued_clock_requests_locked(owner);
     mutex_unlock(&owner->runtime_clock_lock);
     wake_up(&owner->runtime_wq);
     complete(&owner->runtime_stop);
@@ -1480,7 +1581,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     mutex_init(&owner->runtime_lock);
     mutex_init(&owner->diagnostic_open_lock);
     mutex_init(&owner->runtime_clock_lock);
-    init_completion(&owner->runtime_clock_done);
+    init_waitqueue_head(&owner->runtime_clock_space_wq);
     atomic_set(&owner->operation_waiters,0);
     INIT_DELAYED_WORK(&owner->retry, retry_worker);
     owner->gpu = kzalloc(nv_rs_gpu_state_size(), GFP_KERNEL);
