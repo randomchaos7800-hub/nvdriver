@@ -46,7 +46,7 @@ impl Ring {
         if entry[6] != 0
             || start < EMEM_BASE
             || end > EMEM_BASE + 0x1_0000
-            || size < 32
+            || size < 36
             || (start | size) & 3 != 0
         {
             return Err(Error::Malformed);
@@ -329,5 +329,23 @@ mod tests {
             bootstrap_graphics(&mut controller, 2, || {}),
             Err(Error::Timeout)
         );
+    }
+
+    #[test]
+    fn gp107_sec2_rejects_32_byte_command_ring_and_accepts_36_byte_ring() {
+        let mut controller = Sec2::new();
+        controller.memory[0x8c] = 32;
+        assert_eq!(
+            bootstrap_graphics(&mut controller, 10, || {}),
+            Err(Error::Malformed)
+        );
+        assert_eq!(controller.started, 0);
+        assert_eq!(controller.message_tail, EMEM_BASE + 0x80);
+
+        let mut controller = Sec2::new();
+        controller.memory[0x8c] = 36;
+        assert_eq!(bootstrap_graphics(&mut controller, 10, || {}), Ok(()));
+        assert_eq!(controller.started, 2);
+        assert_eq!(controller.command_head, EMEM_BASE + 32);
     }
 }
