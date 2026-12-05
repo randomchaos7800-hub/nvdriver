@@ -60,6 +60,18 @@ unsafe extern "C" {
     fn nv_rs_pci_upstream_max_gen(pci: *mut core::ffi::c_void) -> u32;
     fn nv_rs_pci_upstream_get_target_gen(pci: *mut core::ffi::c_void) -> u32;
     fn nv_rs_pci_upstream_set_target_gen(pci: *mut core::ffi::c_void, target_gen: u32) -> i32;
+    fn nv_rs_gp10x_mclk_p0() -> u32;
+    fn nv_rs_gp10x_mclk_p0_map_copy(out: *mut u8, cap: usize) -> usize;
+    fn nv_rs_gp10x_fan_pmu() -> u32;
+    fn nv_rs_gp10x_fan_pmu_map_copy(out: *mut u8, cap: usize) -> usize;
+    fn nv_rs_gp10x_boost3() -> u32;
+    fn nv_rs_gp10x_boost3_map_copy(out: *mut u8, cap: usize) -> usize;
+    fn nv_rs_gp10x_boost3_inject_fault() -> u32;
+    fn nv_rs_gp10x_boost3_inject_fault_map_copy(
+        out: *mut u8,
+        cap: usize,
+        gen_out: *mut u32,
+    ) -> usize;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
     fn nv_rs_pci_bar2_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
@@ -1617,6 +1629,81 @@ pub(crate) fn effective_force_pcie_gen(pci: *mut core::ffi::c_void) -> u32 {
         }
     }
     global
+}
+
+#[inline(never)]
+fn effective_gp10x_bdf_u32(
+    pci: *mut core::ffi::c_void,
+    global: u32,
+    copy_map: unsafe extern "C" fn(*mut u8, usize) -> usize,
+) -> u32 {
+    if pci.is_null() {
+        return global;
+    }
+    let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
+    if unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) } {
+        let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+        let n = unsafe { copy_map(buf.as_mut_ptr().cast::<u8>(), 256) }.min(256);
+        if n > 0 {
+            let slice = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+            return nv_rs_core::gpu::gp10x_boost3::effective_gp10x_param_for_bdf(
+                global, slice, domain, bus, dev, func,
+            );
+        }
+    }
+    global
+}
+
+#[inline(never)]
+pub(crate) fn effective_gp10x_mclk_p0(pci: *mut core::ffi::c_void) -> u32 {
+    effective_gp10x_bdf_u32(
+        pci,
+        unsafe { nv_rs_gp10x_mclk_p0() },
+        nv_rs_gp10x_mclk_p0_map_copy,
+    )
+}
+
+#[inline(never)]
+pub(crate) fn effective_gp10x_fan_pmu(pci: *mut core::ffi::c_void) -> u32 {
+    effective_gp10x_bdf_u32(
+        pci,
+        unsafe { nv_rs_gp10x_fan_pmu() },
+        nv_rs_gp10x_fan_pmu_map_copy,
+    )
+}
+
+#[inline(never)]
+pub(crate) fn effective_gp10x_boost3(pci: *mut core::ffi::c_void) -> u32 {
+    effective_gp10x_bdf_u32(
+        pci,
+        unsafe { nv_rs_gp10x_boost3() },
+        nv_rs_gp10x_boost3_map_copy,
+    )
+}
+
+#[inline(never)]
+pub(crate) fn effective_gp10x_boost3_inject(
+    pci: *mut core::ffi::c_void,
+) -> nv_rs_core::gpu::gp10x_boost3::Boost3InjectTarget {
+    let global = unsafe { nv_rs_gp10x_boost3_inject_fault() };
+    let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
+    if !pci.is_null() && unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) } {
+        let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+        let mut map_gen = 0u32;
+        let n = unsafe {
+            nv_rs_gp10x_boost3_inject_fault_map_copy(
+                buf.as_mut_ptr().cast::<u8>(),
+                256,
+                &mut map_gen,
+            )
+        }
+        .min(256);
+        let slice = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+        return nv_rs_core::gpu::gp10x_boost3::resolve_boost3_inject_for_bdf(
+            global, slice, map_gen, domain, bus, dev, func,
+        );
+    }
+    nv_rs_core::gpu::gp10x_boost3::resolve_boost3_inject_for_bdf(global, &[], 0, 0, 0, 0, 0)
 }
 
 /// Applies the opt-in `force_pcie_gen` / `force_pcie_gen_map` override (#168), clamping to both
