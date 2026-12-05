@@ -101,6 +101,8 @@ unsafe extern "C" {
         surface_offset: u32, data: *const u8, len: usize,
     );
     fn nv_rs_gp10x_thermal_trip_c() -> u32;
+    fn nv_rs_gp10x_boost3_p40_power_trust() -> u32;
+    fn nv_rs_gp10x_boost3_power_cap_w() -> u32;
     fn nv_rs_gp10x_boost3_consume_inject_fault(expected: u32) -> bool;
     fn nv_rs_runtime_set_fast_tick(pci: *mut c_void, fast: bool);
     fn nv_rs_os_busy_us(microseconds: u32);
@@ -1582,11 +1584,12 @@ impl Session {
             io.note(0x4c47_0264, top.clocks.gpc_khz);
             io.note(0x4c47_0265, top.rail.target_uv);
         }
+        let power_cap_mw = cfg.effective_power_cap_mw(unsafe { nv_rs_gp10x_boost3_power_cap_w() });
         crate::rmapi_node::gp10x_publish_power_volt(
             io.aperture.guard.pci_token(),
             initial_uv,
             idle_power_mw,
-            cfg.rated_power_mw,
+            power_cap_mw,
             None,
         );
         Ok(Some(Boost3Box::new(
@@ -2241,11 +2244,13 @@ impl ClockHardware {
                 } else {
                     0
                 };
+                let power_cap_mw =
+                    b3.cfg.effective_power_cap_mw(unsafe { nv_rs_gp10x_boost3_power_cap_w() });
                 crate::rmapi_node::gp10x_publish_power_volt(
                     pci,
                     self.baseline.rail.target_uv,
                     idle_mw,
-                    b3.cfg.rated_power_mw,
+                    power_cap_mw,
                     Some(self.baseline.clocks.gpc_khz / 2000),
                 );
             }
@@ -2311,14 +2316,14 @@ impl ClockHardware {
         power_mw: Option<u32>,
         force_note: bool,
     ) {
-        let rated_power_mw = if let Some(b3) = self.boost3.as_mut() {
+        let power_cap_mw = if let Some(b3) = self.boost3.as_mut() {
             if force_note || point.clocks.gpc_khz != b3.last_logged_khz {
                 b3.last_logged_khz = point.clocks.gpc_khz;
                 io.note(0x4c47_0268, point.clocks.gpc_khz);
                 io.note(0x4c47_0269, point.rail.target_uv);
                 io.note(0x4c47_026a, power_mw.unwrap_or(0));
             }
-            b3.cfg.rated_power_mw
+            b3.cfg.effective_power_cap_mw(unsafe { nv_rs_gp10x_boost3_power_cap_w() })
         } else {
             0
         };
@@ -2326,7 +2331,7 @@ impl ClockHardware {
             io.aperture.guard.pci_token(),
             point.rail.target_uv,
             power_mw.unwrap_or(0),
-            rated_power_mw,
+            power_cap_mw,
             Some(point.clocks.gpc_khz / 2000),
         );
     }
@@ -2340,7 +2345,9 @@ impl ClockHardware {
         power_mw: Option<u32>,
     ) {
         let pci = io.aperture.guard.pci_token();
-        let rated_power_mw = self.boost3.as_ref().map_or(0, |b3| b3.cfg.rated_power_mw);
+        let rated_power_mw = self.boost3.as_ref().map_or(0, |b3| {
+            b3.cfg.effective_power_cap_mw(unsafe { nv_rs_gp10x_boost3_power_cap_w() })
+        });
         if !self.raised {
             if let Some(b3) = self.boost3.as_mut() {
                 b3.inject_transition_56 = false;
@@ -2548,6 +2555,9 @@ impl ClockHardware {
             return;
         }
         let pci = io.aperture.guard.pci_token();
+        let power_cap_mw = cfg.effective_power_cap_mw(unsafe { nv_rs_gp10x_boost3_power_cap_w() });
+        let power_trusted =
+            cfg.power_telemetry_trusted(unsafe { nv_rs_gp10x_boost3_p40_power_trust() });
         let now = io.clock.monotonic_ns();
         if !self.raised {
             // Keep hwmon power1_average live at 1 Hz while idle; publish 0 (-ENODATA) on failure.
@@ -2573,7 +2583,7 @@ impl ClockHardware {
                     pci,
                     self.baseline.rail.target_uv,
                     mw,
-                    cfg.rated_power_mw,
+                    power_cap_mw,
                     None,
                 );
             }
@@ -2660,7 +2670,7 @@ impl ClockHardware {
                 b3.fast_tick_on = false;
             }
             unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
-            crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, cfg.rated_power_mw, Some(0));
+            crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, power_cap_mw, Some(0));
             io.note(0x4c47_026f, INVALID_STATE.0);
             return;
         }
@@ -2677,7 +2687,7 @@ impl ClockHardware {
                     b3.fast_tick_on = false;
                 }
                 unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
-                crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, cfg.rated_power_mw, Some(0));
+                crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, power_cap_mw, Some(0));
                 io.note(0x4c47_026f, INVALID_STATE.0);
                 return;
             }
@@ -2689,15 +2699,16 @@ impl ClockHardware {
             };
             let len = b3.ladder().len();
             let cap_idx = b3.ladder().cap_index_for_voltage(b3.vrel_uv);
-            let outcome = b3.gov.step_checked(
+            let outcome = b3.gov.step_checked_with_trust(
                 temp_c,
                 power_mw,
                 fault,
                 len,
                 cap_idx,
-                cfg.rated_power_mw,
+                power_cap_mw,
                 cfg.thermal_target_c,
                 self.thermal_guard.p0_denied(),
+                power_trusted,
             );
             let target = b3.ladder().get(outcome.target_idx).unwrap_or(b3.rated_point);
             (
@@ -2730,7 +2741,7 @@ impl ClockHardware {
             pci,
             self.current.rail.target_uv,
             power_mw.unwrap_or(0),
-            cfg.rated_power_mw,
+            power_cap_mw,
             None,
         );
 

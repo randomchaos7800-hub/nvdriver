@@ -55,6 +55,8 @@ void nv_rs_fan_dry_run_log(struct nv_rs_pci *pci, u32 pci_id, u32 pwm_cfg0, u32 
 u32 nv_rs_gp10x_thermal_trip_c(void);
 u32 nv_rs_gp10x_boost3(void);
 size_t nv_rs_gp10x_boost3_map_copy(u8 *out, size_t cap);
+u32 nv_rs_gp10x_boost3_p40_power_trust(void);
+u32 nv_rs_gp10x_boost3_power_cap_w(void);
 u32 nv_rs_gp10x_boost3_inject_fault(void);
 bool nv_rs_gp10x_boost3_consume_inject_fault(u32 expected);
 size_t nv_rs_gp10x_boost3_inject_fault_map_copy(u8 *out, size_t cap, u32 *gen_out);
