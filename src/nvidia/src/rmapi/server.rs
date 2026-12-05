@@ -1557,6 +1557,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let client = self.clients[client_slot].expect("client slot is live");
         self.build_free_order(client.handle, None, objects);
         self.destroy_listed(None, objects);
+        // The walk above follows parent links from the client. A nested free in
+        // `destroy_listed` can take a group out while its own children (0x93, 0x90, 0x9067)
+        // are only marked invalidated; those no longer have a parent to be reached through
+        // and would stay in the table for good. Nothing of a dead client may remain.
+        for slot in 0..self.resources.live_end() {
+            if self.resources[slot].is_some_and(|resource| resource.client == client.handle) {
+                if let Some(resource) = self.remove_resource_at(slot) {
+                    if !resource.invalidated {
+                        objects.destruct(&resource.object());
+                    }
+                }
+            }
+        }
         objects.destruct(&ObjectRef {
             client: client.handle,
             handle: client.handle,
