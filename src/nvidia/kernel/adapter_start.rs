@@ -2275,12 +2275,14 @@ fn park_legacy_runtime(
         fn nv_rs_rmapi_node_trylock() -> i32;
         fn nv_rs_rmapi_node_unlock();
         fn nv_rs_runtime_set_clock_available(pci: *mut core::ffi::c_void, available: bool);
+        fn nv_rs_runtime_set_clock_blocked(pci: *mut core::ffi::c_void, blocked: bool);
         fn nv_rs_runtime_clock_tick_due(pci: *mut core::ffi::c_void) -> bool;
         fn nv_rs_runtime_get_clock_request(pci: *mut core::ffi::c_void, args: *mut u32) -> bool;
         fn nv_rs_runtime_complete_clock_request(pci: *mut core::ffi::c_void, status: u32);
     }
     unsafe {
         if clock.is_some() {
+            nv_rs_runtime_set_clock_blocked(pci, false);
             nv_rs_runtime_set_clock_available(pci, true);
         }
         loop {
@@ -2298,12 +2300,15 @@ fn park_legacy_runtime(
                     let status = match clock.as_deref_mut() {
                         Some(clock) if nv_rs_runtime_get_clock_request(pci, args.as_mut_ptr()) => {
                             let status = clock.service(Some(args));
-                            // The submitting ioctl still owns the node lock
-                            // until completion. A stream of requests must not
-                            // keep an expired tick waiting for an idle ioctl.
+                            if status != 0 && args[4] == 0 {
+                                // Async PERF_BOOST caller already returned NV_OK; always
+                                // record background transition failures in bring-up notes.
+                                nv_rs_bringup_note(pci, 0x4c47_01cc, status);
+                            }
                             if nv_rs_runtime_clock_tick_due(pci) {
                                 let _ = clock.service(None);
                             }
+                            nv_rs_runtime_set_clock_blocked(pci, clock.is_blocked());
                             status
                         }
                         _ => 0x56,
@@ -2314,14 +2319,12 @@ fn park_legacy_runtime(
                 _ => return true,
             }
             if let Some(clock) = clock.as_deref_mut() {
-                // The node mutex also protects the PRAMIN window used by RM and UVM.
-                // An ioctl can hold it while waiting for its clock request, so a
-                // periodic tick must leave the deadline pending when the node is busy.
-                if nv_rs_rmapi_node_trylock() != 0 {
-                    if nv_rs_runtime_clock_tick_due(pci) {
-                        let _ = clock.service(None);
-                    }
-                    nv_rs_rmapi_node_unlock();
+                // PRAMIN window access is serialized by per-PCI `pramin_lock` inside
+                // `Aperture::open_shared`, so periodic ticks do not contend with
+                // `nv_rs_rmapi_node_lock`.
+                if nv_rs_runtime_clock_tick_due(pci) {
+                    let _ = clock.service(None);
+                    nv_rs_runtime_set_clock_blocked(pci, clock.is_blocked());
                 }
             }
         }
