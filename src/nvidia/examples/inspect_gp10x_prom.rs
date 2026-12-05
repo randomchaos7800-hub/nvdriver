@@ -5,6 +5,7 @@
 //! Optional overrides:
 //!   GP10X_BOOT0=0x132000a1   (defaults to GP102 A01 `0x132000a1`)
 //!   GP10X_PCI_ID=0x1b3810de  (defaults to PCIR device/vendor or checks P40 + 1080 Ti)
+//!   GP10X_POWER_CAP_W=150    (optional gp10x_boost3_power_cap_w preview in decimal watts)
 
 use nv_rs_core::gpu::{
     gp107_clock_domains::ClockDomains,
@@ -12,11 +13,14 @@ use nv_rs_core::gpu::{
     gp107_clock_programs::{ClockPrograms, VfSource},
     gp107_clock_pstate::{BoostClock, ClockPstates},
     gp107_clock_thermal::ClockThermal,
-    gp107_clock_transition::BoostAnchor,
+    gp107_clock_transition::{BoostAnchor, GPC2CLK},
     gp107_clock_vfe::ClockVfe,
     gp107_voltage,
-    gp10x_boost3::{boost_anchor_for_pci_id, Boost3Refusal, Boost3VbiosConfig, PCI_ID_TESLA_P40},
-    gp10x_mclk_p0::PCI_ID_GTX_1080_TI,
+    gp10x_boost3::{
+        boost_anchor_for_pci_id, Boost3Refusal, Boost3VbiosConfig, MAX_LADDER_POINTS,
+        PCI_ID_TESLA_P40,
+    },
+    gp10x_mclk_p0::{ThermalGuard, PCI_ID_GTX_1080_TI},
 };
 use std::env;
 use std::fs;
@@ -32,6 +36,30 @@ fn parse_u32_env(name: &str) -> Option<u32> {
         .or_else(|| trimmed.strip_prefix("0X"))
         .unwrap_or(trimmed);
     u32::from_str_radix(hex, 16).ok()
+}
+
+fn parse_dec_u32_env(name: &str) -> Option<u32> {
+    env::var(name).ok()?.trim().parse::<u32>().ok()
+}
+
+fn offline_fll_ladder_bound(fll_group: &[u8], anchor_mhz: u32, ceiling_mhz: u16) -> Option<usize> {
+    let anchor_u16 = u16::try_from(anchor_mhz).ok()?;
+    let scale = gp107_clock_fll::frequency_scale(fll_group, GPC2CLK, None).ok()?;
+    let mut prev = scale.round_down(anchor_u16);
+    let mut count = 1usize;
+    if ceiling_mhz > anchor_u16 {
+        for mhz in (anchor_u16 + 1)..=ceiling_mhz {
+            let rounded = scale.round_down(mhz);
+            if rounded > prev {
+                prev = rounded;
+                count += 1;
+                if count >= MAX_LADDER_POINTS {
+                    break;
+                }
+            }
+        }
+    }
+    Some(count)
 }
 
 fn pcir_pci_id(raw: &[u8]) -> Option<u32> {
@@ -61,14 +89,31 @@ fn fmt_refusal<T: core::fmt::Debug>(res: Result<T, Boost3Refusal>) -> String {
     }
 }
 
-fn print_boost3_probe(label: &str, rom: &[u8], boot0: u32, pci_id: u32) {
+#[allow(clippy::too_many_arguments)]
+fn print_boost3_probe(
+    label: &str,
+    rom: &[u8],
+    boot0: u32,
+    pci_id: u32,
+    pstates: Option<&ClockPstates<'_>>,
+    fll_group: Option<&[u8]>,
+    fll_lut_pts: u16,
+    power_cap_param_w: u32,
+) {
     let probe = Boost3VbiosConfig::probe_rom(rom, boot0, pci_id);
     let anchor = boost_anchor_for_pci_id(pci_id);
+    let guard = ThermalGuard::for_pci_id(pci_id);
     println!("Boost3 [{label}] (boot0={boot0:#010x}, pci_id={pci_id:#010x}, anchor={anchor:?}):");
     match probe.profile {
         Some(p) => println!(
-            "  profile: {} (anchor={:?}, max_gpc2={} MHz, max_rated_power={} mW)",
-            p.name, p.anchor, p.max_gpc2_mhz, p.max_rated_power_mw
+            "  profile: {} (anchor={:?}, max_gpc2={} MHz / {:.1} MHz SM, default_cap={} W, max_rated={} W, trust_opt_in={})",
+            p.name,
+            p.anchor,
+            p.max_gpc2_mhz,
+            f64::from(p.max_gpc2_mhz) / 2.0,
+            p.default_power_cap_mw / 1000,
+            p.max_rated_power_mw / 1000,
+            p.requires_power_trust_opt_in
         ),
         None => println!("  profile: None"),
     }
@@ -77,6 +122,10 @@ fn print_boost3_probe(label: &str, rom: &[u8], boot0: u32, pci_id: u32) {
         fmt_refusal(probe.factory_delta_khz)
     );
     println!("  rel_vfe_idx:       {}", fmt_refusal(probe.rel_vfe_idx));
+    println!(
+        "  power_limits_mw:   {}",
+        fmt_refusal(probe.power_limits_mw)
+    );
     println!("  rated_power_mw:    {}", fmt_refusal(probe.rated_power_mw));
     println!(
         "  thermal_target_c:  {}",
@@ -84,6 +133,85 @@ fn print_boost3_probe(label: &str, rom: &[u8], boot0: u32, pci_id: u32) {
     );
     println!("  ina3221:           {}", fmt_refusal(probe.ina3221));
     println!("  from_rom:          {}", fmt_refusal(probe.config));
+
+    if let Some(p) = probe.profile {
+        println!("  decisions:");
+        let rated_clk = pstates.and_then(|ps| select_anchor(ps, p.anchor));
+        match rated_clk {
+            Some(bc) => println!(
+                "    rated point:    {} MHz GPC2 ({:.1} MHz SM, pstate P{}, anchor={:?})",
+                bc.frequency_mhz,
+                f64::from(bc.frequency_mhz) / 2.0,
+                bc.pstate_id,
+                p.anchor
+            ),
+            None => println!("    rated point:    unavailable (no VPState anchor)"),
+        }
+        let delta_mhz = probe
+            .factory_delta_khz
+            .ok()
+            .and_then(|d| u16::try_from(d / 1000).ok())
+            .unwrap_or(0);
+        let p0_max_gpc2 = pstates
+            .and_then(|ps| ps.state_by_id(0))
+            .map(|p0| p0.clocks[0].max_mhz)
+            .unwrap_or(p.max_gpc2_mhz);
+        let eff_ceiling = p0_max_gpc2.saturating_add(delta_mhz).min(p.max_gpc2_mhz);
+        match (rated_clk, fll_group) {
+            (Some(bc), Some(fll)) => {
+                if let Some(steps) = offline_fll_ladder_bound(fll, bc.frequency_mhz, eff_ceiling) {
+                    let status = if steps >= 2 {
+                        "admissible (>= 2)"
+                    } else {
+                        "refused (< 2)"
+                    };
+                    println!(
+                        "    ladder length:  <= {steps} FLL grid points ({status}; {}..={eff_ceiling} MHz GPC2 / {:.1}..={:.1} MHz SM; LUT budget={fll_lut_pts}, max={MAX_LADDER_POINTS}; exact live count from PMU VF curve + V_rel(T))",
+                        bc.frequency_mhz,
+                        f64::from(bc.frequency_mhz) / 2.0,
+                        f64::from(eff_ceiling) / 2.0
+                    );
+                } else {
+                    println!("    ladder length:  unavailable (FLL frequency scale failed)");
+                }
+            }
+            _ => println!(
+                "    ladder length:  unavailable offline (ceiling={eff_ceiling} MHz GPC2, LUT budget={fll_lut_pts})"
+            ),
+        }
+        match probe.thermal_target_c {
+            Ok(target_c) => println!(
+                "    thermal target: {target_c} C (guard soft={} C, cooldown={} C, hard={} C, always_active={})",
+                guard.soft_trip_default_c(),
+                guard.cooldown_default_c(),
+                guard.hard_latch_c(),
+                guard.always_active()
+            ),
+            Err(reason) => println!(
+                "    thermal target: refused ({reason:?}); guard soft={} C / hard={} C",
+                guard.soft_trip_default_c(),
+                guard.hard_latch_c()
+            ),
+        }
+        match probe.config {
+            Ok(cfg) => {
+                let cap_mw = cfg.effective_power_cap_mw(power_cap_param_w);
+                let trust_note = if cfg.requires_power_trust_opt_in {
+                    "telemetry-only until compared with stock (gp10x_boost3_p40_power_trust=0)"
+                } else {
+                    "trusted by default"
+                };
+                println!(
+                    "    power cap:      {} W ({cap_mw} mW; param={power_cap_param_w} W, default={} W, bounds={}..={} W; power_trust: {trust_note})",
+                    cap_mw / 1000,
+                    cfg.default_power_cap_mw / 1000,
+                    cfg.min_power_mw / 1000,
+                    cfg.rated_power_mw / 1000
+                );
+            }
+            Err(reason) => println!("    power cap:      refused ({reason:?})"),
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -123,7 +251,7 @@ fn main() -> ExitCode {
         }
     };
 
-    match ClockPstates::from_rom(rom) {
+    let pstates = match ClockPstates::from_rom(rom) {
         Ok(pstates) => {
             println!(
                 "ClockPstates: Ok (initial=P{}, highest_target={})",
@@ -168,9 +296,13 @@ fn main() -> ExitCode {
             println!(
                 "  Anchor preview: BaseOnly(P40)={p40_anchor:?}, TurboOrBase(1080Ti)={ti_anchor:?}"
             );
+            Some(pstates)
         }
-        Err(status) => println!("ClockPstates: Err({status:?})"),
-    }
+        Err(status) => {
+            println!("ClockPstates: Err({status:?})");
+            None
+        }
+    };
 
     let domains = match ClockDomains::from_rom(rom) {
         Ok(d) => {
@@ -192,6 +324,7 @@ fn main() -> ExitCode {
         }
     };
 
+    let mut fll_lut_pts = 0u16;
     let programs = match ClockPrograms::from_rom(rom) {
         Ok(p) => {
             println!("ClockPrograms: Ok ({} entries)", p.len());
@@ -225,9 +358,12 @@ fn main() -> ExitCode {
                     }
                     Ok(())
                 }) {
-                    Ok(()) => println!(
-                        "  visit_vf_programs: Ok (total={total}, fll={fll_pts}, freq={freq_pts})"
-                    ),
+                    Ok(()) => {
+                        fll_lut_pts = fll_pts;
+                        println!(
+                            "  visit_vf_programs: Ok (total={total}, fll={fll_pts}, freq={freq_pts})"
+                        );
+                    }
                     Err(status) => println!("  visit_vf_programs: Err({status:?})"),
                 }
             }
@@ -252,25 +388,70 @@ fn main() -> ExitCode {
         Err(status) => println!("ClockThermal: Err({status:?})"),
     }
 
-    if let Some(ref d) = domains {
+    let fll_group = if let Some(ref d) = domains {
         let mut fll_buf = vec![0u8; gp107_clock_fll::GROUP_BYTES];
         match gp107_clock_fll::serialize_group(rom, d, &mut fll_buf) {
-            Ok(()) => println!("ClockFll::serialize_group: Ok"),
-            Err(status) => println!("ClockFll::serialize_group: Err({status:?})"),
+            Ok(()) => {
+                println!("ClockFll::serialize_group: Ok");
+                Some(fll_buf)
+            }
+            Err(status) => {
+                println!("ClockFll::serialize_group: Err({status:?})");
+                None
+            }
         }
-    }
+    } else {
+        None
+    };
 
     let boot0 = parse_u32_env("GP10X_BOOT0").unwrap_or(DEFAULT_GP102_BOOT0);
+    let power_cap_param_w = parse_dec_u32_env("GP10X_POWER_CAP_W").unwrap_or(0);
     if let Some(pci_id) = parse_u32_env("GP10X_PCI_ID") {
-        print_boost3_probe("override", rom, boot0, pci_id);
+        print_boost3_probe(
+            "override",
+            rom,
+            boot0,
+            pci_id,
+            pstates.as_ref(),
+            fll_group.as_deref(),
+            fll_lut_pts,
+            power_cap_param_w,
+        );
     } else {
         if let Some(detected) = pcir_pci_id(&raw) {
             if detected != PCI_ID_TESLA_P40 && detected != PCI_ID_GTX_1080_TI {
-                print_boost3_probe("detected", rom, boot0, detected);
+                print_boost3_probe(
+                    "detected",
+                    rom,
+                    boot0,
+                    detected,
+                    pstates.as_ref(),
+                    fll_group.as_deref(),
+                    fll_lut_pts,
+                    power_cap_param_w,
+                );
             }
         }
-        print_boost3_probe("Tesla P40", rom, boot0, PCI_ID_TESLA_P40);
-        print_boost3_probe("GTX 1080 Ti", rom, boot0, PCI_ID_GTX_1080_TI);
+        print_boost3_probe(
+            "Tesla P40",
+            rom,
+            boot0,
+            PCI_ID_TESLA_P40,
+            pstates.as_ref(),
+            fll_group.as_deref(),
+            fll_lut_pts,
+            power_cap_param_w,
+        );
+        print_boost3_probe(
+            "GTX 1080 Ti",
+            rom,
+            boot0,
+            PCI_ID_GTX_1080_TI,
+            pstates.as_ref(),
+            fll_group.as_deref(),
+            fll_lut_pts,
+            power_cap_param_w,
+        );
     }
 
     ExitCode::SUCCESS
