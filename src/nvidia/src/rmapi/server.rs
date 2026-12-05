@@ -627,10 +627,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
     }
     pub fn client_count(&self) -> usize {
-        self.clients.iter().flatten().count()
+        self.clients.live().flatten().count()
     }
     pub fn resource_count(&self) -> usize {
-        self.resources.iter().flatten().count()
+        self.resources.live().flatten().count()
     }
     pub fn client_exists(&self, handle: u32) -> bool {
         self.client_slot(handle).is_some()
@@ -644,7 +644,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// returning the number written (capped at `out.len()`).
     pub fn clients_of_owner(&self, owner: u64, out: &mut [u32]) -> usize {
         let mut count = 0usize;
-        for client in self.clients.iter().flatten() {
+        for client in self.clients.live().flatten() {
             if client.owner == owner && count < out.len() {
                 out[count] = client.handle;
                 count += 1;
@@ -654,7 +654,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
     /// Visits every client handle allocated through `owner`, without any fixed buffer cap.
     pub fn for_each_client_of_owner(&self, owner: u64, mut f: impl FnMut(u32)) {
-        for client in self.clients.iter().flatten() {
+        for client in self.clients.live().flatten() {
             if client.owner == owner {
                 f(client.handle);
             }
@@ -1036,7 +1036,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
 
     fn client_slot(&self, handle: u32) -> Option<usize> {
         self.clients
-            .iter()
+            .live()
             .position(|entry| entry.is_some_and(|client| client.handle == handle))
     }
     fn resource_slot(&self, client: u32, handle: u32) -> Option<usize> {
@@ -1046,7 +1046,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     .is_some_and(|resource| resource.client == client && resource.handle == handle)
             });
         }
-        self.resources.iter().position(|entry| {
+        self.resources.live().position(|entry| {
             entry.is_some_and(|resource| resource.client == client && resource.handle == handle)
         })
     }
@@ -1243,7 +1243,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                         .and_then(|s| self.resources[s])
                         .is_none_or(|r| r.child_count > 0);
                 if parent_has_children
-                    && self.resources.iter().flatten().any(|resource| {
+                    && self.resources.live().flatten().any(|resource| {
                         resource.client == request.root
                             && resource.parent == parent.handle
                             && resource.internal_class == descriptor.internal_class
@@ -1491,7 +1491,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// then handle.
     fn next_child(&self, client: u32, parent: u32, after: Option<(u32, u32)>) -> Option<usize> {
         let mut best: Option<(usize, (u32, u32))> = None;
-        for (slot, entry) in self.resources.iter().enumerate() {
+        for (slot, entry) in self.resources.live().enumerate() {
             let Some(resource) = entry else { continue };
             if resource.client != client || resource.parent != parent {
                 continue;
@@ -1515,7 +1515,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         objects: &O,
     ) -> Option<usize> {
         let mut best: Option<(usize, (u32, u32))> = None;
-        for (slot, entry) in self.resources.iter().enumerate() {
+        for (slot, entry) in self.resources.live().enumerate() {
             let Some(resource) = entry else { continue };
             if resource.client != object.client || resource.invalidated {
                 continue;
@@ -1734,7 +1734,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             class: ROOT_CLASS,
             internal_class: CLIENT_CLASS_ID,
         });
-        self.clients[client_slot] = None;
+        let _ = self.clients.clear_slot(client_slot);
     }
 
     /// Frees `handle` of `client` and its subtree whoever asks: the adapter of the GPU the
