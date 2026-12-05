@@ -38,6 +38,7 @@ const NOTE_LEGACY_PCIE_RESTORE: u32 = 1;
 extra = '''
 #[test]
 fn no_touch_blocks_replay_before_any_register_access() {
+    let _guard = xp_recovery_tests::RECOVERY_TEST_LOCK.lock().unwrap();
     struct ForbiddenIo;
     impl nv_rs_core::gpu::registers::RegisterIo for ForbiddenIo {
         fn read32(&mut self, _: u32) -> Result<u32, NvStatus> { panic!("no-touch read"); }
@@ -62,6 +63,7 @@ mock = core[core.index('    struct MockXpRegs {'):core.index('    #[test]\n    f
 extra += r'''
 #[test]
 fn apply_failure_rolls_back_before_auto_continue_or_explicit_error() {
+    let _guard = xp_recovery_tests::RECOVERY_TEST_LOCK.lock().unwrap();
     use core::sync::atomic::Ordering::Relaxed;
     for (request, auto_max, expected) in [(0, true, Ok(())), (3, false, Err(-5))] {
         REQUEST.store(request, Relaxed);
@@ -84,6 +86,7 @@ fn apply_failure_rolls_back_before_auto_continue_or_explicit_error() {
 
 #[test]
 fn apply_failure_keeps_pending_directive_recovery_and_returns_error() {
+    let _guard = xp_recovery_tests::RECOVERY_TEST_LOCK.lock().unwrap();
     use core::sync::atomic::Ordering::Relaxed;
     REQUEST.store(0, Relaxed);
     TLS.store(3, Relaxed);
@@ -101,4 +104,4 @@ imports = 'use nv_rs_core::gpu::{pcie_bif::*, registers::RegisterIo};\n'
 Path(sys.argv[1]).write_text(stubs + imports + recovery + tables + mock + extra)
 PY
 "$RUSTC" --edition=2024 --test "$TASK_OUT/fixture.rs" --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" --extern nv_rs_core="$TASK_OUT/libnv_rs_core.rlib" -L dependency="$TASK_OUT" -o "$TASK_OUT/fixture"
-"$TASK_OUT/fixture" --test-threads=1
+"$TASK_OUT/fixture" --test-threads=32

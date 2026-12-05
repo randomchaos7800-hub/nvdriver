@@ -1840,6 +1840,8 @@ mod xp_recovery_tests {
     use super::*;
     use nv_rs_core::gpu::pcie_bif::{PcieSpeed, XpLinkSwitchOutcome};
 
+    pub(super) static RECOVERY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn baseline() -> XpLinkSwitchOutcome {
         XpLinkSwitchOutcome {
             before: PcieSpeed::Gen1,
@@ -1873,6 +1875,7 @@ mod xp_recovery_tests {
 
     #[test]
     fn registration_retirement_discards_both_baselines_and_stale_handles() {
+        let _guard = RECOVERY_TEST_LOCK.lock().unwrap();
         let original = baseline();
         let old = xp_link_slot(9002).unwrap();
         save_xp_link(old, Some(original));
@@ -1908,6 +1911,7 @@ mod xp_recovery_tests {
 
     #[test]
     fn xp_owner_retains_failed_restore_and_releases_only_after_completion() {
+        let _guard = RECOVERY_TEST_LOCK.lock().unwrap();
         struct UnavailableRegisters;
         impl nv_rs_core::gpu::registers::RegisterIo for UnavailableRegisters {
             fn read32(&mut self, _: u32) -> Result<u32, NvStatus> {
