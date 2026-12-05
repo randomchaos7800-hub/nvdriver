@@ -1282,6 +1282,12 @@ const GP100_THERM_TEMP_MASK: u32 = 0x0001_fff8;
 pub const THERMAL_COOLDOWN_DEFAULT_C: u32 = 84;
 pub const THERMAL_STEPDOWN_DEFAULT_C: u32 = 90;
 pub const THERMAL_HARD_LATCH_C: u32 = 91;
+/// Tesla P40 passive-card thermal guard thresholds (under stock's 92 C slowdown):
+/// soft trip at 87 C (ends boosting for that context), hard latch at 90 C (and any higher
+/// reading such as 91 C or an unreadable sensor latches back to boot clocks until reload).
+pub const P40_THERMAL_COOLDOWN_DEFAULT_C: u32 = 81;
+pub const P40_THERMAL_STEPDOWN_DEFAULT_C: u32 = 87;
+pub const P40_THERMAL_HARD_LATCH_C: u32 = 90;
 pub const THERMAL_STEPDOWN_SAMPLES: u32 = 3;
 pub const THERMAL_COOLDOWN_SAMPLES: u32 = 30;
 pub const THERMAL_SAMPLE_INTERVAL_NS: u64 = 1_000_000_000;
@@ -1335,6 +1341,12 @@ pub struct ThermalGuard {
     mclk_p0_before_trip: bool,
     p0_denied: bool,
     latched: bool,
+    soft_trip_default_c: u32,
+    cooldown_default_c: u32,
+    hard_latch_c: u32,
+    always_active: bool,
+    soft_ends_context_boost: bool,
+    context_boost_ended: bool,
 }
 
 impl Default for ThermalGuard {
@@ -1352,6 +1364,40 @@ impl ThermalGuard {
             mclk_p0_before_trip: false,
             p0_denied: false,
             latched: false,
+            soft_trip_default_c: THERMAL_STEPDOWN_DEFAULT_C,
+            cooldown_default_c: THERMAL_COOLDOWN_DEFAULT_C,
+            hard_latch_c: THERMAL_HARD_LATCH_C,
+            always_active: false,
+            soft_ends_context_boost: false,
+            context_boost_ended: false,
+        }
+    }
+
+    /// Passive Tesla P40 thermal guard: active whenever the runtime clock path is active,
+    /// trips at 87 C soft (ending boosting for that context) and 90 C hard (latching back
+    /// to boot clocks until reload; 91 C and unreadable sensors also hard-latch).
+    pub const fn new_p40() -> Self {
+        Self {
+            over_limit_streak: 0,
+            cooldown_streak: 0,
+            context_soft_trips: 0,
+            mclk_p0_before_trip: false,
+            p0_denied: false,
+            latched: false,
+            soft_trip_default_c: P40_THERMAL_STEPDOWN_DEFAULT_C,
+            cooldown_default_c: P40_THERMAL_COOLDOWN_DEFAULT_C,
+            hard_latch_c: P40_THERMAL_HARD_LATCH_C,
+            always_active: true,
+            soft_ends_context_boost: true,
+            context_boost_ended: false,
+        }
+    }
+
+    pub const fn for_pci_id(pci_id: u32) -> Self {
+        if pci_id == super::gp10x_boost3::PCI_ID_TESLA_P40 {
+            Self::new_p40()
+        } else {
+            Self::new()
         }
     }
 
@@ -1361,6 +1407,30 @@ impl ThermalGuard {
 
     pub const fn p0_denied(&self) -> bool {
         self.p0_denied || self.latched
+    }
+
+    pub const fn boost_denied(&self) -> bool {
+        self.p0_denied || self.latched || self.context_boost_ended
+    }
+
+    pub const fn context_boost_ended(&self) -> bool {
+        self.context_boost_ended
+    }
+
+    pub const fn always_active(&self) -> bool {
+        self.always_active
+    }
+
+    pub const fn soft_trip_default_c(&self) -> u32 {
+        self.soft_trip_default_c
+    }
+
+    pub const fn cooldown_default_c(&self) -> u32 {
+        self.cooldown_default_c
+    }
+
+    pub const fn hard_latch_c(&self) -> u32 {
+        self.hard_latch_c
     }
 
     pub const fn context_soft_trips(&self) -> u32 {
@@ -1374,6 +1444,7 @@ impl ThermalGuard {
     pub fn reset_context(&mut self) {
         self.context_soft_trips = 0;
         self.mclk_p0_before_trip = false;
+        self.context_boost_ended = false;
     }
 
     pub const fn thresholds(trip_override_c: u32) -> (u32, u32) {
@@ -1384,9 +1455,24 @@ impl ThermalGuard {
         }
     }
 
+    pub const fn effective_thresholds(&self, trip_override_c: u32) -> (u32, u32) {
+        if trip_override_c == 0 {
+            (self.soft_trip_default_c, self.cooldown_default_c)
+        } else if self.soft_ends_context_boost {
+            let stepdown = if trip_override_c < self.soft_trip_default_c {
+                trip_override_c
+            } else {
+                self.soft_trip_default_c
+            };
+            (stepdown, stepdown.saturating_sub(6))
+        } else {
+            (trip_override_c, trip_override_c.saturating_sub(6))
+        }
+    }
+
     /// Evaluates one 1-second thermal sample.
     ///
-    /// - `None` (invalid sensor) or `>= 91 C` on 1 sample: hard-latches until reload.
+    /// - `None` (invalid sensor) or `>= hard_latch_c` on 1 sample: hard-latches until reload.
     /// - `>= stepdown_c` for 3 consecutive samples while `mclk_p0_active`: requests P0 -> P8
     ///   step-down and denies P0 until 30 consecutive samples at `<= cooldown_c`.
     pub fn step(
@@ -1413,20 +1499,22 @@ impl ThermalGuard {
         let Some(c) = temp_c else {
             self.latched = true;
             self.p0_denied = true;
+            self.context_boost_ended = self.soft_ends_context_boost;
             self.over_limit_streak = 0;
             self.cooldown_streak = 0;
             self.mclk_p0_before_trip = false;
             return ThermalAction::HardLatch;
         };
-        if c >= THERMAL_HARD_LATCH_C {
+        if c >= self.hard_latch_c {
             self.latched = true;
             self.p0_denied = true;
+            self.context_boost_ended = self.soft_ends_context_boost;
             self.over_limit_streak = 0;
             self.cooldown_streak = 0;
             self.mclk_p0_before_trip = false;
             return ThermalAction::HardLatch;
         }
-        let (stepdown_c, cooldown_c) = Self::thresholds(trip_override_c);
+        let (stepdown_c, cooldown_c) = self.effective_thresholds(trip_override_c);
         if self.p0_denied {
             if c <= cooldown_c {
                 self.cooldown_streak = self.cooldown_streak.saturating_add(1);
@@ -1448,6 +1536,9 @@ impl ThermalGuard {
                 self.p0_denied = true;
                 self.context_soft_trips = self.context_soft_trips.saturating_add(1);
                 self.mclk_p0_before_trip = mclk_p0_active;
+                if self.soft_ends_context_boost {
+                    self.context_boost_ended = true;
+                }
                 return ThermalAction::StepDownMclkP8;
             }
         } else {
@@ -2526,5 +2617,85 @@ mod tests {
         );
         assert!(!g3.p0_denied());
         assert!(!g3.should_reraise_mclk_p0(ACTIVE_P8_CHECK));
+    }
+
+    #[test]
+    fn p40_thermal_guard_trips_87_soft_ends_context_and_90_or_91_or_unreadable_hard_latches() {
+        let p40 = ThermalGuard::for_pci_id(super::super::gp10x_boost3::PCI_ID_TESLA_P40);
+        let ti = ThermalGuard::for_pci_id(PCI_ID_GTX_1080_TI);
+        assert!(p40.always_active());
+        assert!(!ti.always_active());
+        assert_eq!(p40.soft_trip_default_c(), 87);
+        assert_eq!(p40.cooldown_default_c(), 81);
+        assert_eq!(p40.hard_latch_c(), 90);
+        assert_eq!(ti.soft_trip_default_c(), 90);
+        assert_eq!(ti.hard_latch_c(), 91);
+
+        // 86 C never trips; 87 C requires 3 consecutive samples and ends boosting for that context.
+        let mut g = ThermalGuard::new_p40();
+        for _ in 0..5 {
+            assert_eq!(
+                g.step_context(Some(86), false, true, 0),
+                ThermalAction::None
+            );
+        }
+        assert_eq!(
+            g.step_context(Some(87), false, true, 0),
+            ThermalAction::None
+        );
+        assert_eq!(
+            g.step_context(Some(87), false, true, 0),
+            ThermalAction::None
+        );
+        assert_eq!(
+            g.step_context(Some(87), false, true, 0),
+            ThermalAction::StepDownMclkP8
+        );
+        assert!(g.p0_denied());
+        assert!(g.context_boost_ended());
+        assert!(g.boost_denied());
+
+        // Even after 30 samples <= 81 C clear p0_denied, boost_denied stays true for that context.
+        for _ in 0..(THERMAL_COOLDOWN_SAMPLES - 1) {
+            assert_eq!(
+                g.step_context(Some(81), false, false, 0),
+                ThermalAction::None
+            );
+        }
+        assert_eq!(
+            g.step_context(Some(81), false, false, 0),
+            ThermalAction::CooldownCleared
+        );
+        assert!(!g.p0_denied());
+        assert!(g.context_boost_ended());
+        assert!(g.boost_denied());
+
+        // Closing the context clears context_boost_ended so the next context can boost.
+        g.reset_context();
+        assert!(!g.context_boost_ended());
+        assert!(!g.boost_denied());
+
+        // Cold test override lowers soft trip (e.g. 60 C) and can never raise it above 87 C.
+        assert_eq!(g.effective_thresholds(60), (60, 54));
+        assert_eq!(g.effective_thresholds(95), (87, 81));
+
+        // 1 sample at 90 C, 1 sample at 91 C, or None (unreadable sensor) hard-latches until reload.
+        for trigger in [Some(90), Some(91), None] {
+            let mut h = ThermalGuard::new_p40();
+            assert_eq!(
+                h.step_context(trigger, false, false, 0),
+                ThermalAction::HardLatch
+            );
+            assert!(h.is_latched());
+            assert!(h.p0_denied());
+            assert!(h.boost_denied());
+            h.reset_context();
+            assert!(h.is_latched());
+            assert!(h.boost_denied());
+            assert_eq!(
+                h.step_context(Some(40), false, false, 0),
+                ThermalAction::None
+            );
+        }
     }
 }
