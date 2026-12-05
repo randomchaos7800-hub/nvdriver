@@ -119,6 +119,7 @@ impl Limits {
 /// image exactly as `pmu_args` will read them from DMEM after the data upload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Prepared {
+    pub base: u32,
     pub tables: u32,
     pub scripts: u32,
 }
@@ -187,16 +188,21 @@ fn validate_app(app: PmuApplication<'_>, expected: u8, limits: Limits) -> Result
     {
         return Err(PlanError::ImemUnaligned);
     }
-    for (destination, len) in [
-        (app.boot_destination, app.boot.bytes.len()),
-        (app.code_destination, app.code.bytes.len()),
-    ] {
-        let end = destination
-            .checked_add(padded_256(len)?)
-            .ok_or(PlanError::DestinationOverflow)?;
-        if end > limits.imem_bytes {
-            return Err(PlanError::OutsideImem);
-        }
+    let boot_end = app
+        .boot_destination
+        .checked_add(padded_256(app.boot.bytes.len())?)
+        .ok_or(PlanError::DestinationOverflow)?;
+    let code_end = app
+        .code_destination
+        .checked_add(padded_256(app.code.bytes.len())?)
+        .ok_or(PlanError::DestinationOverflow)?;
+    if boot_end > limits.imem_bytes || code_end > limits.imem_bytes {
+        return Err(PlanError::OutsideImem);
+    }
+    let entry_in_boot = app.entry >= app.boot_destination && app.entry < boot_end;
+    let entry_in_code = app.entry >= app.code_destination && app.entry < code_end;
+    if !entry_in_boot && !entry_in_code {
+        return Err(PlanError::OutsideImem);
     }
     let data_end = app
         .data_destination
@@ -205,12 +211,14 @@ fn validate_app(app: PmuApplication<'_>, expected: u8, limits: Limits) -> Result
     if data_end > limits.dmem_bytes {
         return Err(PlanError::OutsideDmem);
     }
-    let args_end = app
-        .args
-        .checked_add(12)
-        .ok_or(PlanError::DestinationOverflow)?;
-    if app.args < app.data_destination || args_end > data_end || app.args & 3 != 0 {
-        return Err(PlanError::ArgumentOutsideData);
+    if expected == DEVINIT_TYPE {
+        let args_end = app
+            .args
+            .checked_add(12)
+            .ok_or(PlanError::DestinationOverflow)?;
+        if app.args < app.data_destination || args_end > data_end || app.args & 3 != 0 {
+            return Err(PlanError::ArgumentOutsideData);
+        }
     }
     Ok(())
 }
@@ -228,7 +236,7 @@ fn data_word(app: PmuApplication<'_>, address: u32) -> Result<u32, PlanError> {
     Ok(word(app.data.bytes, offset))
 }
 
-fn validate_dmem_target(destination: u32, len: usize, limits: Limits) -> Result<(), PlanError> {
+fn validate_dmem_target(destination: u32, len: usize, limits: Limits) -> Result<u32, PlanError> {
     let end = destination
         .checked_add(u32::try_from(len).map_err(|_| PlanError::DestinationOverflow)?)
         .ok_or(PlanError::DestinationOverflow)?;
@@ -238,7 +246,7 @@ fn validate_dmem_target(destination: u32, len: usize, limits: Limits) -> Result<
     if end > limits.dmem_bytes {
         return Err(PlanError::OutsideDmem);
     }
-    Ok(())
+    Ok(end)
 }
 
 /// Every check that can be made from the ROM alone, before the first device write.
@@ -254,9 +262,16 @@ pub fn validate(plan: &LoadPlan<'_>, limits: Limits) -> Result<Prepared, PlanErr
     let at = |field: u32| base.checked_add(field).ok_or(PlanError::ArgumentPointer);
     let tables = data_word(plan.devinit, at(ARG_TABLES)?)?;
     let scripts = data_word(plan.devinit, at(ARG_SCRIPTS)?)?;
-    validate_dmem_target(tables, plan.tables_upload.bytes.len(), limits)?;
-    validate_dmem_target(scripts, plan.scripts_upload.bytes.len(), limits)?;
-    Ok(Prepared { tables, scripts })
+    let tables_end = validate_dmem_target(tables, plan.tables_upload.bytes.len(), limits)?;
+    let scripts_end = validate_dmem_target(scripts, plan.scripts_upload.bytes.len(), limits)?;
+    if tables < scripts_end && scripts < tables_end {
+        return Err(PlanError::ArgumentPointer);
+    }
+    Ok(Prepared {
+        base,
+        tables,
+        scripts,
+    })
 }
 
 fn validate_upload(exact: Region<'_>, upload: Region<'_>) -> Result<(), PlanError> {
@@ -353,6 +368,7 @@ fn load_app<T: Transport>(
 fn argument_destination<T: Transport>(
     transport: &mut T,
     app: PmuApplication<'_>,
+    expected_base: u32,
     field: u32,
     expected: u32,
 ) -> Result<u32, RunError<T::Error>> {
@@ -360,6 +376,13 @@ fn argument_destination<T: Transport>(
     let base = transport
         .read_dmem_word(app.args + 8)
         .map_err(|error| RunError::Transport { phase, error })?;
+    if base != expected_base {
+        return Err(RunError::ArgumentMismatch {
+            field: 0,
+            expected: expected_base,
+            actual: base,
+        });
+    }
     let address = base
         .checked_add(field)
         .ok_or(RunError::BadPlan(PlanError::DestinationOverflow))?;
@@ -393,14 +416,26 @@ fn run_devinit<T: Transport>(
     load_app(transport, Phase::DevinitLoad, plan.devinit)?;
 
     transport.phase(Phase::DevinitArguments);
-    let tables = argument_destination(transport, plan.devinit, ARG_TABLES, prepared.tables)?;
+    let tables = argument_destination(
+        transport,
+        plan.devinit,
+        prepared.base,
+        ARG_TABLES,
+        prepared.tables,
+    )?;
     load_dmem(
         transport,
         Phase::DevinitArguments,
         tables,
         plan.tables_upload.bytes,
     )?;
-    let scripts = argument_destination(transport, plan.devinit, ARG_SCRIPTS, prepared.scripts)?;
+    let scripts = argument_destination(
+        transport,
+        plan.devinit,
+        prepared.base,
+        ARG_SCRIPTS,
+        prepared.scripts,
+    )?;
     load_dmem(
         transport,
         Phase::DevinitArguments,
@@ -526,6 +561,7 @@ mod tests {
         done_after: Option<u32>,
         imem: Vec<(u32, u32, bool)>,
         dmem: Vec<(u32, u32)>,
+        dmem_reads: Vec<u32>,
         dmem_override: Option<(u32, u32)>,
     }
 
@@ -553,6 +589,7 @@ mod tests {
             Ok(())
         }
         fn read_dmem_word(&mut self, at: u32) -> Result<u32, ()> {
+            self.dmem_reads.push(at);
             if let Some((address, value)) = self.dmem_override {
                 if address == at {
                     return Ok(value);
@@ -723,6 +760,7 @@ mod tests {
         assert_eq!(
             prepared,
             Prepared {
+                base: 0x40,
                 tables: 0x400,
                 scripts: 0x500
             }
@@ -888,5 +926,79 @@ mod tests {
         assert_eq!(t.resets, 1);
         assert!(t.executions.is_empty());
         assert!(t.status_writes.is_empty());
+    }
+
+    #[test]
+    fn rejects_overlapping_tables_and_scripts_but_allows_adjacent() {
+        let mut rom = fixture();
+        // Tables (8 rounded bytes at 0x400..0x408) overlap scripts at 0x404..0x40c.
+        p32(&mut rom, DEVINIT_DATA + 0x50, 0x404);
+        assert_eq!(
+            rejected(&rom, LIMITS),
+            RunError::BadPlan(PlanError::ArgumentPointer)
+        );
+        // Adjacent (0x400..0x408 and 0x408..0x410) is valid.
+        p32(&mut rom, DEVINIT_DATA + 0x50, 0x408);
+        let plan = pascal_vbios_devinit::parse(&rom, 0x15f8).unwrap();
+        assert_eq!(
+            validate(&plan, LIMITS),
+            Ok(Prepared {
+                base: 0x40,
+                tables: 0x400,
+                scripts: 0x408,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_boot_vector_outside_imem_for_devinit_and_pre_os() {
+        let mut rom = fixture();
+        p32(&mut rom, DEVINIT_DESC + 8, 0xc000);
+        assert_eq!(
+            rejected(&rom, LIMITS),
+            RunError::BadPlan(PlanError::OutsideImem)
+        );
+        // PRE_OS descriptor is at logical 0x480 + EFI 0x200 = 0x680.
+        let mut rom = fixture();
+        p32(&mut rom, 0x680 + 8, 0xc000);
+        assert_eq!(
+            rejected(&rom, LIMITS),
+            RunError::BadPlan(PlanError::OutsideImem)
+        );
+    }
+
+    #[test]
+    fn live_base_pointer_mismatch_rejects_before_second_dmem_read() {
+        let rom = fixture();
+        let mut t = Mock {
+            dmem_override: Some((0x54, 0xa000)),
+            done_after: Some(1),
+            ..Mock::default()
+        };
+        assert_eq!(
+            run(&rom, 0x15f8, PostState::Required, LIMITS, &mut t),
+            Err(RunError::ArgumentMismatch {
+                field: 0,
+                expected: 0x40,
+                actual: 0xa000,
+            })
+        );
+        assert_eq!(t.dmem_reads, [0x54]);
+        assert!(t.executions.is_empty());
+    }
+
+    #[test]
+    fn allows_unused_pre_os_args_while_enforcing_devinit_args() {
+        let mut rom = fixture();
+        p32(&mut rom, 0x680 + 0x0c, 0xffff_ffff);
+        let plan = pascal_vbios_devinit::parse(&rom, 0x15f8).unwrap();
+        assert!(validate(&plan, LIMITS).is_ok());
+
+        let mut rom = fixture();
+        p32(&mut rom, DEVINIT_DESC + 0x0c, 0xffff_fff0);
+        assert_eq!(
+            rejected(&rom, LIMITS),
+            RunError::BadPlan(PlanError::ArgumentOutsideData)
+        );
     }
 }

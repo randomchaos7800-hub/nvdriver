@@ -55,6 +55,8 @@ pub struct LoadPlan<'a> {
     pub efi_bytes: usize,
     pub declared_end: usize,
     pub bit_offset: usize,
+    pub bit_p: Region<'a>,
+    pub bit_i: Region<'a>,
     pub pmu_table: Region<'a>,
     pub pre_os: PmuApplication<'a>,
     pub devinit: PmuApplication<'a>,
@@ -69,6 +71,8 @@ pub struct LoadPlan<'a> {
 impl LoadPlan<'_> {
     pub fn source_end(&self) -> usize {
         [
+            self.bit_p,
+            self.bit_i,
             self.pmu_table,
             self.pre_os.descriptor,
             self.pre_os.boot,
@@ -280,6 +284,8 @@ pub fn empty_plan(rom: &[u8]) -> LoadPlan<'_> {
         efi_bytes: 0,
         declared_end: 0,
         bit_offset: 0,
+        bit_p: region,
+        bit_i: region,
         pmu_table: region,
         pre_os: app,
         devinit: app,
@@ -383,6 +389,8 @@ pub fn parse_into<'a>(
     out.efi_bytes = map.efi;
     out.declared_end = map.end;
     out.bit_offset = bit;
+    out.bit_p = p;
+    out.bit_i = init;
     out.pmu_table = table;
     out.pre_os = pre_os.ok_or(Error::MissingApplication)?;
     out.devinit = devinit.ok_or(Error::MissingApplication)?;
@@ -508,5 +516,27 @@ mod tests {
     fn error_codes_are_one_based() {
         assert_eq!(Error::Truncated.code(), 1);
         assert_eq!(Error::BadInitData.code(), 9);
+    }
+
+    #[test]
+    fn source_end_includes_bit_token_bodies_beyond_declared_images() {
+        let mut b = [0u8; 0x1400];
+        let base = fixture();
+        b[..base.len()].copy_from_slice(&base);
+        // Relocate the 'I' token body to logical 0x1000 -> physical 0x1200 (0x1200..0x121c).
+        let init_copy = b[0x1a0..0x1bc].to_vec();
+        b[0x1200..0x121c].copy_from_slice(&init_copy);
+        put16(&mut b, 0x100 + 22, 0x1000);
+        let plan = parse(&b, 0x15f8).unwrap();
+        assert_eq!(plan.bit_i.physical, 0x1200);
+        assert_eq!(plan.source_end(), 0x121c);
+
+        // Relocate the 'p' token body even further to logical 0x1100 -> physical 0x1300 (0x1300..0x1304).
+        let p_copy = b[0x180..0x184].to_vec();
+        b[0x1300..0x1304].copy_from_slice(&p_copy);
+        put16(&mut b, 0x100 + 16, 0x1100);
+        let plan = parse(&b, 0x15f8).unwrap();
+        assert_eq!(plan.bit_p.physical, 0x1300);
+        assert_eq!(plan.source_end(), 0x1304);
     }
 }

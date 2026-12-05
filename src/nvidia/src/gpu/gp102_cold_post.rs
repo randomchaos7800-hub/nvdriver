@@ -372,22 +372,21 @@ fn acquire_prom<I: Io>(
     rom: &mut [u8],
     shadow: u32,
     limits: Limits,
-) -> Result<usize, u32> {
+) -> Result<usize, (u32, bool)> {
     if rom.is_empty() || !rom.len().is_multiple_of(4) || rom.len() > PROM_BYTES {
-        return Err(why(reason::NO_BUFFER, rom.len() as u32));
+        return Err((why(reason::NO_BUFFER, rom.len() as u32), false));
     }
     let cleared = shadow & 1 != 0;
     if cleared {
-        write(io, ROM_SHADOW, shadow & !1)?;
+        write(io, ROM_SHADOW, shadow & !1).map_err(|e| (e, false))?;
     }
     let result = read_and_check_prom(io, rom, limits);
     if cleared {
-        let restored = write(io, ROM_SHADOW, shadow);
-        if result.is_ok() {
-            restored?;
+        if let Err(restore_err) = write(io, ROM_SHADOW, shadow) {
+            return Err((restore_err, true));
         }
     }
-    result
+    result.map_err(|e| (e, false))
 }
 
 /// One post-run sample: POST, CSTATUS, and the GP102 GDDR5X FBPA topology words.
@@ -579,7 +578,15 @@ fn post_inner<I: Io, L: Latch>(
     let refused = |reason| refuse(Class::Refused, reason);
     let rom = rom.ok_or(refused(why(reason::NO_BUFFER, 0)))?;
     let limits = Limits::from_hwcfg(HWCFG_POWER_ON);
-    let extent = acquire_prom(io, rom, shadow, limits).map_err(refused)?;
+    let extent = match acquire_prom(io, rom, shadow, limits) {
+        Ok(extent) => extent,
+        Err((reason, shadow_unrestored)) => {
+            if shadow_unrestored && latch.claim() {
+                latch.finish(false);
+            }
+            return Err(refused(reason));
+        }
+    };
     io.note(note::ROM_BYTES, extent as u32);
     if !latch.claim() {
         return Err(refuse(Class::Spent, why(reason::SPENT, 3)));
