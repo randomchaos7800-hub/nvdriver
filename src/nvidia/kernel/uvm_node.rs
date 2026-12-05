@@ -907,7 +907,7 @@ impl Backend for KernelUvmBackend {
         if st != status::OK {
             return Ok(st);
         }
-        let Some((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind)) =
+        let Some((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind, gpu_cacheable)) =
             (unsafe { rmapi_node::lookup_memory(memory.client, memory.object) })
         else {
             return Ok(status::INVALID_ARGUMENT);
@@ -919,11 +919,11 @@ impl Backend for KernelUvmBackend {
             return Ok(status::INVALID_STATE);
         };
         let is_peer_vram = is_video && tree.gpu_id != 0 && mem_gpu_id != tree.gpu_id;
-        let pte_is_video = is_video && !is_peer_vram;
+        let default_cached = gpu_cacheable && !is_peer_vram;
         let (mut prot, mut cached) = mmu_v2::decode_external_attrs(
             attributes.mapping_type,
             attributes.caching_type,
-            pte_is_video,
+            default_cached,
         );
         if is_peer_vram {
             // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): uncached in local L2 (`VOL=1`).

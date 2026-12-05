@@ -216,11 +216,14 @@ pub const fn peer_protection(prot: Protection, has_nvlink: bool) -> Protection {
 
 /// Maps `UvmGpuMappingAttributes` (`mapping_type`, `caching_type`) to `(Protection, cached)`
 /// matching `uvm_mem_translate_gpu_attributes` / `uvm_map_external_allocation_on_gpu`.
+/// When `caching_type == 0` (`Default`), honors the RM memory object's `default_cached`
+/// (`NVOS32_ATTR2_GPU_CACHEABLE` / `NVOS02_FLAGS_GPU_CACHEABLE`): vidmem defaults to cached,
+/// sysmem defaults to uncached unless allocated with `GPU_CACHEABLE_YES`.
 #[inline]
 pub const fn decode_external_attrs(
     mapping_type: u32,
     caching_type: u32,
-    is_video: bool,
+    default_cached: bool,
 ) -> (Protection, bool) {
     let prot = match mapping_type {
         3 => Protection::ReadOnly,
@@ -231,8 +234,7 @@ pub const fn decode_external_attrs(
     let cached = match caching_type {
         1 => false, // ForceUncached
         2 => true,  // ForceCached
-        // 0 = Default: vidmem is cached in L2, sysmem is uncached (volatile)
-        _ => is_video,
+        _ => default_cached,
     };
     (prot, cached)
 }
@@ -474,5 +476,23 @@ mod tests {
 
         let pde = make_single_pde(high_phys, false);
         assert_eq!(pde >> 54, 0);
+    }
+
+    #[test]
+    fn decode_external_attrs_honors_default_cached_and_overrides() {
+        // Default caching (0) follows the RM object's gpu_cacheable attribute.
+        let (prot, cached) = decode_external_attrs(1, 0, true);
+        assert_eq!((prot, cached), (Protection::ReadWriteAtomic, true));
+        // GPU_CACHEABLE_YES coherent sysmem -> VOL=0 (0x05), allowing L2 semaphore hits.
+        assert_eq!(make_pte_4k(0x1_2345_6000, false, prot, cached), 0x1234_5605);
+
+        let (prot, cached) = decode_external_attrs(1, 0, false);
+        assert_eq!((prot, cached), (Protection::ReadWriteAtomic, false));
+        // Default sysmem (GPU_CACHEABLE_NO) -> VOL=1 (0x0d).
+        assert_eq!(make_pte_4k(0x1_2345_6000, false, prot, cached), 0x1234_560d);
+
+        // Explicit ForceUncached (1) and ForceCached (2) override default_cached.
+        assert!(!decode_external_attrs(0, 1, true).1);
+        assert!(decode_external_attrs(0, 2, false).1);
     }
 }
