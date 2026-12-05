@@ -242,8 +242,16 @@ MODULE_PARM_DESC(gp10x_thermal_trip_c, "Global override for GP102 thermal safety
 u32 nv_rs_gp10x_thermal_trip_c(void) { return READ_ONCE(gp10x_thermal_trip_c); }
 static unsigned int gp10x_boost3 = 0;
 module_param(gp10x_boost3, uint, 0444);
-MODULE_PARM_DESC(gp10x_boost3, "GP102 (10de:1b06) GPU Boost 3.0 PMU VFE + INA3221 power/thermal-bounded core boost (0=off/rated 1582MHz, 1=enabled; overridable per-BDF via gp10x_boost3_map)");
+MODULE_PARM_DESC(gp10x_boost3, "GP102 (10de:1b06 GTX 1080 Ti; 10de:1b38 Tesla P40 opt-in) GPU Boost 3.0 PMU VFE + INA3221 power/thermal-bounded core boost (0=off, 1=enabled; overridable per-BDF via gp10x_boost3_map)");
 u32 nv_rs_gp10x_boost3(void) { return READ_ONCE(gp10x_boost3); }
+static unsigned int gp10x_boost3_p40_power_trust = 0;
+module_param(gp10x_boost3_p40_power_trust, uint, 0444);
+MODULE_PARM_DESC(gp10x_boost3_p40_power_trust, "Tesla P40 (10de:1b38) Boost 3.0 power telemetry trust opt-in (0=off, telemetry-only until compared with stock; 1=let governor trust P40 INA3221 readings)");
+u32 nv_rs_gp10x_boost3_p40_power_trust(void) { return READ_ONCE(gp10x_boost3_p40_power_trust); }
+static unsigned int gp10x_boost3_power_cap_w = 0;
+module_param(gp10x_boost3_power_cap_w, uint, 0644);
+MODULE_PARM_DESC(gp10x_boost3_power_cap_w, "GP102 Boost 3.0 power cap in W; can only lower the limit, bounded between VBIOS minimum and rated (0=board default: 250W GTX 1080 Ti, 180W Tesla P40)");
+u32 nv_rs_gp10x_boost3_power_cap_w(void) { return READ_ONCE(gp10x_boost3_power_cap_w); }
 static char gp10x_boost3_map[256] = "";
 module_param_string(gp10x_boost3_map, gp10x_boost3_map, sizeof(gp10x_boost3_map), 0444);
 MODULE_PARM_DESC(gp10x_boost3_map, "Optional per-PCI-BDF GP102 Boost 3.0 overrides, e.g. '0000:01:00.0=1,02:00.0=0' (absent entry uses gp10x_boost3)");

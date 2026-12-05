@@ -737,6 +737,41 @@ fn read_i32(bytes: &[u8], off: usize) -> Option<i32> {
     Some(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
+/// Returns whether the governor may trust power telemetry to boost above rated.
+/// GTX 1080 Ti readings are verified against stock; Tesla P40 stays telemetry-only
+/// until compared with stock and explicitly opted in (`gp10x_boost3_p40_power_trust=1`).
+pub const fn power_telemetry_trusted(requires_power_trust_opt_in: bool, trust_param: u32) -> bool {
+    !requires_power_trust_opt_in || trust_param == 1
+}
+
+/// Resolve the active Boost 3.0 power cap in mW from a module parameter in watts.
+/// Can only lower the limit relative to VBIOS rated TDP, bounded in `[min_power_mw, rated_power_mw]`.
+/// `param_watts == 0` selects the board default (`250 W` GTX 1080 Ti, `180 W` Tesla P40).
+pub const fn resolve_effective_power_cap_mw(
+    min_power_mw: u32,
+    rated_power_mw: u32,
+    default_cap_mw: u32,
+    param_watts: u32,
+) -> u32 {
+    let lo = if min_power_mw < rated_power_mw {
+        min_power_mw
+    } else {
+        rated_power_mw
+    };
+    let requested = if param_watts == 0 {
+        default_cap_mw
+    } else {
+        param_watts.saturating_mul(1_000)
+    };
+    if requested < lo {
+        lo
+    } else if requested > rated_power_mw {
+        rated_power_mw
+    } else {
+        requested
+    }
+}
+
 /// Scope check for GP102 boards with a Boost 3.0 profile (`arch == 0x130 && impl == 0x2`).
 pub const fn gp102_boost3_in_scope(boot0: u32, pci_id: u32) -> bool {
     boost3_board_profile(boot0, pci_id).is_some()
@@ -994,6 +1029,21 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
 }
 
 impl Boost3VbiosConfig {
+    /// Resolve the active power cap in mW for this board given `gp10x_boost3_power_cap_w`.
+    pub const fn effective_power_cap_mw(&self, param_watts: u32) -> u32 {
+        resolve_effective_power_cap_mw(
+            self.min_power_mw,
+            self.rated_power_mw,
+            self.default_power_cap_mw,
+            param_watts,
+        )
+    }
+
+    /// Returns whether the governor may trust this board's INA3221 power readings.
+    pub const fn power_telemetry_trusted(&self, trust_param: u32) -> bool {
+        power_telemetry_trusted(self.requires_power_trust_opt_in, trust_param)
+    }
+
     /// Parse and structurally validate all VBIOS inputs required for GP102 Boost 3.0.
     pub fn from_rom(rom: &[u8], boot0: u32, pci_id: u32) -> Result<Self, Boost3Refusal> {
         let Some(profile) = boost3_board_profile(boot0, pci_id) else {
@@ -1705,6 +1755,43 @@ impl Boost3Governor {
             newly_latched: false,
             recovered,
         }
+    }
+
+    /// Advance one Boost 3.0 tick, holding at rated (index 0) when board power telemetry is
+    /// untrusted (telemetry-only until compared with stock).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_checked_with_trust(
+        &mut self,
+        temp_c: Option<u32>,
+        power_mw: Option<u32>,
+        fault: Boost3FaultKind,
+        ladder_len: usize,
+        cap_idx: usize,
+        power_cap_mw: u32,
+        thermal_target_c: u32,
+        thermal_denied: bool,
+        power_trusted: bool,
+    ) -> Boost3StepOutcome {
+        if !power_trusted {
+            self.current_idx = 0;
+            return Boost3StepOutcome {
+                target_idx: 0,
+                fail_closed: false,
+                latched: self.latched_rated,
+                newly_latched: false,
+                recovered: false,
+            };
+        }
+        self.step_checked(
+            temp_c,
+            power_mw,
+            fault,
+            ladder_len,
+            cap_idx,
+            power_cap_mw,
+            thermal_target_c,
+            thermal_denied,
+        )
     }
 
     /// Advance one Boost 3.0 tick and return the target ladder index (`0` = rated boost).
@@ -3682,5 +3769,231 @@ mod tests {
             ti_ladder.get(ti_n - 1).unwrap().clocks.gpc_khz
                 > u32::from(MAX_P40_BOOST3_GPC2_MHZ) * 1000
         );
+    }
+
+    #[test]
+    fn p40_power_telemetry_trust_gate_defaults_off_while_1080ti_unchanged() {
+        // P40 defaults to untrusted (telemetry-only until compared with stock).
+        assert!(!power_telemetry_trusted(true, 0));
+        assert!(!power_telemetry_trusted(true, 2));
+        assert!(power_telemetry_trusted(true, 1));
+        // 1080 Ti does not require opt-in.
+        assert!(power_telemetry_trusted(false, 0));
+
+        let rom = make_synthetic_p40_vbios_tables_rom(37, 0xff);
+        let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1320_00a1, PCI_ID_TESLA_P40).unwrap();
+        assert!(!cfg.power_telemetry_trusted(0));
+        assert!(cfg.power_telemetry_trusted(1));
+
+        // When untrusted, governor stays at index 0 (rated) despite abundant power/thermal headroom.
+        let mut gov = Boost3Governor::new();
+        for _ in 0..5 {
+            let out = gov.step_checked_with_trust(
+                Some(45),
+                Some(80_000),
+                Boost3FaultKind::None,
+                16,
+                15,
+                cfg.effective_power_cap_mw(0),
+                cfg.thermal_target_c,
+                false,
+                cfg.power_telemetry_trusted(0),
+            );
+            assert_eq!(out.target_idx, 0);
+            assert!(!out.fail_closed);
+            assert!(!out.latched);
+        }
+
+        // Once explicitly trusted, governor steps up normally.
+        let out = gov.step_checked_with_trust(
+            Some(45),
+            Some(80_000),
+            Boost3FaultKind::None,
+            16,
+            15,
+            cfg.effective_power_cap_mw(0),
+            cfg.thermal_target_c,
+            false,
+            cfg.power_telemetry_trusted(1),
+        );
+        assert!(out.target_idx > 0);
+    }
+
+    #[test]
+    fn p40_power_cap_parameter_bounds_and_default_180w() {
+        let rom = make_synthetic_p40_vbios_tables_rom(37, 0xff);
+        let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1320_00a1, PCI_ID_TESLA_P40).unwrap();
+        // Default (0) is 180 W on P40.
+        assert_eq!(cfg.effective_power_cap_mw(0), 180_000);
+        // Can lower below default within [125 W, 250 W].
+        assert_eq!(cfg.effective_power_cap_mw(150), 150_000);
+        assert_eq!(cfg.effective_power_cap_mw(125), 125_000);
+        // Bounded below by VBIOS minimum (125 W).
+        assert_eq!(cfg.effective_power_cap_mw(100), 125_000);
+        assert_eq!(cfg.effective_power_cap_mw(1), 125_000);
+        // Bounded above by VBIOS rated (250 W) — can never raise above rated.
+        assert_eq!(cfg.effective_power_cap_mw(250), 250_000);
+        assert_eq!(cfg.effective_power_cap_mw(300), 250_000);
+        assert_eq!(cfg.effective_power_cap_mw(u32::MAX), 250_000);
+
+        // GTX 1080 Ti default stays 250 W rated, lowerable to 125 W, never above rated.
+        assert_eq!(
+            resolve_effective_power_cap_mw(125_000, 250_000, 250_000, 0),
+            250_000
+        );
+        assert_eq!(
+            resolve_effective_power_cap_mw(125_000, 250_000, 250_000, 200),
+            200_000
+        );
+        assert_eq!(
+            resolve_effective_power_cap_mw(125_000, 250_000, 250_000, 300),
+            250_000
+        );
+    }
+
+    #[test]
+    fn p40_governor_power_cap_shedding_headroom_and_fail_closed() {
+        let cap_mw = P40_DEFAULT_POWER_CAP_MW; // 180 W
+        let target_c = P40_THERMAL_TARGET_FIXED_LIMIT_C; // 70 C
+        let mut gov = Boost3Governor::new();
+
+        // Ramp to ladder index 9 with ample headroom (<= 168 W, <= 68 C).
+        let o1 = gov.step_checked_with_trust(
+            Some(55),
+            Some(90_000),
+            Boost3FaultKind::None,
+            16,
+            15,
+            cap_mw,
+            target_c,
+            false,
+            true,
+        );
+        assert_eq!(o1.target_idx, 6);
+        let o2 = gov.step_checked_with_trust(
+            Some(55),
+            Some(140_000),
+            Boost3FaultKind::None,
+            16,
+            15,
+            cap_mw,
+            target_c,
+            false,
+            true,
+        );
+        assert_eq!(o2.target_idx, 8);
+        let o3 = gov.step_checked_with_trust(
+            Some(68),
+            Some(168_000), // exactly 12 W and 2 C headroom -> step up by 1
+            Boost3FaultKind::None,
+            16,
+            15,
+            cap_mw,
+            target_c,
+            false,
+            true,
+        );
+        assert_eq!(o3.target_idx, 9);
+
+        // Insufficient power headroom (< 12 W) or temp headroom (< 2 C) -> hold steady, no step up.
+        assert_eq!(
+            gov.step_checked_with_trust(
+                Some(68),
+                Some(169_000),
+                Boost3FaultKind::None,
+                16,
+                15,
+                cap_mw,
+                target_c,
+                false,
+                true,
+            )
+            .target_idx,
+            9
+        );
+        assert_eq!(
+            gov.step_checked_with_trust(
+                Some(69),
+                Some(150_000),
+                Boost3FaultKind::None,
+                16,
+                15,
+                cap_mw,
+                target_c,
+                false,
+                true,
+            )
+            .target_idx,
+            9
+        );
+
+        // Over 180 W cap by 1..=25 W sheds 1..=6 points per tick.
+        // +5 W over -> 1 point shed (9 -> 8).
+        assert_eq!(
+            gov.step_checked_with_trust(
+                Some(60),
+                Some(185_000),
+                Boost3FaultKind::None,
+                16,
+                15,
+                cap_mw,
+                target_c,
+                false,
+                true,
+            )
+            .target_idx,
+            8
+        );
+        // +24 W over -> 3 points shed (8 -> 5).
+        assert_eq!(
+            gov.step_checked_with_trust(
+                Some(60),
+                Some(204_000),
+                Boost3FaultKind::None,
+                16,
+                15,
+                cap_mw,
+                target_c,
+                false,
+                true,
+            )
+            .target_idx,
+            5
+        );
+        // >25 W over (206 W) -> straight to rated (0).
+        assert_eq!(
+            gov.step_checked_with_trust(
+                Some(60),
+                Some(206_000),
+                Boost3FaultKind::None,
+                16,
+                15,
+                cap_mw,
+                target_c,
+                false,
+                true,
+            )
+            .target_idx,
+            0
+        );
+
+        // Fail closed unchanged: 3 consecutive bad readings latch at rated.
+        for expected_latched in [false, false, true] {
+            let out = gov.step_checked_with_trust(
+                Some(60),
+                None,
+                Boost3FaultKind::PowerRpcError,
+                16,
+                15,
+                cap_mw,
+                target_c,
+                false,
+                true,
+            );
+            assert_eq!(out.target_idx, 0);
+            assert!(out.fail_closed);
+            assert_eq!(out.latched, expected_latched);
+        }
+        assert!(gov.is_latched());
     }
 }
