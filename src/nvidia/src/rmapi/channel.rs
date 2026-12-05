@@ -1213,20 +1213,20 @@ impl<A: RmAlloc> Table<A> {
 
     pub fn group(&self, client: u32, handle: u32) -> Option<Group> {
         self.groups
-            .iter()
+            .live()
             .flatten()
             .find(|group| group.client == client && group.handle == handle)
             .copied()
     }
     fn group_mut(&mut self, client: u32, handle: u32) -> Option<&mut Group> {
         self.groups
-            .iter_mut()
+            .live_mut()
             .flatten()
             .find(|group| group.client == client && group.handle == handle)
     }
     pub fn share(&self, client: u32, handle: u32) -> Option<Share> {
         self.shares
-            .iter()
+            .live()
             .flatten()
             .find(|share| share.client == client && share.handle == handle)
             .copied()
@@ -1234,7 +1234,7 @@ impl<A: RmAlloc> Table<A> {
     #[inline]
     pub fn channel_userd(&self, client: u32, handle: u32) -> Option<(u32, u64, Aperture)> {
         self.channels
-            .iter()
+            .live()
             .flatten()
             .find(|c| !c.retire_pending && c.client == client && c.handle == handle)
             .map(|c| (c.gpu, c.userd, c.userd_aperture))
@@ -1243,7 +1243,7 @@ impl<A: RmAlloc> Table<A> {
     #[inline(always)]
     pub fn channel(&self, client: u32, handle: u32) -> Option<Channel> {
         self.channels
-            .iter()
+            .live()
             .flatten()
             .find(|channel| {
                 !channel.retire_pending && channel.client == client && channel.handle == handle
@@ -1251,20 +1251,20 @@ impl<A: RmAlloc> Table<A> {
             .copied()
     }
     fn channel_mut(&mut self, client: u32, handle: u32) -> Option<&mut Channel> {
-        self.channels.iter_mut().flatten().find(|channel| {
+        self.channels.live_mut().flatten().find(|channel| {
             !channel.retire_pending && channel.client == client && channel.handle == handle
         })
     }
     pub fn object(&self, client: u32, handle: u32) -> Option<Object> {
         self.objects
-            .iter()
+            .live()
             .flatten()
             .find(|object| object.client == client && object.handle == handle)
             .copied()
     }
     /// Member channels of a group, in the order they joined (`pChanList`).
     fn members(&self, client: u32, group: u32) -> impl Iterator<Item = &Channel> + '_ {
-        self.channels.iter().flatten().filter(move |channel| {
+        self.channels.live().flatten().filter(move |channel| {
             !channel.retire_pending && channel.client == client && channel.group == group
         })
     }
@@ -1284,7 +1284,7 @@ impl<A: RmAlloc> Table<A> {
             !(*id < 64 && kernel.groups >> id & 1 != 0)
                 && !self
                     .groups
-                    .iter()
+                    .live()
                     .flatten()
                     .any(|group| group.gpu == gpu && group.id == *id)
         })
@@ -1307,7 +1307,7 @@ impl<A: RmAlloc> Table<A> {
             let block = id / CHID_BLOCK;
             let foreign = !engine.userd_block_available(gpu, block, userd_owner)
                 || (block < 64 && kernel.channel_blocks >> block & 1 != 0)
-                || self.channels.iter().flatten().any(|channel| {
+                || self.channels.live().flatten().any(|channel| {
                     channel.gpu == gpu
                         && channel.id / CHID_BLOCK == block
                         && owner_of(channel.client) != Some(owner)
@@ -1318,7 +1318,7 @@ impl<A: RmAlloc> Table<A> {
             }
             let used = self
                 .channels
-                .iter()
+                .live()
                 .flatten()
                 .any(|channel| channel.gpu == gpu && channel.id == id);
             if !used {
@@ -1418,12 +1418,12 @@ impl<A: RmAlloc> Table<A> {
 
     /// `kchangrpapiDestruct_IMPL` after its channels are gone: `kchangrpDestroy`.
     pub fn group_free(&mut self, engine: &mut dyn Engine, client: u32, handle: u32) {
-        let Some(slot) = self.groups.iter_mut().find(|slot| {
-            slot.is_some_and(|group| group.client == client && group.handle == handle)
-        }) else {
+        let Some(group) = self
+            .groups
+            .take_first(|group| group.client == client && group.handle == handle)
+        else {
             return;
         };
-        let group = slot.take().expect("slot is live");
         engine.method_buffers_free(group.gpu, group.id);
     }
 
@@ -1539,12 +1539,12 @@ impl<A: RmAlloc> Table<A> {
 
     /// `kctxshareapiDestruct`: the subcontext id returns to the group's heap.
     pub fn share_free(&mut self, client: u32, handle: u32) {
-        let Some(slot) = self.shares.iter_mut().find(|slot| {
-            slot.is_some_and(|share| share.client == client && share.handle == handle)
-        }) else {
+        let Some(share) = self
+            .shares
+            .take_first(|share| share.client == client && share.handle == handle)
+        else {
             return;
         };
-        let share = slot.take().expect("slot is live");
         if let Some(group) = self.group_mut(client, share.group) {
             group.subcontexts &= !(1 << share.veid);
         }
@@ -1939,7 +1939,7 @@ impl<A: RmAlloc> Table<A> {
             }
         };
         if pascal_bar1_userd
-            && !self.channels.iter().flatten().any(|channel| {
+            && !self.channels.live().flatten().any(|channel| {
                 channel.gpu == request.gpu && channel.id / CHID_BLOCK == id / CHID_BLOCK
             })
         {
@@ -2284,7 +2284,7 @@ impl<A: RmAlloc> Table<A> {
     ) -> NvStatus {
         let Some((ch_gpu, ch_group, ch_id, ch_veid, ch_instance, ch_space)) = self
             .channels
-            .iter()
+            .live()
             .flatten()
             .find(|c| c.client == request.client && c.handle == request.parent)
             .map(|c| (c.gpu, c.group, c.id, c.veid, c.instance, c.space))
@@ -2371,12 +2371,12 @@ impl<A: RmAlloc> Table<A> {
             let Some(group) = self.group(request.client, ch_group) else {
                 return status::INVALID_STATE;
             };
-            let first_in_group = !self.objects.iter().flatten().any(|object| {
+            let first_in_group = !self.objects.live().flatten().any(|object| {
                 object.client == request.client
                     && is_gr_class(object.class)
                     && self
                         .channels
-                        .iter()
+                        .live()
                         .flatten()
                         .find(|other| {
                             other.client == request.client && other.handle == object.channel
@@ -2425,12 +2425,12 @@ impl<A: RmAlloc> Table<A> {
         client: u32,
         handle: u32,
     ) {
-        let Some(slot) = self.objects.iter_mut().find(|slot| {
-            slot.is_some_and(|object| object.client == client && object.handle == handle)
-        }) else {
+        let Some(object) = self
+            .objects
+            .take_first(|object| object.client == client && object.handle == handle)
+        else {
             return;
         };
-        let object = slot.take().expect("slot is live");
         let Some(channel) = self.channel(client, object.channel) else {
             return;
         };
@@ -2442,7 +2442,7 @@ impl<A: RmAlloc> Table<A> {
         let Some(group) = self.group(client, channel.group) else {
             return;
         };
-        let last = !self.objects.iter().flatten().any(|other| {
+        let last = !self.objects.live().flatten().any(|other| {
             other.client == client
                 && is_gr_class(other.class)
                 && self
@@ -2676,7 +2676,7 @@ impl<A: RmAlloc> Table<A> {
             loop {
                 let next_group = self
                     .groups
-                    .iter()
+                    .live()
                     .flatten()
                     .filter(|group| {
                         group.gpu == gpu
@@ -2715,7 +2715,7 @@ impl<A: RmAlloc> Table<A> {
             loop {
                 let next_group = self
                     .groups
-                    .iter()
+                    .live()
                     .flatten()
                     .filter(|group| {
                         let level_active = match group.interleave_level {
@@ -2774,7 +2774,7 @@ impl<A: RmAlloc> Table<A> {
         let mut channels_scratch: DynVec<RunlistChannelScratch, A> = DynVec::new();
         let mut scratch_ok = true;
 
-        for group in self.groups.iter().flatten() {
+        for group in self.groups.live().flatten() {
             if group.gpu != gpu {
                 continue;
             }
@@ -3070,7 +3070,7 @@ impl<A: RmAlloc> Table<A> {
         let mut bind_err: Option<NvStatus> = None;
         for channel in self
             .channels
-            .iter_mut()
+            .live_mut()
             .flatten()
             .filter(|channel| channel.client == client && channel.group == handle)
         {
@@ -3187,7 +3187,7 @@ impl<A: RmAlloc> Table<A> {
         };
         for (m, channel) in self
             .channels
-            .iter_mut()
+            .live_mut()
             .flatten()
             .filter(|channel| channel.client == client && channel.group == handle)
             .enumerate()
@@ -3236,7 +3236,7 @@ impl<A: RmAlloc> Table<A> {
             return status::OBJECT_NOT_FOUND;
         };
         if group.gpu != gpu
-            || !self.objects.iter().flatten().any(|object| {
+            || !self.objects.live().flatten().any(|object| {
                 object.client == client
                     && object.class == CLASS_COMPUTE_PASCAL_B
                     && self
@@ -3300,7 +3300,7 @@ impl<A: RmAlloc> Table<A> {
             let mode_applied = result == status::OK;
             for channel in self
                 .channels
-                .iter_mut()
+                .live_mut()
                 .flatten()
                 .filter(|ch| {
                     !ch.retire_pending
@@ -3730,7 +3730,7 @@ impl<A: RmAlloc> Table<A> {
         engine_type: u16,
     ) -> Option<(u32, u32, u32, u32)> {
         let mut found: Option<(u32, u32, u32, u32)> = None;
-        for ch in self.channels.iter().flatten() {
+        for ch in self.channels.live().flatten() {
             if ch.gpu == gpu && ch.instance.address == instance_address {
                 found = Some((ch.client, ch.group, ch.id, ch.runlist));
                 break;
@@ -3775,7 +3775,7 @@ impl<A: RmAlloc> Table<A> {
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
         let time = engine.timestamp(gpu);
         let mut notified = 0u32;
-        for ch in self.channels.iter().flatten() {
+        for ch in self.channels.live().flatten() {
             if ch.client != client || ch.group != group_handle {
                 continue;
             }
@@ -3951,18 +3951,18 @@ impl<A: RmAlloc> Table<A> {
         }
         let ch_index = if let Some(idx) = self
             .channels
-            .iter()
+            .live()
             .position(|c| c.is_some_and(|ch| ch.client == target_client && ch.handle == handle))
         {
             idx
         } else if let Some(group_handle) = self
             .groups
-            .iter()
+            .live()
             .flatten()
             .find(|g| g.client == target_client && g.handle == handle)
             .map(|g| g.handle)
         {
-            let Some(idx) = self.channels.iter().position(|c| {
+            let Some(idx) = self.channels.live().position(|c| {
                 c.is_some_and(|ch| ch.client == target_client && ch.group == group_handle)
             }) else {
                 return status::INVALID_STATE;
@@ -3978,7 +3978,7 @@ impl<A: RmAlloc> Table<A> {
         let group_id = self.group(target_client, group_handle).map_or(0, |g| g.id);
         let result = engine.promote_ctx(gpu_id, group_id, ch_id, ch_inst, &entries[..entry_count]);
         if result == status::OK && has_main {
-            for slot in self.channels.iter_mut().flatten() {
+            for slot in self.channels.live_mut().flatten() {
                 if slot.client == target_client && slot.gpu == gpu_id && slot.group == group_handle
                 {
                     slot.bound = true;
@@ -4003,18 +4003,18 @@ impl<A: RmAlloc> Table<A> {
         let handle = word(params, 16);
         let ch_index = if let Some(idx) = self
             .channels
-            .iter()
+            .live()
             .position(|c| c.is_some_and(|ch| ch.client == target_client && ch.handle == handle))
         {
             idx
         } else if let Some(group_handle) = self
             .groups
-            .iter()
+            .live()
             .flatten()
             .find(|g| g.client == target_client && g.handle == handle)
             .map(|g| g.handle)
         {
-            let Some(idx) = self.channels.iter().position(|c| {
+            let Some(idx) = self.channels.live().position(|c| {
                 c.is_some_and(|ch| ch.client == target_client && ch.group == group_handle)
             }) else {
                 return status::INVALID_STATE;
@@ -4030,7 +4030,7 @@ impl<A: RmAlloc> Table<A> {
         let group_id = self.group(target_client, group_handle).map_or(0, |g| g.id);
         let result = engine.evict_ctx(gpu_id, group_id, ch_id, ch_inst);
         if result == status::OK {
-            for slot in self.channels.iter_mut().flatten() {
+            for slot in self.channels.live_mut().flatten() {
                 if slot.client == target_client && slot.gpu == gpu_id && slot.group == group_handle
                 {
                     slot.bound = false;
@@ -4106,7 +4106,7 @@ impl<A: RmAlloc> Table<A> {
                     let _ = engine.unbind(ch.gpu, ch.id);
                 }
                 engine.instance_free(ch.gpu, ch.id, ch.instance);
-                self.channels[idx] = None;
+                let _ = self.channels.clear_slot(idx);
                 if ch.userd_aperture == Aperture::Video
                     || (ch.userd_aperture == Aperture::SystemCoherent && ch.userd_pages != 0)
                 {
@@ -4142,7 +4142,7 @@ impl<A: RmAlloc> Table<A> {
     ) {
         let has_retired = self
             .channels
-            .iter()
+            .live()
             .flatten()
             .any(|ch| ch.retire_pending && ch.gpu == gpu && ch.runlist == runlist);
         if !has_retired {
@@ -4187,7 +4187,7 @@ impl<A: RmAlloc> Table<A> {
         loop {
             let next_rl = self
                 .channels
-                .iter()
+                .live()
                 .flatten()
                 .find(|ch| ch.retire_pending && ch.gpu == gpu)
                 .map(|ch| ch.runlist);
@@ -4196,14 +4196,14 @@ impl<A: RmAlloc> Table<A> {
             };
             let before = self
                 .channels
-                .iter()
+                .live()
                 .flatten()
                 .filter(|ch| ch.retire_pending && ch.gpu == gpu && ch.runlist == rl)
                 .count();
             self.reap_retired_channels_internal(engine, memory_os.as_deref_mut(), gpu, rl);
             let after = self
                 .channels
-                .iter()
+                .live()
                 .flatten()
                 .filter(|ch| ch.retire_pending && ch.gpu == gpu && ch.runlist == rl)
                 .count();
@@ -4369,7 +4369,7 @@ impl<A: RmAlloc> Table<A> {
         if handle == 0 {
             return;
         }
-        if let Some(index) = self.channels.iter().position(|slot| {
+        if let Some(index) = self.channels.live().position(|slot| {
             slot.is_some_and(|channel| {
                 !channel.retire_pending && channel.client == client && channel.physical == handle
             })
@@ -4380,7 +4380,7 @@ impl<A: RmAlloc> Table<A> {
         if self.share(client, handle).is_some() {
             self.share_free(client, handle);
         }
-        for group in self.groups.iter_mut().flatten() {
+        for group in self.groups.live_mut().flatten() {
             if group.client != client {
                 continue;
             }
@@ -4426,7 +4426,7 @@ impl<A: RmAlloc> Table<A> {
         client: u32,
         handle: u32,
     ) {
-        let Some(index) = self.channels.iter().position(|slot| {
+        let Some(index) = self.channels.live().position(|slot| {
             slot.is_some_and(|channel| {
                 !channel.retire_pending && channel.client == client && channel.handle == handle
             })
@@ -4434,11 +4434,10 @@ impl<A: RmAlloc> Table<A> {
             return;
         };
         // Engine objects the resource server did not free first leave with the channel.
-        for slot in self.objects.iter_mut() {
-            if slot.is_some_and(|object| object.client == client && object.channel == handle) {
-                *slot = None;
-            }
-        }
+        self.objects.clear_where(
+            |object| object.client == client && object.channel == handle,
+            |_| {},
+        );
         if self.channels[index].is_some_and(|channel| channel.physical != 0) {
             self.stop_channel(engine, memory_os, index);
         }
@@ -4462,7 +4461,7 @@ impl<A: RmAlloc> Table<A> {
             }
         } else {
             engine.instance_free(channel.gpu, channel.id, channel.instance);
-            self.channels[index] = None;
+            let _ = self.channels.clear_slot(index);
         }
         // kchangrpRemoveChannel: an empty group has no runlist.
         if self.member_count(client, group_handle) == 0 {
@@ -4485,11 +4484,11 @@ impl<A: RmAlloc> Table<A> {
     pub fn share_of_context(&self, client: u32, handle: u32) -> Option<u32> {
         let group = self
             .groups
-            .iter()
+            .live()
             .flatten()
             .find(|group| group.client == client && group.context == handle && handle != 0)?;
         self.shares
-            .iter()
+            .live()
             .flatten()
             .filter(|share| share.client == client && share.group == group.handle)
             .map(|share| share.handle)
@@ -4500,7 +4499,7 @@ impl<A: RmAlloc> Table<A> {
     /// the memory object).
     pub fn notified_by(&self, client: u32, memory: u32) -> Option<u32> {
         self.channels
-            .iter()
+            .live()
             .flatten()
             .find(|channel| {
                 !channel.retire_pending
@@ -4514,7 +4513,7 @@ impl<A: RmAlloc> Table<A> {
     /// A channel that uses the context share `share`.
     pub fn sharing(&self, client: u32, share: u32) -> Option<u32> {
         self.channels
-            .iter()
+            .live()
             .flatten()
             .find(|channel| {
                 !channel.retire_pending && channel.client == client && channel.share == share
@@ -4524,13 +4523,13 @@ impl<A: RmAlloc> Table<A> {
     /// A group or context share bound to the address space object `space`.
     pub fn in_space(&self, client: u32, space: u32) -> Option<u32> {
         self.shares
-            .iter()
+            .live()
             .flatten()
             .find(|share| share.client == client && share.space == space)
             .map(|share| share.handle)
             .or_else(|| {
                 self.groups
-                    .iter()
+                    .live()
                     .flatten()
                     .find(|group| group.client == client && group.space == Some(space))
                     .map(|group| group.handle)
@@ -4540,7 +4539,7 @@ impl<A: RmAlloc> Table<A> {
     /// hold on to its frames. Returns whether there is such a channel.
     pub fn userd_released(&mut self, client: u32, memory: u32) -> bool {
         let mut held = false;
-        for channel in self.channels.iter_mut().flatten() {
+        for channel in self.channels.live_mut().flatten() {
             if channel.client == client && channel.userd_memory == memory && memory != 0 {
                 channel.userd_memory = 0;
                 held = true;
@@ -4550,7 +4549,7 @@ impl<A: RmAlloc> Table<A> {
     }
     /// Whether a channel still holds the video frames of a freed memory object at `base`.
     pub fn userd_orphan(&self, gpu: u32, base: u64) -> bool {
-        self.channels.iter().flatten().any(|channel| {
+        self.channels.live().flatten().any(|channel| {
             channel.gpu == gpu
                 && channel.userd_aperture == Aperture::Video
                 && !channel.internal_userd
@@ -4561,7 +4560,7 @@ impl<A: RmAlloc> Table<A> {
     /// Whether any live channel still uses system-memory USERD pages `pages`.
     pub fn has_sysmem_userd(&self, pages: OsToken) -> bool {
         pages != 0
-            && self.channels.iter().flatten().any(|channel| {
+            && self.channels.live().flatten().any(|channel| {
                 channel.userd_aperture == Aperture::SystemCoherent && channel.userd_pages == pages
             })
     }
@@ -4594,7 +4593,7 @@ impl<A: RmAlloc> Table<A> {
             space: channel.space,
             instance: channel.instance,
             context_bound: channel.context_bound,
-            has_graphics_object: self.objects.iter().flatten().any(|object| {
+            has_graphics_object: self.objects.live().flatten().any(|object| {
                 object.client == client
                     && object.channel == channel.handle
                     && object.engine == ENGINE_GR0
@@ -4667,7 +4666,7 @@ impl<A: RmAlloc> RunlistOwner for Table<A> {
 
     fn gp107_compute_preemption(&self, gpu: u32, group: u32) -> Option<ComputePreemptMode> {
         self.groups
-            .iter()
+            .live()
             .flatten()
             .find(|entry| entry.gpu == gpu && entry.id == group)
             .map(|entry| entry.compute_preemption)
@@ -6187,7 +6186,7 @@ mod unit_tests {
         assert_eq!(table.member_count(client, group), 0);
         assert!(table
             .channels
-            .iter()
+            .live()
             .flatten()
             .any(|c| c.retire_pending && c.id == 7));
 
@@ -6198,7 +6197,7 @@ mod unit_tests {
         assert_eq!(eng.unbinds, 1);
         assert_eq!(eng.instance_frees, 1);
         assert_eq!(eng.inner.emitted_channels, 0);
-        assert!(table.channels.iter().flatten().count() == 0);
+        assert!(table.channels.live().flatten().count() == 0);
 
         // 4. When runlist_wait clears an initially pending runlist during stop_channel itself,
         //    removal + unbind + instance_free complete in one pass.
@@ -6247,7 +6246,7 @@ mod unit_tests {
         table.channel_free(&mut eng, client, chan);
         assert_eq!(eng.unbinds, 2);
         assert_eq!(eng.instance_frees, 2);
-        assert!(table.channels.iter().flatten().count() == 0);
+        assert!(table.channels.live().flatten().count() == 0);
     }
 
     #[test]
@@ -6637,7 +6636,7 @@ mod unit_tests {
 
         eng.pending_blocked = false;
         table.recover_retired_channels_with_memory(&mut eng, &mut memory, &mut os, 0);
-        assert!(table.channels.iter().flatten().count() == 0);
+        assert!(table.channels.live().flatten().count() == 0);
         assert!(!memory.has_system_orphan(0x77));
         assert_eq!(os.freed, [0x77]);
         assert!(!memory.has_backing_ref(

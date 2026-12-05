@@ -155,6 +155,11 @@ pub struct Slab<T, const CAP: usize = 0, A: RmAlloc = DefaultAlloc> {
     free_hint: usize,
     /// Allocations since `alloc_slot` last looked behind `free_hint`.
     since_search: usize,
+    /// One past the highest slot that can hold a value. Every slot at or above it is `None`.
+    /// The backing storage never shrinks, so after a burst of entries a scan of all of it
+    /// walks the burst's empty slots for ever; `live`/`live_mut` stop here instead.
+    /// Raised by every path that hands out a writable slot, lowered by `clear_slot`.
+    live_end: usize,
 }
 
 impl<T, const CAP: usize, A: RmAlloc> Default for Slab<T, CAP, A> {
@@ -169,6 +174,7 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
             slots: A::Slots::<T>::EMPTY,
             free_hint: 0,
             since_search: 0,
+            live_end: 0,
         }
     }
 
@@ -189,7 +195,29 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
 
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [Option<T>] {
+        self.live_end = self.slots.as_slice().len();
         self.slots.as_mut_slice()
+    }
+
+    /// One past the highest slot that can hold a value (see `live`).
+    #[inline]
+    pub fn live_end(&self) -> usize {
+        self.live_end
+    }
+
+    /// Iterates the slots up to the highest one that can hold a value. Slot indices are the
+    /// same as with `iter`; only trailing empty slots are left out, so use it for lookups
+    /// of present entries, never to find a free slot.
+    #[inline]
+    pub fn live(&self) -> slice::Iter<'_, Option<T>> {
+        self.slots.as_slice()[..self.live_end].iter()
+    }
+
+    /// `live` with mutable access; it cannot fill a slot above the bound.
+    #[inline]
+    pub fn live_mut(&mut self) -> slice::IterMut<'_, Option<T>> {
+        let end = self.live_end;
+        self.slots.as_mut_slice()[..end].iter_mut()
     }
 
     #[inline]
@@ -199,6 +227,7 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
 
     #[inline]
     pub fn iter_mut(&mut self) -> slice::IterMut<'_, Option<T>> {
+        self.live_end = self.slots.as_slice().len();
         self.slots.as_mut_slice().iter_mut()
     }
 
@@ -226,9 +255,24 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
         free.min(max_report)
     }
 
+    /// Lowers the `live` bound past trailing empty slots. Removals that write `None`
+    /// through an index or an iterator do not lower it; `clear_slot` and `alloc_slot` do.
+    #[inline]
+    pub fn trim_live(&mut self) {
+        let slots = self.slots.as_slice();
+        let mut end = self.live_end.min(slots.len());
+        while end > 0 && slots[end - 1].is_none() {
+            end -= 1;
+        }
+        self.live_end = end;
+    }
+
     /// Returns the index of a free (`None`) slot, growing the backing slab if needed.
     /// Returns `None` if `CAP != 0` is reached or memory allocation fails.
     pub fn alloc_slot(&mut self) -> Option<usize> {
+        // Trimming the scan bound must not rewind the allocation hint; the amortized
+        // search below still reclaims slots cleared in place.
+        self.trim_live();
         let len = self.slots.as_slice().len();
         let hint = self.free_hint.min(len);
         self.since_search += 1;
@@ -238,6 +282,7 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
         {
             let idx = hint + rel;
             self.free_hint = idx + 1;
+            self.live_end = self.live_end.max(idx + 1);
             return Some(idx);
         }
         // Slots that were cleared in place (`*slot = None`) are behind the hint. Looking for them costs up to `len`, so
@@ -253,6 +298,7 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
         if CAP == 0 || len < CAP {
             if let Some(idx) = self.slots.push_none() {
                 self.free_hint = idx + 1;
+                self.live_end = self.live_end.max(idx + 1);
                 return Some(idx);
             }
         }
@@ -268,6 +314,7 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
             .iter()
             .position(Option::is_none)?;
         self.free_hint = idx + 1;
+        self.live_end = self.live_end.max(idx + 1);
         Some(idx)
     }
 
@@ -278,7 +325,27 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
         if taken.is_some() && idx < self.free_hint {
             self.free_hint = idx;
         }
+        self.trim_live();
         taken
+    }
+
+    /// Removes and returns the first value `pred` accepts, like `clear_slot`.
+    pub fn take_first(&mut self, mut pred: impl FnMut(&T) -> bool) -> Option<T> {
+        let idx = self
+            .live()
+            .position(|slot| slot.as_ref().is_some_and(&mut pred))?;
+        self.clear_slot(idx)
+    }
+
+    /// Removes every value `pred` accepts, like `clear_slot`, handing each to `removed`.
+    pub fn clear_where(&mut self, mut pred: impl FnMut(&T) -> bool, mut removed: impl FnMut(T)) {
+        for idx in 0..self.live_end {
+            if self.slots.as_slice()[idx].as_ref().is_some_and(&mut pred) {
+                if let Some(value) = self.clear_slot(idx) {
+                    removed(value);
+                }
+            }
+        }
     }
 
     /// Like `alloc_slot`, but begins searching for a free (`None`) slot at `start_hint`
@@ -287,12 +354,15 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
         let slice = self.slots.as_slice();
         let start = start_hint.min(slice.len());
         if let Some(rel) = slice[start..].iter().position(Option::is_none) {
+            self.live_end = self.live_end.max(start + rel + 1);
             return Some(start + rel);
         }
         if CAP != 0 && slice.len() >= CAP {
             return None;
         }
-        self.slots.push_none()
+        let idx = self.slots.push_none()?;
+        self.live_end = self.live_end.max(idx + 1);
+        Some(idx)
     }
 
     /// Inserts `value` into a free slot (growing if needed) and returns its index.
@@ -320,6 +390,7 @@ impl<T, const CAP: usize, A: RmAlloc> Deref for Slab<T, CAP, A> {
 impl<T, const CAP: usize, A: RmAlloc> DerefMut for Slab<T, CAP, A> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
+        self.live_end = self.slots.as_slice().len();
         self.slots.as_mut_slice()
     }
 }
@@ -335,7 +406,9 @@ impl<T, const CAP: usize, A: RmAlloc> Index<usize> for Slab<T, CAP, A> {
 impl<T, const CAP: usize, A: RmAlloc> IndexMut<usize> for Slab<T, CAP, A> {
     #[inline]
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-        &mut self.slots.as_mut_slice()[index]
+        let slot = &mut self.slots.as_mut_slice()[index];
+        self.live_end = self.live_end.max(index + 1);
+        slot
     }
 }
 
@@ -604,5 +677,119 @@ mod tests {
         slab[1] = None;
         assert_eq!(slab.insert(5), Some(1));
         assert_eq!(slab.insert(6), None);
+    }
+}
+
+#[cfg(test)]
+mod live_bound_tests {
+    use super::Slab;
+
+    /// Whether the values `live` yields are exactly `want`, in order.
+    fn live_is(slab: &Slab<u32>, want: &[u32]) -> bool {
+        slab.live().flatten().copied().eq(want.iter().copied())
+    }
+
+    #[test]
+    fn live_drops_the_empty_tail_a_burst_leaves_behind() {
+        let mut slab: Slab<u32> = Slab::new();
+        let keep = slab.insert(1).unwrap();
+        for v in 0..300 {
+            assert_eq!(slab.insert(100 + v), Some(keep + 1 + v as usize));
+        }
+        assert_eq!(slab.live_end(), 301);
+        for idx in keep + 1..301 {
+            assert!(slab.clear_slot(idx).is_some());
+        }
+        // The storage keeps its length; the scan bound is back at the survivor.
+        assert_eq!(slab.len(), 301);
+        assert_eq!(slab.live_end(), keep + 1);
+        assert!(live_is(&slab, &[1]));
+        assert_eq!(slab.iter().count(), 301);
+    }
+
+    #[test]
+    fn every_write_path_stays_inside_the_bound() {
+        let mut slab: Slab<u32> = Slab::new();
+        // A reserved slot counts before it is filled, and again after a trim passed it.
+        let a = slab.alloc_slot().unwrap();
+        slab[a] = Some(0);
+        let b = slab.alloc_slot().unwrap();
+        assert_eq!((a, b, slab.live_end()), (0, 1, 2));
+        slab[a] = None;
+        slab.trim_live();
+        assert_eq!(slab.live_end(), 0);
+        slab[b] = Some(7);
+        assert_eq!(slab.live_end(), 2);
+        assert!(live_is(&slab, &[7]));
+        // Filled through the slice or `iter_mut`: the bound covers all of the storage.
+        // Fill slots while growing: the amortized search can reuse an unfilled slot.
+        while slab.len() < 8 {
+            slab.insert(0).unwrap();
+        }
+        for idx in 0..8 {
+            if idx != b {
+                slab[idx] = None;
+            }
+        }
+        slab.trim_live();
+        slab.as_mut_slice()[5] = Some(9);
+        assert!(live_is(&slab, &[7, 9]));
+        slab.trim_live();
+        assert_eq!(slab.live_end(), 6);
+        *slab.iter_mut().nth(7).unwrap() = Some(11);
+        assert!(live_is(&slab, &[7, 9, 11]));
+        // `None` written through an index is passed by the next allocation.
+        slab[7] = None;
+        slab[5] = None;
+        assert_eq!(slab.live_end(), 8);
+        let c = slab.alloc_slot().unwrap();
+        assert_eq!(slab.live_end(), slab.live_end().max(c + 1));
+        slab.trim_live();
+        assert_eq!(slab.live_end(), 2);
+        // `live_mut` reaches the same slots as `live`.
+        for slot in slab.live_mut().flatten() {
+            *slot += 1;
+        }
+        assert!(live_is(&slab, &[8]));
+    }
+
+    #[test]
+    fn alloc_slot_from_and_ensure_slot_raise_the_bound() {
+        let mut slab: Slab<u32> = Slab::new();
+        let idx = slab.alloc_slot_from(0).unwrap();
+        assert_eq!(slab.live_end(), idx + 1);
+        *slab.ensure_slot().unwrap() = Some(3);
+        assert!(live_is(&slab, &[3]));
+    }
+
+    #[test]
+    fn trimming_does_not_rewind_the_allocation_hint() {
+        let mut slab: Slab<u32> = Slab::new();
+        slab.insert(1).unwrap();
+        let reserved = slab.alloc_slot().unwrap();
+        // An allocation made before `reserved` is filled trims the bound past it.
+        let other = slab.alloc_slot().unwrap();
+        assert_ne!(reserved, other);
+        slab[reserved] = Some(2);
+        slab[other] = Some(3);
+        assert!(live_is(&slab, &[1, 2, 3]));
+    }
+
+    #[test]
+    fn take_first_and_clear_where_free_their_slots_for_reuse() {
+        let mut slab: Slab<u32> = Slab::new();
+        for v in 0..8 {
+            slab.insert(v).unwrap();
+        }
+        assert_eq!(slab.take_first(|v| *v == 3), Some(3));
+        assert_eq!(slab.take_first(|v| *v == 3), None);
+        assert_eq!(slab.insert(30), Some(3));
+        let mut sum = 0;
+        slab.clear_where(|v| *v >= 5, |v| sum += v);
+        assert_eq!(sum, 5 + 6 + 7 + 30);
+        assert_eq!(slab.live_end(), 5);
+        assert!(live_is(&slab, &[0, 1, 2, 4]));
+        assert_eq!(slab.insert(9), Some(3));
+        assert_eq!(slab.len(), 8);
     }
 }

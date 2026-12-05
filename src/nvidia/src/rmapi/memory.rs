@@ -2210,7 +2210,7 @@ impl<A: RmAlloc> Table<A> {
     /// Number of currently live scatter segment slots (for leak checks in tests).
     #[cfg(test)]
     pub fn scatter_segment_count(&self) -> usize {
-        self.scatter_segments.iter().flatten().count()
+        self.scatter_segments.live().flatten().count()
     }
 
     /// Resolves `byte_off` within a `Backing::Video` object to `(phys_addr, seg_avail)`,
@@ -2349,7 +2349,7 @@ impl<A: RmAlloc> Table<A> {
     pub fn unpin_export(&mut self, gpu: u32, backing: Backing) {
         if let Some(slot) = self
             .export_pins
-            .iter_mut()
+            .live_mut()
             .find(|s| s.is_some_and(|(g, b)| backing_shares_resource(g, b, gpu, backing)))
         {
             if let Some((pin_gpu, pin_backing)) = slot.take() {
@@ -2517,7 +2517,7 @@ impl<A: RmAlloc> Table<A> {
     fn collect_video_extents(&mut self, gpu: u32) -> Result<bool, NvStatus> {
         self.scratch.clear();
         self.scatter_id_scratch.clear();
-        for object in self.objects.iter().flatten() {
+        for object in self.objects.live().flatten() {
             if object.gpu == gpu {
                 collect_backing_extent_or_scatter(
                     object.backing,
@@ -2526,7 +2526,7 @@ impl<A: RmAlloc> Table<A> {
                 )?;
             }
         }
-        for &(pin_gpu, pin_backing) in self.export_pins.iter().flatten() {
+        for &(pin_gpu, pin_backing) in self.export_pins.live().flatten() {
             if pin_gpu == gpu {
                 collect_backing_extent_or_scatter(
                     pin_backing,
@@ -2680,7 +2680,7 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         self.scratch.clear();
-        for object in self.objects.iter().flatten() {
+        for object in self.objects.live().flatten() {
             if let Backing::Virtual {
                 space: owner,
                 range: Some(ext),
@@ -2692,7 +2692,7 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
-        for mapping in self.dma_mappings.iter().flatten() {
+        for mapping in self.dma_mappings.live().flatten() {
             if mapping.reserves_va && mapping.client == client && mapping.space == space {
                 let ext = Extent {
                     base: mapping.base,
@@ -2854,7 +2854,7 @@ impl<A: RmAlloc> Table<A> {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
-        for object in self.objects.iter().flatten() {
+        for object in self.objects.live().flatten() {
             if let Backing::Virtual {
                 space: owner,
                 range: Some(ext),
@@ -2866,7 +2866,7 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
-        for mapping in self.dma_mappings.iter().flatten() {
+        for mapping in self.dma_mappings.live().flatten() {
             if mapping.reserves_va && same_space(mapping.client, mapping.space) {
                 let ext = Extent {
                     base: mapping.base,
@@ -2906,7 +2906,7 @@ impl<A: RmAlloc> Table<A> {
         };
         let span = size.max(0x1000).checked_add(align - 1)? & !(align - 1);
         self.scratch.clear();
-        for object in self.objects.iter().flatten() {
+        for object in self.objects.live().flatten() {
             if let Backing::Virtual {
                 space: owner,
                 range: Some(ext),
@@ -2918,7 +2918,7 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
-        for mapping in self.dma_mappings.iter().flatten() {
+        for mapping in self.dma_mappings.live().flatten() {
             if mapping.reserves_va && same_space(mapping.client, mapping.space) {
                 let ext = Extent {
                     base: mapping.base,
@@ -3005,7 +3005,7 @@ impl<A: RmAlloc> Table<A> {
                         .is_some_and(|m| m.client == client && m.space == space && m.base == base)
                 })
             } else {
-                self.dma_mappings.iter().position(|slot| {
+                self.dma_mappings.live().position(|slot| {
                     slot.is_some_and(|m| m.client == client && m.space == space && m.base == base)
                 })
             };
@@ -3099,7 +3099,7 @@ impl<A: RmAlloc> Table<A> {
                 })
             })
         } else {
-            self.dma_mappings.iter().position(|slot| {
+            self.dma_mappings.live().position(|slot| {
                 slot.is_some_and(|m| {
                     m.client == client
                         && m.space == space
@@ -3110,7 +3110,7 @@ impl<A: RmAlloc> Table<A> {
             })
         };
         let Some(slot) = slot else {
-            let interior = self.dma_mappings.iter().flatten().any(|m| {
+            let interior = self.dma_mappings.live().flatten().any(|m| {
                 m.client == client
                     && m.space == space
                     && m.dma == dma
@@ -3167,7 +3167,7 @@ impl<A: RmAlloc> Table<A> {
                     .is_some_and(|object| object.client == client && object.handle == handle)
             });
         }
-        self.objects.iter().position(|slot| {
+        self.objects.live().position(|slot| {
             slot.is_some_and(|object| object.client == client && object.handle == handle)
         })
     }
@@ -3245,12 +3245,12 @@ impl<A: RmAlloc> Table<A> {
     /// when an original handle is freed before its `NV_ESC_RM_DUP_OBJECT` / FD-imported alias.
     pub fn has_backing_ref(&self, gpu: u32, backing: Backing) -> bool {
         self.objects
-            .iter()
+            .live()
             .flatten()
             .any(|obj| backing_shares_resource(obj.gpu, obj.backing, gpu, backing))
             || self
                 .export_pins
-                .iter()
+                .live()
                 .flatten()
                 .any(|&(g, b)| backing_shares_resource(g, b, gpu, backing))
     }
@@ -3314,7 +3314,7 @@ impl<A: RmAlloc> Table<A> {
     /// still retained in the table.
     pub fn has_system_orphan(&self, pages: OsToken) -> bool {
         pages != 0
-            && self.objects.iter().flatten().any(|object| {
+            && self.objects.live().flatten().any(|object| {
                 object.handle == 0
                     && matches!(object.backing, Backing::System { pages: p, .. } if p == pages)
             })
@@ -3325,7 +3325,7 @@ impl<A: RmAlloc> Table<A> {
         if pages == 0 {
             return None;
         }
-        let slot = self.objects.iter().position(|slot| {
+        let slot = self.objects.live().position(|slot| {
             slot.is_some_and(|object| {
                 object.handle == 0
                     && matches!(object.backing, Backing::System { pages: p, .. } if p == pages)
@@ -3411,7 +3411,7 @@ impl<A: RmAlloc> Table<A> {
         mut each: impl FnMut(u32, u64, VideoShare),
     ) -> Result<(), NvStatus> {
         self.scratch.clear();
-        for object in self.objects.iter().flatten() {
+        for object in self.objects.live().flatten() {
             if let Backing::Video { offset, bytes, .. } = object.backing {
                 if object.gpu == gpu && bytes != 0 {
                     let ext = Extent {
@@ -3426,7 +3426,7 @@ impl<A: RmAlloc> Table<A> {
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
         let sorted = self.scratch.as_slice();
-        for object in self.objects.iter().flatten() {
+        for object in self.objects.live().flatten() {
             let Backing::Video { offset, bytes, .. } = object.backing else {
                 continue;
             };
@@ -3455,7 +3455,7 @@ impl<A: RmAlloc> Table<A> {
     /// The `index`-th physical range the allocator of `gpu` has handed out (expanding
     /// non-contiguous scatter allocations into their constituent physical extents).
     pub fn video_extent(&self, gpu: u32, mut index: usize) -> Option<Extent> {
-        for object in self.objects.iter().flatten() {
+        for object in self.objects.live().flatten() {
             if object.gpu != gpu {
                 continue;
             }
@@ -3502,7 +3502,7 @@ impl<A: RmAlloc> Table<A> {
     /// The `index`-th reservation in the address space `space` of `client`.
     pub fn virtual_extent(&self, client: u32, space: u32, index: usize) -> Option<Extent> {
         self.objects
-            .iter()
+            .live()
             .flatten()
             .filter_map(|object| match object.backing {
                 Backing::Virtual {
@@ -3519,7 +3519,7 @@ impl<A: RmAlloc> Table<A> {
     /// observed with generated handles).
     pub fn in_space(&self, client: u32, space: u32) -> Option<u32> {
         self.objects
-            .iter()
+            .live()
             .flatten()
             .filter(|object| {
                 object.client == client
@@ -3540,32 +3540,21 @@ impl<A: RmAlloc> Table<A> {
     }
     /// Removes the first mapping of the object at this address.
     pub fn take_mapping(&mut self, client: u32, memory: u32, address: u64) -> Option<Mapping> {
-        self.mappings
-            .iter_mut()
-            .find(|slot| {
-                slot.is_some_and(|mapping| {
-                    mapping.client == client
-                        && mapping.memory == memory
-                        && mapping.address == address
-                })
-            })
-            .and_then(Option::take)
+        self.mappings.take_first(|mapping| {
+            mapping.client == client && mapping.memory == memory && mapping.address == address
+        })
     }
     pub fn mapping_mut(&mut self, client: u32, memory: u32, address: u64) -> Option<&mut Mapping> {
-        self.mappings.iter_mut().flatten().find(|mapping| {
+        self.mappings.live_mut().flatten().find(|mapping| {
             mapping.client == client && mapping.memory == memory && mapping.address == address
         })
     }
     /// Removes the mappings of an object that is going away, handing each to `ended`.
     pub fn drop_mappings(&mut self, client: u32, memory: u32, mut ended: impl FnMut(&Mapping)) {
-        for slot in self.mappings.iter_mut() {
-            if let Some(mapping) = slot {
-                if mapping.client == client && mapping.memory == memory {
-                    ended(mapping);
-                    *slot = None;
-                }
-            }
-        }
+        self.mappings.clear_where(
+            |mapping| mapping.client == client && mapping.memory == memory,
+            |mapping| ended(&mapping),
+        );
     }
 }
 
@@ -4857,7 +4846,7 @@ mod tests {
             let cached =
                 table.virt_caches[ci].extents.as_slice()[..table.virt_caches[ci].len].to_vec();
             table.scratch.clear();
-            for obj in table.objects.iter().flatten() {
+            for obj in table.objects.live().flatten() {
                 if let Backing::Virtual {
                     space: owner,
                     range: Some(ext),
@@ -4869,7 +4858,7 @@ mod tests {
                     }
                 }
             }
-            for m in table.dma_mappings.iter().flatten() {
+            for m in table.dma_mappings.live().flatten() {
                 if m.reserves_va && m.client == client && m.space == space {
                     assert!(table.scratch.try_push(Extent {
                         base: m.base,

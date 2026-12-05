@@ -461,7 +461,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     fn copy_negotiated_version(&self, owner: u64, out: &mut [u8; 64]) -> usize {
-        for entry in self.negotiated_versions.iter().flatten() {
+        for entry in self.negotiated_versions.live().flatten() {
             if entry.owner == owner {
                 let len = usize::from(entry.len).min(63);
                 let mut i = 0usize;
@@ -3247,7 +3247,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             .classes
                             .events
                             .os
-                            .iter()
+                            .live()
                             .flatten()
                             .find(|o| o.client == request.client && o.fd == fd)
                         else {
@@ -3349,7 +3349,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if self
             .exports
             .attached_owners
-            .iter()
+            .live()
             .flatten()
             .any(|&o| o == owner)
         {
@@ -4023,7 +4023,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             if self.classes.events.os[index]
                 .is_some_and(|record| self.server.client_owner(record.client) == Some(owner))
             {
-                self.classes.events.os[index] = None;
+                let _ = self.classes.events.os.clear_slot(index);
             }
         }
         self.classes.events.purge_file(owner);

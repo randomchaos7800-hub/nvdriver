@@ -4370,13 +4370,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if id == 0 {
             return None;
         }
-        self.semsurfs.iter().flatten().find(|s| s.id == id).copied()
+        self.semsurfs.live().flatten().find(|s| s.id == id).copied()
     }
     pub fn inc_semsurf_ref(&mut self, id: u32) {
         if id == 0 {
             return;
         }
-        if let Some(s) = self.semsurfs.iter_mut().flatten().find(|s| s.id == id) {
+        if let Some(s) = self.semsurfs.live_mut().flatten().find(|s| s.id == id) {
             s.refcount = s.refcount.saturating_add(1);
         }
     }
@@ -4456,7 +4456,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if semsurf_id == 0 {
             return false;
         }
-        self.entries.iter().flatten().any(|e| {
+        self.entries.live().flatten().any(|e| {
             e.client == client && e.kind == Kind::SemaphoreSurface && e.instance == semsurf_id
         })
     }
@@ -4524,7 +4524,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             None
         } else {
             self.spaces
-                .iter()
+                .live()
                 .flatten()
                 .find(|e| e.client == client && e.handle == space)
                 .map(|e| e.space_id)
@@ -4726,7 +4726,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             return;
         }
         let mut min_wait = u64::MAX;
-        for w in self.semsurf_waiters.iter().flatten() {
+        for w in self.semsurf_waiters.live().flatten() {
             if w.semsurf_id == rec.id && w.index == index && w.wait_val < min_wait {
                 min_wait = w.wait_val;
             }
@@ -4804,7 +4804,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 }
                 let Some(rec) = self
                     .semsurfs
-                    .iter()
+                    .live()
                     .flatten()
                     .find(|s| s.id == w.semsurf_id)
                     .copied()
@@ -4838,7 +4838,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 let os_file = if w.os_record != 0 {
                     self.events
                         .os
-                        .iter()
+                        .live()
                         .flatten()
                         .find(|o| o.serial == w.os_record)
                         .map_or(0, |o| o.file)
@@ -4891,7 +4891,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.entries[slot]
     }
     pub fn entries(&self) -> impl Iterator<Item = &Entry> {
-        self.entries.iter().flatten()
+        self.entries.live().flatten()
     }
     /// Resolves a `Kind::ContextDma` handle to its underlying `hMemory` handle and byte offset,
     /// returning `(handle, 0)` unchanged for all other handles.
@@ -4912,7 +4912,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// matching `Some(gpu_id)` exactly (including `0`) or any GPU when `None`.
     pub fn first_subdevice_for_gpu(&self, client: u32, gpu_id: Option<u32>) -> Option<u32> {
         self.entries
-            .iter()
+            .live()
             .flatten()
             .find(|e| {
                 e.client == client
@@ -4932,13 +4932,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// The first device bound to `gpu_id`, in table order.
     pub fn device_on(&self, gpu_id: u32) -> Option<Entry> {
         self.entries
-            .iter()
+            .live()
             .flatten()
             .find(|entry| entry.kind == Kind::Device && entry.gpu_id == gpu_id)
             .copied()
     }
     pub fn len(&self) -> usize {
-        self.entries.iter().flatten().count()
+        self.entries.live().flatten().count()
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -4963,7 +4963,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// The address space behind a 0x90f1 object.
     pub fn space(&self, client: u32, handle: u32) -> Option<VaSpace> {
         self.spaces
-            .iter()
+            .live()
             .flatten()
             .find(|entry| entry.client == client && entry.handle == handle)
             .map(|entry| match entry.space {
@@ -5002,7 +5002,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     ) -> bool {
         let Some(mut entry) = self
             .spaces
-            .iter()
+            .live()
             .flatten()
             .find(|e| e.client == src_client && e.handle == src_handle)
             .copied()
@@ -5024,7 +5024,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// The page directory recorded for an address space (`None`: none, or no such space).
     pub fn page_directory(&self, client: u32, handle: u32) -> Option<PageDir> {
         self.spaces
-            .iter()
+            .live()
             .flatten()
             .find(|entry| entry.client == client && entry.handle == handle)
             .and_then(|entry| entry.directory)
@@ -5044,7 +5044,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let target_space_id = {
             let Some(entry) = self
                 .spaces
-                .iter()
+                .live()
                 .flatten()
                 .find(|entry| entry.client == client && entry.handle == handle)
             else {
@@ -5055,7 +5055,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 _ => return status::INVALID_ARGUMENT,
             }
         };
-        for entry in self.spaces.iter_mut().flatten() {
+        for entry in self.spaces.live_mut().flatten() {
             if entry.space_id == target_space_id {
                 entry.directory = directory;
             }
@@ -5075,7 +5075,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
     fn p2p_mut(&mut self, client: u32, handle: u32) -> Option<&mut P2p> {
         self.p2p
-            .iter_mut()
+            .live_mut()
             .flatten()
             .find(|entry| entry.client == client && entry.handle == handle)
             .map(|entry| &mut entry.state)
@@ -5329,7 +5329,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if instance >= MAX_SUBDEVICES {
             return status::INVALID_CLASS;
         }
-        let duplicate = self.classes.entries.iter().flatten().any(|entry| {
+        let duplicate = self.classes.entries.live().flatten().any(|entry| {
             entry.kind == Kind::Subdevice
                 && entry.client == object.client
                 && entry.parent == object.parent
@@ -5437,7 +5437,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return status::INVALID_ARGUMENT;
         }
         let (gpu_a, gpu_b) = (entry_a.gpu_id, entry_b.gpu_id);
-        let dup = self.classes.p2p_links.iter().flatten().any(|link| {
+        let dup = self.classes.p2p_links.live().flatten().any(|link| {
             link.client == object.client
                 && ((link.gpu_a == gpu_a && link.gpu_b == gpu_b)
                     || (link.gpu_a == gpu_b && link.gpu_b == gpu_a))
@@ -5825,7 +5825,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         } else {
             self.classes
                 .spaces
-                .iter()
+                .live()
                 .flatten()
                 .find(|e| e.client == object.client && e.handle == handle)
                 .map(|e| e.space_id)
@@ -6501,7 +6501,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             let is_64bit = (caps & 2) != 0;
             if monitored_fence {
                 if let memory::Backing::System { pages, .. } = sem_mem.backing {
-                    let shared = self.classes.semsurfs.iter().flatten().any(|existing| {
+                    let shared = self.classes.semsurfs.live().flatten().any(|existing| {
                         existing.monitored_fence
                             && self
                                 .classes
@@ -7086,7 +7086,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if let Some(link) = self
                     .classes
                     .p2p_links
-                    .iter()
+                    .live()
                     .flatten()
                     .find(|l| l.client == object.client && l.handle == object.handle)
                     .copied()
@@ -7242,7 +7242,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         }
         let client = object.client;
         let handle = object.handle;
-        if self.classes.channels.channels.iter().flatten().any(|ch| {
+        if self.classes.channels.channels.live().flatten().any(|ch| {
             ch.client == client
                 && (ch.handle == handle
                     || ch.share == handle
@@ -7252,7 +7252,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         }
         self.classes
             .p2p
-            .iter()
+            .live()
             .flatten()
             .any(|entry| entry.client == client && entry.state.depends_on(handle))
     }
@@ -7333,7 +7333,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
         }
         // P2P depends on its registered memory objects.
-        self.classes.p2p.iter().flatten().any(|entry| {
+        self.classes.p2p.live().flatten().any(|entry| {
             entry.client == client
                 && entry.handle == candidate.handle
                 && entry.state.depends_on(object.handle)
@@ -7345,7 +7345,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         if object.class == channel::CLASS_GROUP_CONTEXT {
             return channels
                 .groups
-                .iter()
+                .live()
                 .flatten()
                 .find(|g| g.client == object.client && g.context == object.handle)
                 .map(|g| g.graphics_context)
