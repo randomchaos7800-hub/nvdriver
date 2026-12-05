@@ -3355,11 +3355,20 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
 
     // 5. Multi-arch short name string (no hardcoded "GV100GL-A")
     let mut s = [0u8; 64];
-    assert_eq!(gpu_short_name_string(0x1400_00a1, &mut s), status::OK);
+    assert_eq!(
+        gpu_short_name_string(&GpuFacts::new(0x1400_00a1, 0, 0, 0xa1), &mut s),
+        status::OK
+    );
     assert_eq!(&s[..9], b"GV100GL-A");
-    assert_eq!(gpu_short_name_string(0x1720_00a1, &mut s), status::OK);
+    assert_eq!(
+        gpu_short_name_string(&GpuFacts::new(0x1720_00a1, 0, 0, 0xa1), &mut s),
+        status::OK
+    );
     assert_eq!(&s[..5], b"GA10x");
-    assert_eq!(gpu_short_name_string(0x1920_00a1, &mut s), status::OK);
+    assert_eq!(
+        gpu_short_name_string(&GpuFacts::new(0x1920_00a1, 0, 0, 0xa1), &mut s),
+        status::OK
+    );
     assert_eq!(&s[..5], b"AD10x");
 }
 
@@ -8141,6 +8150,50 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
     );
 }
 
+/// Both strings as stock 580.178.04 returns them on a physical Tesla P40.
+#[test]
+fn tesla_p40_name_strings_match_stock() {
+    use crate::rmapi::gpu::{gpu_name_string, gpu_short_name_string};
+
+    let p40 = GpuFacts::new(0x1320_00a1, 0x1b38_10de, 0x11d9_10de, 0xa1);
+    let mut name = [0xaau8; 132];
+    name[..4].fill(0);
+    assert_eq!(gpu_name_string(&p40, &mut name), status::OK);
+    assert_eq!(&name[4..14], b"Tesla P40\0");
+
+    let mut short = [0xaau8; 64];
+    assert_eq!(gpu_short_name_string(&p40, &mut short), status::OK);
+    assert_eq!(&short[..10], b"GP102GL-A\0");
+
+    // A GP102 board without a recorded entry (TITAN Xp) keeps the generic strings.
+    let other = GpuFacts::new(0x1320_00a1, 0x1b02_10de, 0, 0xa1);
+    assert_eq!(gpu_name_string(&other, &mut name), status::OK);
+    assert_eq!(&name[4..24], b"NVIDIA Pascal GP10x\0");
+    assert_eq!(gpu_short_name_string(&other, &mut short), status::OK);
+    assert_eq!(&short[..6], b"GP10x\0");
+}
+
+/// Both strings as stock 580.196.07 returns them on a GeForce GTX 1080 Ti
+/// (ASUS `1043:85f1`, VBIOS 86.02.39.00.54; userspace ioctl capture of `cuInit`
+/// and `nvidia-smi`, reported on #545).
+#[test]
+fn gtx_1080_ti_name_strings_match_stock() {
+    use crate::rmapi::gpu::{gpu_name_string, gpu_short_name_string};
+
+    let gtx1080ti = GpuFacts::new(0x1320_00a1, 0x1b06_10de, 0x85f1_1043, 0xa1);
+    let mut name = [0xaau8; 132];
+    name[..4].fill(0);
+    assert_eq!(gpu_name_string(&gtx1080ti, &mut name), status::OK);
+    assert_eq!(&name[..4], &[0, 0, 0, 0]);
+    assert_eq!(&name[4..31], b"NVIDIA GeForce GTX 1080 Ti\0");
+    assert!(name[31..].iter().all(|&b| b == 0));
+
+    let mut short = [0xaau8; 64];
+    assert_eq!(gpu_short_name_string(&gtx1080ti, &mut short), status::OK);
+    assert_eq!(&short[..8], b"GP102-A\0");
+    assert!(short[8..].iter().all(|&b| b == 0));
+}
+
 #[test]
 fn gv11b_sm72_identity_and_ce_caps_match_xavier() {
     use crate::rmapi::gpu::{
@@ -8189,7 +8242,7 @@ fn gv11b_sm72_identity_and_ce_caps_match_xavier() {
     );
 
     let mut short = [0u8; 64];
-    assert_eq!(gpu_short_name_string(facts.boot0, &mut short), status::OK);
+    assert_eq!(gpu_short_name_string(&facts, &mut short), status::OK);
     let snul = short.iter().position(|&b| b == 0).unwrap();
     assert_eq!(&short[..snul], b"GV11B");
 
