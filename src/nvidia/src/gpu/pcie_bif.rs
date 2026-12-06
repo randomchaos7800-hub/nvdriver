@@ -281,20 +281,24 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
     };
     let initial_cfg = wait_xp_idle(io, &mut delay_us)?;
     let lcs = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
-    let xve_lnkcap = io.read32(NV_XVE_LINK_CAPABILITIES)?;
-    let xve_lnkctl2 = io.read32(NV_XVE_LINK_CONTROL_STATUS_2)?;
-    let dl_mgr_0 = io.read32(NV_XP_DL_MGR_0)?;
-    let pbus_cap = io.read32(NV_PBUS_PCIE_CAP)?;
-    if lcs == u32::MAX
-        || xve_lnkcap == u32::MAX
-        || xve_lnkctl2 == u32::MAX
-        || dl_mgr_0 == u32::MAX
-        || pbus_cap == u32::MAX
-    {
+    if lcs == u32::MAX {
         return Err(NvStatus(0x5b)); // NV_ERR_OPERATING_SYSTEM
     }
     let before = PcieSpeed::from_raw(((lcs >> 16) & 0xf) as u8).ok_or(NvStatus(0x40))?;
     let width = ((lcs >> 20) & 0x3f) as u8;
+    let allow_skip = req_gen == 0;
+    let Some(xve_lnkcap) = read_xp_probe_reg(io, NV_XVE_LINK_CAPABILITIES, allow_skip)? else {
+        return Ok(None);
+    };
+    let Some(xve_lnkctl2) = read_xp_probe_reg(io, NV_XVE_LINK_CONTROL_STATUS_2, allow_skip)? else {
+        return Ok(None);
+    };
+    let Some(dl_mgr_0) = read_xp_probe_reg(io, NV_XP_DL_MGR_0, allow_skip)? else {
+        return Ok(None);
+    };
+    let Some(pbus_cap) = read_xp_probe_reg(io, NV_PBUS_PCIE_CAP, allow_skip)? else {
+        return Ok(None);
+    };
     let upstream_max = resolve_upstream_max_speed(upstream_raw, device_max);
     let ep_cap = PcieSpeed::from_raw((xve_lnkcap & 0xf) as u8).unwrap_or(PcieSpeed::Gen1);
     let xp_cap = decode_xp_max_speed(dl_mgr_0, pbus_cap);
@@ -333,14 +337,13 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
         }));
     }
 
-    let registers = [
-        initial_cfg,
-        io.read32(NV_XVE_PRIV_XV_0)?,
-        io.read32(NV_XP_DL_CYA_1)?,
-    ];
-    if registers.contains(&u32::MAX) {
-        return Err(NvStatus(0x5b));
-    }
+    let Some(saved_xv0) = read_xp_probe_reg(io, NV_XVE_PRIV_XV_0, allow_skip)? else {
+        return Ok(None);
+    };
+    let Some(saved_b8c0) = read_xp_probe_reg(io, NV_XP_DL_CYA_1, allow_skip)? else {
+        return Ok(None);
+    };
+    let registers = [initial_cfg, saved_xv0, saved_b8c0];
     let mut saved = XpLinkSwitchOutcome {
         before,
         target,
@@ -427,6 +430,29 @@ pub fn restore_xp_pcie_link_with_upstream<R: RegisterIo>(
         width: saved.before_width,
         ..out
     })
+}
+
+fn read_xp_probe_reg<R: RegisterIo>(
+    io: &mut R,
+    reg: u32,
+    allow_skip: bool,
+) -> Result<Option<u32>, NvStatus> {
+    let err = match io.read32(reg) {
+        Ok(v) if v != u32::MAX => return Ok(Some(v)),
+        Ok(_) => NvStatus(0x5b),
+        Err(e) => e,
+    };
+    if !allow_skip {
+        return Err(err);
+    }
+    let lcs = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+    if lcs == u32::MAX
+        || PcieSpeed::from_raw(((lcs >> 16) & 0xf) as u8).is_none()
+        || xp_width_bits(((lcs >> 20) & 0x3f) as u8).is_none()
+    {
+        return Err(NvStatus(0x5b));
+    }
+    Ok(None)
 }
 
 fn write_xp_verified(io: &mut impl RegisterIo, reg: u32, value: u32) -> Result<(), NvStatus> {
@@ -2134,5 +2160,155 @@ mod tests {
         assert_eq!(regs.triggers - before_triggers, 2);
         assert_eq!(restored.after, PcieSpeed::Gen1);
         assert_eq!(restored.width, 16);
+    }
+
+    #[test]
+    fn xp_auto_skips_unavailable_capability_probe_but_fails_on_unsafe_link() {
+        let probe_regs = [
+            NV_XVE_LINK_CAPABILITIES,
+            NV_XVE_LINK_CONTROL_STATUS_2,
+            NV_XP_DL_MGR_0,
+            NV_PBUS_PCIE_CAP,
+            NV_XVE_PRIV_XV_0,
+            NV_XP_DL_CYA_1,
+        ];
+        for reg in probe_regs {
+            for use_err in [false, true] {
+                let mut regs = MockXpRegs::gp102_gen1_x16();
+                if use_err {
+                    regs.fail_read_at = Some((reg, 0));
+                } else {
+                    match reg {
+                        NV_XVE_LINK_CAPABILITIES => regs.lnkcap = u32::MAX,
+                        NV_XVE_LINK_CONTROL_STATUS_2 => regs.lcs2 = u32::MAX,
+                        NV_XP_DL_MGR_0 => regs.dl_mgr0 = u32::MAX,
+                        NV_PBUS_PCIE_CAP => regs.pbus_cap = u32::MAX,
+                        NV_XVE_PRIV_XV_0 => regs.xv0 = u32::MAX,
+                        NV_XP_DL_CYA_1 => regs.b8c0 = u32::MAX,
+                        _ => unreachable!(),
+                    }
+                }
+                let mut recovery = None;
+                assert_eq!(
+                    apply_xp_pcie_gen_override_with_upstream(
+                        0,
+                        true,
+                        PcieSpeed::Gen3,
+                        3,
+                        || 3,
+                        |_| panic!("bridge write"),
+                        &mut regs,
+                        |_| {},
+                        &mut recovery,
+                    ),
+                    Ok(None),
+                    "default auto must skip unavailable probe reg {reg:#x} (err={use_err})"
+                );
+                assert_eq!(regs.writes, 0);
+                assert!(recovery.is_none());
+
+                // Explicit override still fails closed on the same unavailable register.
+                let mut explicit = MockXpRegs::gp102_gen1_x16();
+                if use_err {
+                    explicit.fail_read_at = Some((reg, 0));
+                } else {
+                    match reg {
+                        NV_XVE_LINK_CAPABILITIES => explicit.lnkcap = u32::MAX,
+                        NV_XVE_LINK_CONTROL_STATUS_2 => explicit.lcs2 = u32::MAX,
+                        NV_XP_DL_MGR_0 => explicit.dl_mgr0 = u32::MAX,
+                        NV_PBUS_PCIE_CAP => explicit.pbus_cap = u32::MAX,
+                        NV_XVE_PRIV_XV_0 => explicit.xv0 = u32::MAX,
+                        NV_XP_DL_CYA_1 => explicit.b8c0 = u32::MAX,
+                        _ => unreachable!(),
+                    }
+                }
+                assert_eq!(
+                    apply_xp_pcie_gen_override_with_upstream(
+                        3,
+                        false,
+                        PcieSpeed::Gen3,
+                        3,
+                        || 3,
+                        |_| panic!("bridge write"),
+                        &mut explicit,
+                        |_| {},
+                        &mut None,
+                    ),
+                    Err(NvStatus(0x5b)),
+                    "explicit override must fail closed on reg {reg:#x} (err={use_err})"
+                );
+                assert_eq!(explicit.writes, 0);
+            }
+        }
+
+        // Evidence the current link itself is unsafe still fails closed on default policy.
+        let mut dead_lcs = MockXpRegs::gp102_gen1_x16();
+        dead_lcs.lcs = u32::MAX;
+        assert_eq!(
+            apply_xp_pcie_gen_override_with_upstream(
+                0,
+                true,
+                PcieSpeed::Gen3,
+                3,
+                || 3,
+                |_| panic!("bridge write"),
+                &mut dead_lcs,
+                |_| {},
+                &mut None,
+            ),
+            Err(NvStatus(0x5b))
+        );
+
+        let mut bad_speed = MockXpRegs::gp102_gen1_x16();
+        bad_speed.lcs &= !(0xf << 16);
+        assert_eq!(
+            apply_xp_pcie_gen_override_with_upstream(
+                0,
+                true,
+                PcieSpeed::Gen3,
+                3,
+                || 3,
+                |_| panic!("bridge write"),
+                &mut bad_speed,
+                |_| {},
+                &mut None,
+            ),
+            Err(NvStatus(0x40))
+        );
+
+        // Link drops mid-probe (capability read fails and live-link recheck sees dead LCS).
+        struct DropMidProbe {
+            inner: MockXpRegs,
+        }
+        impl RegisterIo for DropMidProbe {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == NV_XP_DL_MGR_0 {
+                    self.inner.lcs = u32::MAX;
+                    return Ok(u32::MAX);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut drop_io = DropMidProbe {
+            inner: MockXpRegs::gp102_gen1_x16(),
+        };
+        assert_eq!(
+            apply_xp_pcie_gen_override_with_upstream(
+                0,
+                true,
+                PcieSpeed::Gen3,
+                3,
+                || 3,
+                |_| panic!("bridge write"),
+                &mut drop_io,
+                |_| {},
+                &mut None,
+            ),
+            Err(NvStatus(0x5b))
+        );
+        assert_eq!(drop_io.inner.writes, 0);
     }
 }

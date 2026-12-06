@@ -219,6 +219,39 @@ fn orderly_unbind_retry_restores_pending_xp_and_bridge_tls() {
     assert_eq!(retry_xp_link_recovery_with_io(9032, pci, &mut regs), Ok(()));
     unsafe { nv_rs_retire_link_recovery(9032); }
 }
+
+#[test]
+fn auto_skips_unavailable_xp_capability_after_settling_recovery_but_aborts_dead_link() {
+    let _guard = xp_recovery_tests::RECOVERY_TEST_LOCK.lock().unwrap();
+    use core::sync::atomic::Ordering::Relaxed;
+    let pci = core::ptr::null_mut();
+    REQUEST.store(0, Relaxed);
+    TLS.store(3, Relaxed);
+    let slot = xp_link_slot(9033).unwrap();
+    let mut regs = MockXpRegs::gp102_gen1_x16();
+    let saved = XpLinkSwitchOutcome {
+        before: PcieSpeed::Gen1,
+        target: PcieSpeed::Gen3,
+        after: PcieSpeed::Gen3,
+        width: 16,
+        before_width: 16,
+        changed: true,
+        saved_upstream_tls: None,
+        saved_registers: Some([regs.link_cfg0, regs.xv0, regs.b8c0]),
+    };
+    save_xp_link(slot, Some(saved));
+    regs.lcs = (regs.lcs & !(0xf << 16)) | (3 << 16);
+    regs.dl_mgr0 = u32::MAX;
+    assert_eq!(apply_xp_pcie_gen_override(pci, &mut regs, PcieSpeed::Gen3, true, slot), Ok(()));
+    assert!(saved_xp_link(slot).is_none());
+    assert_eq!((regs.lcs >> 16) & 0xf, 1);
+
+    let writes_before = regs.writes;
+    regs.lcs = u32::MAX;
+    assert_eq!(apply_xp_pcie_gen_override(pci, &mut regs, PcieSpeed::Gen3, true, slot), Err(-5));
+    assert_eq!(regs.writes, writes_before);
+    unsafe { nv_rs_retire_link_recovery(9033); }
+}
 '''
 imports = 'use nv_rs_core::gpu::{pcie_bif::*, registers::RegisterIo};\n'
 Path(sys.argv[1]).write_text(stubs + imports + recovery + tables + mock + extra)
