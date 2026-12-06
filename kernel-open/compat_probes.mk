@@ -32,6 +32,15 @@ ifeq ($(shell grep -qs 'video_is_primary_device' $(srctree)/arch/$(SRCARCH)/incl
 ccflags-y += -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
 endif
 
+# The firmware's console (stock nv_get_screen_info: NV_CHECK_EXPORT_SYMBOL(screen_info)), declared and exported by
+# this kernel (Module.symvers): newer kernels keep it as sysfb_primary_display.screen (linux/sysfb.h) and no longer
+# export screen_info; older ones export screen_info (linux/screen_info.h); not every architecture exports either
+ifeq ($(shell grep -qs 'extern struct sysfb_display_info sysfb_primary_display' $(srctree)/include/linux/sysfb.h && grep -qsw 'sysfb_primary_display' $(objtree)/Module.symvers && echo y),y)
+ccflags-y += -DNV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
+else ifeq ($(shell grep -qs 'extern struct screen_info screen_info' $(srctree)/include/linux/screen_info.h && grep -qsw 'screen_info' $(objtree)/Module.symvers && echo y),y)
+ccflags-y += -DNV_RS_HAVE_SCREEN_INFO
+endif
+
 # class_create() lost its owner argument in 6.4 and class.devnode took a const device in 6.2;
 # RHEL 9 backports both to 5.14, so probe the header instead of LINUX_VERSION_CODE.
 NV_RS_CLASS_H := $(srctree)/include/linux/device/class.h
@@ -134,4 +143,12 @@ ccflags-y += -DNV_RS_HAVE_DMA_RESV_USAGE
 endif
 ifeq ($(shell grep -q 'get_file_active' $(NV_RS_LINUX_FS_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_GET_FILE_ACTIVE
+endif
+
+NV_RS_FTRACE_HEADERS := $(srctree)/include/linux/ftrace.h $(srctree)/arch/$(SRCARCH)/include/asm/ftrace.h
+ifeq ($(shell grep -qs 'ftrace_regs_set_instruction_pointer' $(NV_RS_FTRACE_HEADERS) && echo y),y)
+ccflags-y += -DNV_RS_HAVE_FTRACE_REGS_SET_IP
+endif
+ifeq ($(shell grep -qs 'ftrace_regs_has_args' $(srctree)/include/linux/ftrace.h 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_FTRACE_REGS_HAS_ARGS
 endif

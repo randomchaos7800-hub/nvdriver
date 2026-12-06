@@ -24,6 +24,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_unlock();
     fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32) -> i32;
     fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32);
+    fn nv_rs_rmapi_os_free_pages(token: u64);
 }
 
 /// Registered `NVOS61` (`0x3d` `Nv04AddVblankCallbackKernel`) callback entry for stock `nvidia-modeset.ko`.
@@ -682,10 +683,24 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
         // NVOS21_PARAMETERS at ops_cmd + 8:
         // +0x00 hRoot, +0x04 hObjectParent, +0x08 hObjectNew, +0x0c hClass,
         // +0x10 pAllocParms (u64), +0x18 status (u32)
+        let h_client = *(nvos21 as *const u32);
         let h_object_new = *(nvos21.add(0x08) as *const u32);
         let h_class = *(nvos21.add(0x0c) as *const u32);
         if !DisplayProfile::is_display_rm_class(h_class) {
             return None;
+        }
+        // RM handles are per-client across the whole object namespace. The
+        // local display allocator only knows display slots, so reject a
+        // display ALLOC whose handle the same client already owns in the
+        // generic RM table; otherwise the client would hold two objects under
+        // one handle and a later FREE would retire only the display one.
+        // Strict lock order: nv_rs_rm_api_lock -> nv_rs_rmapi_lock.
+        let duplicate = {
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            crate::rmapi_node::query_object_gpu_id(h_client, h_object_new).is_some()
+        };
+        if duplicate {
+            return Some(nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0);
         }
         let alloc_parms = *(nvos21.add(0x10) as *const u64) as *const u32;
         let instance = if alloc_parms.is_null() {
@@ -693,7 +708,7 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
         } else {
             ptr::read_unaligned(alloc_parms)
         };
-        let status = match disp_mut().alloc_object(h_object_new, h_class, instance, 0) {
+        let status = match disp_mut().alloc_object_for(h_client, h_object_new, h_class, instance, 0) {
             Ok(_) => NV_OK,
             Err(e) => e,
         };
@@ -836,6 +851,9 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
             return;
         }
         let _guard = guard;
+        // Set when this op frees the RM client root; the client's local display
+        // slots must be retired after the generic free succeeds.
+        let mut retire_client = 0u32;
         // On live GSP-RM GPUs (Turing–Blackwell desktop), route Display RM allocs,
         // NV0073 controls, and frees directly through execute_kernel_rmapi_op -> GSP-RM
         // so GSP firmware drives real physical connectors, EDID, SORs, and heads.
@@ -861,14 +879,60 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
                         *(nvos64.add(0x28) as *mut u32) = status;
                         return;
                     }
+                    // The generic allocator only sees its own table. A generic
+                    // allocation to a handle a display object already owns
+                    // would create a second object under one handle; answer
+                    // the same way the generic duplicate check does.
+                    let h_client = *(nvos64 as *const u32);
+                    let h_object_new = *(nvos64.add(0x08) as *const u32);
+                    if disp_mut().owns_channel_object_for(h_client, h_object_new) {
+                        *(nvos64.add(0x28) as *mut u32) =
+                            nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0;
+                        return;
+                    }
+                }
+                Some(RmKernelOp::DupObject) => {
+                    // NVOS55_PARAMETERS at ops_cmd + 8:
+                    // +0x00 hClient, +0x08 hObject, +0x18 status. A duplicate
+                    // into a handle a display object owns is the same collision.
+                    let nvos55 = (ops_cmd as *mut u8).add(8);
+                    let h_client = *(nvos55 as *const u32);
+                    let h_object = *(nvos55.add(0x08) as *const u32);
+                    if disp_mut().owns_channel_object_for(h_client, h_object) {
+                        *(nvos55.add(0x18) as *mut u32) =
+                            nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0;
+                        return;
+                    }
                 }
                 Some(RmKernelOp::Free) => {
                     // NVOS00_PARAMETERS at ops_cmd + 8:
                     // +0x00 hRoot, +0x04 hObjectParent, +0x08 hObjectOld, +0x0c status
                     let nvos00 = (ops_cmd as *mut u8).add(8);
+                    let h_client = *(nvos00 as *const u32);
                     let h_object_old = *(nvos00.add(0x08) as *const u32);
-                    if disp_mut().free_object(h_object_old) {
+                    // `kms_close_device` frees the client root (hOld == hClient),
+                    // not each display child. Remember the teardown so the
+                    // client's slots do not leak after a successful free.
+                    if h_client != 0 && h_object_old == h_client {
+                        retire_client = h_client;
+                    }
+                    // Scope the free to the requesting client exactly: a
+                    // handle owned by another client must take the RM path,
+                    // not be refused here, and the internal handle-only owner
+                    // sentinel never matches a real client. free_object_for
+                    // retires memoryless slots. A backed slot
+                    // is refused: this head has no token-release path, and
+                    // detaching it would discard the only record of its
+                    // backing. Leave it in place for the owner (RM memory
+                    // free / close drain) and report the refusal instead of
+                    // falling through to GSP-RM.
+                    if disp_mut().free_object_for(h_client, h_object_old) {
                         *(nvos00.add(0x0c) as *mut u32) = NV_OK;
+                        return;
+                    }
+                    if disp_mut().owns_channel_object_for(h_client, h_object_old) {
+                        *(nvos00.add(0x0c) as *mut u32) =
+                            nv_rs_core::gpu::display::display_channels::NV_ERR_NOT_SUPPORTED;
                         return;
                     }
                 }
@@ -878,6 +942,28 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
         // Strict lock order: nv_rs_rm_api_lock (`_guard`) -> nv_rs_rmapi_lock (`_node_guard`).
         let _node_guard = RmapiNodeLockGuard::acquire();
         crate::rmapi_node::execute_kernel_rmapi_op(ops_cmd);
+        drop(_node_guard);
+        if retire_client != 0
+            && ptr::read_unaligned((ops_cmd as *const u8).add(0x14) as *const u32) == NV_OK
+        {
+            // The client root is gone: retire its local display slots. Return
+            // any backing token to the release owner (chunked to keep the
+            // frame small).
+            let mut tokens = [0u64; 8];
+            loop {
+                let n = disp_mut().take_client_memory_chunk(retire_client, &mut tokens);
+                if n == 0 {
+                    break;
+                }
+                let mut i = 0usize;
+                while i < n {
+                    if tokens[i] != 0 {
+                        nv_rs_rmapi_os_free_pages(tokens[i]);
+                    }
+                    i += 1;
+                }
+            }
+        }
     }
 }
 
@@ -2961,8 +3047,9 @@ pub unsafe extern "C" fn nv_rs_nvkms_sg_join(
     member_id: u32,
 ) -> i32 {
     let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SWAP_GROUPS) };
-    match reg.join(file_id, device_handle, handle, member_id) {
-        Ok(()) => 0,
+    match reg.join_is_new(file_id, device_handle, handle, member_id) {
+        Ok(true) => 0,
+        Ok(false) => 1,
         Err(e) => e,
     }
 }
@@ -3214,6 +3301,84 @@ pub unsafe extern "C" fn nv_rs_nvkms_cmd64_mark(rm_device_id: u32, index: u32) -
     let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
     match st.mark_cmd64_slot(rm_device_id, index) {
         Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// Decodes a 32-byte (8x u32) hardware NVDisplay CRC32 DMA notifier (`nvkms-dma.c:394-458`).
+/// Returns `0` when a valid CRC32 snapshot is decoded, `-EAGAIN` (`-11`) when pending/overflow,
+/// or `-EINVAL` (`-22`) on invalid arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_decode_crc32_notifier(
+    words: *const u32,
+    comp_out: *mut u32,
+    rg_out: *mut u32,
+    out_out: *mut u32,
+) -> i32 {
+    use nv_rs_core::nvkms::state::{Crc32BitField, decode_crc32_notifier};
+    if words.is_null() {
+        return -22;
+    }
+    let raw = unsafe { core::slice::from_raw_parts(words, 336) };
+    // Exact stock 580.178.04 clc37dcrcnotif.h layout:
+    //   STATUS_0 (word 0): DONE=0:0, COMPOSITOR/RG/PRIMARY_OUTPUT_OVERFLOW=5:3, COUNT=27:16
+    //   CRC_ENTRY0: COMPOSITOR=word 11 (0x0B), RG=word 12 (0x0C), PRIMARY_OUTPUT=word 13 (0x0D)
+    //   CRC_ENTRY1 starts at word 21 (0x15), stride = 10 words; 32 entries = 331 words <= 336.
+    let count_f = Crc32BitField {
+        word_offset: 0,
+        base_bit: 16,
+        extent_bit: 27,
+    };
+    let overflow_f = Crc32BitField {
+        word_offset: 0,
+        base_bit: 3,
+        extent_bit: 5,
+    };
+    let comp_f = Crc32BitField {
+        word_offset: 11,
+        base_bit: 0,
+        extent_bit: 31,
+    };
+    let rg_f = Crc32BitField {
+        word_offset: 12,
+        base_bit: 0,
+        extent_bit: 31,
+    };
+    let out_f = Crc32BitField {
+        word_offset: 13,
+        base_bit: 0,
+        extent_bit: 31,
+    };
+    let raw_count = (raw[0] >> 16) & 0xfff;
+    let entry_index: usize = if raw_count == 0 {
+        0
+    } else {
+        (raw_count - 1).min(31) as usize
+    };
+    match decode_crc32_notifier(
+        raw,
+        10,
+        32,
+        entry_index,
+        count_f,
+        overflow_f,
+        comp_f,
+        rg_f,
+        out_f,
+    ) {
+        Ok((_, Some(snap))) => {
+            if !comp_out.is_null() {
+                unsafe { *comp_out = snap.compositor_crc32 };
+            }
+            if !rg_out.is_null() {
+                unsafe { *rg_out = snap.raster_generator_crc32 };
+            }
+            if !out_out.is_null() {
+                unsafe { *out_out = snap.output_crc32 };
+            }
+            0
+        }
+        Ok((_, None)) => -11,
         Err(e) => e,
     }
 }
