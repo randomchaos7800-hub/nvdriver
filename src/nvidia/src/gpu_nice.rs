@@ -831,6 +831,9 @@ pub struct GpuNiceTable {
     next_pid_seq: u64,
     drain_cursor: usize,
     drain_remaining: usize,
+    drain_next_cursor: Option<usize>,
+    drain_timed_out_gpus: [u32; crate::rmapi::client::MAX_GPUS],
+    drain_timed_out_count: usize,
 }
 
 impl Default for GpuNiceTable {
@@ -872,11 +875,18 @@ impl GpuNiceTable {
             next_pid_seq: 1,
             drain_cursor: 0,
             drain_remaining: 0,
+            drain_next_cursor: None,
+            drain_timed_out_gpus: [0u32; crate::rmapi::client::MAX_GPUS],
+            drain_timed_out_count: 0,
         }
     }
 
     pub const fn drain_cursor(&self) -> usize {
         self.drain_cursor
+    }
+
+    pub const fn drain_in_progress(&self) -> bool {
+        self.drain_remaining != 0 && self.drain_remaining <= MAX_TRACKED_TSGS
     }
 
     pub const fn drain_remaining(&self) -> usize {
@@ -887,14 +897,56 @@ impl GpuNiceTable {
         }
     }
 
+    pub const fn drain_next_cursor(&self) -> Option<usize> {
+        self.drain_next_cursor
+    }
+
+    pub fn copy_drain_timed_out_gpus(
+        &self,
+        out: &mut [u32; crate::rmapi::client::MAX_GPUS],
+    ) -> usize {
+        let count = self
+            .drain_timed_out_count
+            .min(crate::rmapi::client::MAX_GPUS);
+        let mut i = 0usize;
+        while i < count {
+            out[i] = core::hint::black_box(self.drain_timed_out_gpus[i]);
+            i += 1;
+        }
+        count
+    }
+
     pub fn set_drain_cursor(&mut self, cursor: usize) {
         self.drain_cursor = cursor % MAX_TRACKED_TSGS;
         self.drain_remaining = 0;
+        self.drain_next_cursor = None;
+        self.drain_timed_out_count = 0;
     }
 
     pub fn set_drain_continuation(&mut self, cursor: usize, remaining: usize) {
         self.drain_cursor = cursor % MAX_TRACKED_TSGS;
         self.drain_remaining = remaining.min(MAX_TRACKED_TSGS);
+        self.drain_next_cursor = None;
+        self.drain_timed_out_count = 0;
+    }
+
+    pub fn set_drain_continuation_with_timeouts(
+        &mut self,
+        cursor: usize,
+        remaining: usize,
+        next_cursor: Option<usize>,
+        timed_out_gpus: &[u32],
+    ) {
+        self.drain_cursor = cursor % MAX_TRACKED_TSGS;
+        self.drain_remaining = remaining.min(MAX_TRACKED_TSGS);
+        self.drain_next_cursor = next_cursor.map(|c| c % MAX_TRACKED_TSGS);
+        let count = timed_out_gpus.len().min(crate::rmapi::client::MAX_GPUS);
+        let mut i = 0usize;
+        while i < count {
+            self.drain_timed_out_gpus[i] = core::hint::black_box(timed_out_gpus[i]);
+            i += 1;
+        }
+        self.drain_timed_out_count = count;
     }
 
     fn alloc_pid_seq(&mut self) -> u64 {
@@ -6302,6 +6354,111 @@ mod tests {
         // The UnchangedFailed slot (idx 1) remains pending for the next 250ms tick.
         assert!(tbl.has_pending_sync_in_window(0, MAX_TRACKED_TSGS, |_| true));
         assert!(!tbl.has_pending_sync_in_window(0, MAX_TRACKED_TSGS, |gid| gid != 1));
+    }
+
+    #[test]
+    fn batched_drain_preserves_timed_out_gpu_filter_and_restart_cursor() {
+        let mut tbl = GpuNiceTable::new();
+        // Register 10 TSGs: first 7 on GPU 2, 8th on GPU 1 (times out), 9th on GPU 1
+        // (must be skipped in next batch!), 10th on GPU 2 (must still drain in next batch).
+        let gpus = [2u32, 2, 2, 2, 2, 2, 2, 1, 1, 2];
+        for (i, &gid) in gpus.iter().enumerate() {
+            let _ = tbl
+                .register_tsg(
+                    9400 + i as u32,
+                    u64::from(9400 + i as u32),
+                    1000,
+                    b"cuda_worker",
+                    false,
+                    10,
+                    gid,
+                    0xc1d0_9400 + i as u32,
+                    0x200 + i as u32,
+                    0x20,
+                    1,
+                )
+                .unwrap();
+        }
+        let mut popped_handles = [0u32; 12];
+        let mut popped_count = 0usize;
+        let mut batches = 0usize;
+        loop {
+            let mut cursor = tbl.drain_cursor();
+            let mut remaining = tbl.drain_remaining();
+            let mut timed_out_gpus = [0u32; crate::rmapi::client::MAX_GPUS];
+            let (mut timed_out_count, mut next_cursor) = if tbl.drain_in_progress() {
+                (
+                    tbl.copy_drain_timed_out_gpus(&mut timed_out_gpus),
+                    tbl.drain_next_cursor(),
+                )
+            } else {
+                (0usize, None)
+            };
+            let mut drained = 0usize;
+            while drained < 8 {
+                let Some((slot, action)) =
+                    tbl.pop_next_sync_circular(&mut cursor, &mut remaining, |gid| {
+                        !timed_out_gpus[..timed_out_count].contains(&gid)
+                    })
+                else {
+                    break;
+                };
+                drained += 1;
+                popped_handles[popped_count] = action.handle;
+                popped_count += 1;
+                if action.gpu_id == 1 {
+                    tbl.finish_tsg_sync_result(
+                        &action,
+                        SchedSyncOutcome::PartialUnknown,
+                        PreemptSyncOutcome::Rejected,
+                        true,
+                    );
+                    if next_cursor.is_none() {
+                        next_cursor = Some((slot + 1) % MAX_TRACKED_TSGS);
+                    }
+                    if timed_out_count < timed_out_gpus.len()
+                        && !timed_out_gpus[..timed_out_count].contains(&action.gpu_id)
+                    {
+                        timed_out_gpus[timed_out_count] = action.gpu_id;
+                        timed_out_count += 1;
+                    }
+                } else {
+                    tbl.finish_tsg_sync_result(
+                        &action,
+                        SchedSyncOutcome::Applied,
+                        PreemptSyncOutcome::Applied,
+                        true,
+                    );
+                }
+            }
+            batches += 1;
+            let more = drained >= 8
+                && remaining > 0
+                && tbl.has_pending_sync_in_window(cursor, remaining, |gid| {
+                    !timed_out_gpus[..timed_out_count].contains(&gid)
+                });
+            if more {
+                tbl.set_drain_continuation_with_timeouts(
+                    cursor,
+                    remaining,
+                    next_cursor,
+                    &timed_out_gpus[..timed_out_count],
+                );
+            } else {
+                tbl.set_drain_cursor(next_cursor.unwrap_or(0));
+                break;
+            }
+        }
+        assert_eq!(batches, 2);
+        // Batch 1 pops 0x200..=0x207 (8th times out on GPU 1); batch 2 skips 0x208 (GPU 1)
+        // and pops only 0x209 (GPU 2).
+        assert_eq!(popped_count, 9);
+        assert!(!popped_handles[..popped_count].contains(&0x208));
+        assert!(popped_handles[..popped_count].contains(&0x209));
+        // Restart cursor points past the timed-out slot (slot 7 -> 8) and continuation is cleared.
+        assert_eq!(tbl.drain_cursor(), 8);
+        assert!(!tbl.drain_in_progress());
+        assert_eq!(tbl.drain_next_cursor(), None);
     }
 
     #[test]

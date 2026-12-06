@@ -269,6 +269,13 @@ pub trait Engine {
         false
     }
 
+    /// Whether `CMD_PERF_BOOST` should route to `gp107_cuda_boost` for this GPU.
+    /// Defaults to `uses_gp107_ramfc(gpu)` for offline/mock engines; live engines
+    /// restrict it to architectures whose PMU clock boost path is supported.
+    fn supports_gp107_cuda_boost(&self, gpu: u32) -> bool {
+        self.uses_gp107_ramfc(gpu)
+    }
+
     /// Route a CUDA boost acquire, clear or subdevice destruction to the live GP107 PMU.
     fn gp107_cuda_boost(
         &mut self,
@@ -971,6 +978,10 @@ pub struct Channel {
     /// True once `schedule` (or `schedule_joined`) has executed the enable/disable-ref step for
     /// this channel in the current scheduled lifetime (cleared on RC recovery or channel stop).
     pub enable_staged: bool,
+    /// True when `set_gp107_compute_preemption` disabled this channel and could not restore it
+    /// (unverified MAIN write or failed `engine.enable`), so a retry of the control or a
+    /// subsequent `schedule` must re-enable it without touching channels that were already disabled.
+    pub preemption_restore_pending: bool,
     /// Physical channel +0x3b0 (allocation flags bit 6): skips schedule-at-allocation
     /// and skips the `_nv028267rm` teardown ops on channel stop.
     pub flag_3b0: bool,
@@ -2053,6 +2064,7 @@ impl<A: RmAlloc> Table<A> {
             enabled: false,
             on_runlist: false,
             enable_staged: false,
+            preemption_restore_pending: false,
             flag_3b0,
             rm_group,
             retire_pending: false,
@@ -3060,6 +3072,7 @@ impl<A: RmAlloc> Table<A> {
         let mut was_enabled = [0u64; 2];
         let mut was_on_runlist = [0u64; 2];
         let mut was_enable_staged = [0u64; 2];
+        let mut was_preemption_restore_pending = [0u64; 2];
         let mut did_dec_disable = [0u64; 2];
         let set_bit = |bits: &mut [u64; 2], idx: usize| {
             if idx < MAX_GROUP_CHANNELS {
@@ -3085,6 +3098,9 @@ impl<A: RmAlloc> Table<A> {
             }
             if channel.enable_staged {
                 set_bit(&mut was_enable_staged, touched);
+            }
+            if channel.preemption_restore_pending {
+                set_bit(&mut was_preemption_restore_pending, touched);
             }
             let need_bind = !(group_was_pending && channel.bound && channel.on_runlist);
             let need_enable = !skip_enable && !(group_was_pending && channel.enable_staged);
@@ -3117,6 +3133,7 @@ impl<A: RmAlloc> Table<A> {
                         break;
                     }
                     channel.enabled = true;
+                    channel.preemption_restore_pending = false;
                 }
                 channel.enable_staged = true;
             }
@@ -3134,6 +3151,7 @@ impl<A: RmAlloc> Table<A> {
                 &was_enabled,
                 &was_on_runlist,
                 &was_enable_staged,
+                &was_preemption_restore_pending,
                 &did_dec_disable,
             );
             return err;
@@ -3159,6 +3177,7 @@ impl<A: RmAlloc> Table<A> {
                 &was_enabled,
                 &was_on_runlist,
                 &was_enable_staged,
+                &was_preemption_restore_pending,
                 &did_dec_disable,
             );
         } else if let Some(group) = self.group_mut(client, handle) {
@@ -3180,6 +3199,7 @@ impl<A: RmAlloc> Table<A> {
         was_enabled: &[u64; 2],
         was_on_runlist: &[u64; 2],
         was_enable_staged: &[u64; 2],
+        was_preemption_restore_pending: &[u64; 2],
         did_dec_disable: &[u64; 2],
     ) {
         let get_bit = |bits: &[u64; 2], idx: usize| -> bool {
@@ -3202,6 +3222,7 @@ impl<A: RmAlloc> Table<A> {
                 channel.disables = channel.disables.saturating_add(1);
             }
             channel.enable_staged = get_bit(was_enable_staged, m);
+            channel.preemption_restore_pending = get_bit(was_preemption_restore_pending, m);
             if !get_bit(was_bound, m) && channel.bound {
                 let _ = engine.unbind(channel.gpu, channel.id);
                 channel.bound = false;
@@ -3298,27 +3319,34 @@ impl<A: RmAlloc> Table<A> {
                     ) != status::OK;
             }
             let mode_applied = result == status::OK;
-            for channel in self
-                .channels
-                .live_mut()
-                .flatten()
-                .filter(|ch| {
-                    !ch.retire_pending
-                        && ch.client == client
-                        && ch.group == group.handle
-                        && ch.enabled
-                })
-                .take(disabled)
-            {
+            let mut disabled_left = disabled;
+            for channel in self.channels.live_mut().flatten().filter(|ch| {
+                !ch.retire_pending && ch.client == client && ch.group == group.handle
+            }) {
+                let was_disabled_here = if channel.enabled && disabled_left > 0 {
+                    disabled_left -= 1;
+                    true
+                } else {
+                    false
+                };
+                if !was_disabled_here && !channel.preemption_restore_pending {
+                    continue;
+                }
                 if mode_unverified {
                     channel.enabled = false;
                     channel.enable_staged = false;
+                    channel.preemption_restore_pending = true;
                     continue;
                 }
                 let restore = engine.enable(gpu, channel.id);
-                if restore != status::OK {
+                if restore == status::OK {
+                    channel.enabled = true;
+                    channel.enable_staged = true;
+                    channel.preemption_restore_pending = false;
+                } else {
                     channel.enabled = false;
                     channel.enable_staged = false;
+                    channel.preemption_restore_pending = true;
                     restore_failed = true;
                     if result == status::OK {
                         result = restore;
@@ -3331,13 +3359,32 @@ impl<A: RmAlloc> Table<A> {
             mode_unverified = false;
             true
         };
+        let any_restore_pending = self.channels.live().flatten().any(|ch| {
+            !ch.retire_pending
+                && ch.client == client
+                && ch.group == group.handle
+                && ch.preemption_restore_pending
+        });
+        let now_restore_pending = any_restore_pending || restore_failed || mode_unverified;
+        let all_members_bound = self.channels.live().flatten().all(|ch| {
+            ch.retire_pending
+                || ch.client != client
+                || ch.group != group.handle
+                || (ch.bound && ch.on_runlist)
+        });
         if let Some(group) = self.group_mut(client, group.handle) {
             if mode_applied {
                 group.compute_preemption = mode;
             }
+            let cleared_restore =
+                group.compute_preemption_restore_pending && !now_restore_pending;
             group.compute_preemption_unverified = mode_unverified;
-            group.compute_preemption_restore_pending |= restore_failed || mode_unverified;
-            group.schedule_pending |= group.compute_preemption_restore_pending;
+            group.compute_preemption_restore_pending = now_restore_pending;
+            if now_restore_pending {
+                group.schedule_pending = true;
+            } else if cleared_restore && group.in_use && all_members_bound {
+                group.schedule_pending = false;
+            }
         }
         result
     }
@@ -3747,6 +3794,7 @@ impl<A: RmAlloc> Table<A> {
                     ch.enabled = false;
                     ch.on_runlist = false;
                     ch.enable_staged = false;
+                    ch.preemption_restore_pending = false;
                     ch.disables = ch.disables.saturating_add(1);
                     let _ = engine.disable(gpu, chid);
                 }
@@ -4268,6 +4316,7 @@ impl<A: RmAlloc> Table<A> {
             if let Some(channel) = self.channels[index].as_mut() {
                 channel.enabled = false;
                 channel.enable_staged = false;
+                channel.preemption_restore_pending = false;
             }
             if let Some(group_id) = group_id {
                 let _ = engine.preempt_group(gpu, group_id, true, None);
@@ -4574,6 +4623,17 @@ impl<A: RmAlloc> Table<A> {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Marks a channel disabled after hardware disable outside `stop_channel`
+    /// (for example UVM channel stop on a retained copy channel) so sibling
+    /// `stop_channel` or preemption-mode retries do not re-enable it.
+    pub fn mark_channel_disabled(&mut self, client: u32, channel: u32) {
+        if let Some(channel) = self.channel_mut(client, channel) {
+            channel.enabled = false;
+            channel.enable_staged = false;
+            channel.preemption_restore_pending = false;
         }
     }
 
@@ -4920,6 +4980,7 @@ mod unit_tests {
                 enabled: false,
                 on_runlist: false,
                 enable_staged: false,
+                preemption_restore_pending: false,
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
@@ -5250,6 +5311,7 @@ mod unit_tests {
             enabled: false,
             on_runlist: false,
             enable_staged: false,
+            preemption_restore_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -5373,7 +5435,8 @@ mod unit_tests {
         );
         assert!(engine.preemption_ops.is_empty());
 
-        // Verify the recorded mode before scheduling can enable members again.
+        // Retrying the control verifies MAIN and directly restores previously
+        // runnable members without requiring a separate SCHEDULE call.
         put(&mut params, 12, 0);
         assert_eq!(
             table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
@@ -5381,14 +5444,11 @@ mod unit_tests {
         );
         assert_eq!(
             engine.preemption_ops,
-            [Preempt(1), Write(1, ComputePreemptMode::Wfi)]
+            [Preempt(1), Write(1, ComputePreemptMode::Wfi), Enable(2), Enable(3)]
         );
-        engine.preemption_ops.clear();
-        assert_eq!(
-            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
-            status::OK
-        );
-        assert_eq!(engine.preemption_ops, [Enable(2), Enable(3)]);
+        assert!(table.channel(client, channel).unwrap().enabled);
+        assert!(table.channel(client, second_channel).unwrap().enabled);
+        assert!(!table.group(client, group).unwrap().schedule_pending);
         engine.preemption_ops.clear();
 
         put(&mut params, 12, 2);
@@ -5417,21 +5477,61 @@ mod unit_tests {
         assert!(table.channel(client, second_channel).unwrap().enabled);
         assert!(table.group(client, group).unwrap().schedule_pending);
 
+        // Retry after enable recovers: member 2 (left disabled by previous failed
+        // restore) and member 3 are both re-enabled directly by the control retry.
         engine.fail_enable = None;
         engine.preemption_ops.clear();
         assert_eq!(
-            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 1]),
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
             status::OK
         );
-        assert!(engine.preemption_ops.is_empty());
-        assert!(table.group(client, group).unwrap().schedule_pending);
         assert_eq!(
-            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+            engine.preemption_ops,
+            [
+                Disable(3),
+                Preempt(1),
+                Write(1, ComputePreemptMode::Cta),
+                Enable(2),
+                Enable(3)
+            ]
+        );
+        assert!(table.channel(client, channel).unwrap().enabled);
+        assert!(table.channel(client, second_channel).unwrap().enabled);
+        assert!(!table.group(client, group).unwrap().schedule_pending);
+
+        // A member already disabled before the mode change must stay disabled across retries.
+        table.mark_channel_disabled(client, second_channel);
+        engine.preemption_ops.clear();
+        engine.fail_enable = Some(2);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::INVALID_STATE
+        );
+        engine.fail_enable = None;
+        engine.preemption_ops.clear();
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
             status::OK
         );
-        assert_eq!(engine.preemption_ops, [Enable(2)]);
+        assert_eq!(
+            engine.preemption_ops,
+            [Preempt(1), Write(1, ComputePreemptMode::Cta), Enable(2)]
+        );
         assert!(table.channel(client, channel).unwrap().enabled);
-        assert!(!table.group(client, group).unwrap().schedule_pending);
+        assert!(!table.channel(client, second_channel).unwrap().enabled);
+
+        // A channel marked disabled (e.g. UVM stop_retained_channel) is not re-enabled
+        // when a sibling channel in the same TSG is stopped.
+        engine.preemption_mode = None;
+        let enables_before = engine.enables;
+        let ch_idx = table
+            .channels
+            .iter()
+            .position(|slot| slot.is_some_and(|ch| ch.client == client && ch.handle == channel))
+            .unwrap();
+        table.stop_channel(&mut engine, None, ch_idx);
+        assert_eq!(engine.enables, enables_before);
+        assert!(!table.channel(client, second_channel).unwrap().enabled);
     }
 
     #[test]
@@ -5687,6 +5787,7 @@ mod unit_tests {
             enabled: false,
             on_runlist: false,
             enable_staged: false,
+            preemption_restore_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -5917,6 +6018,7 @@ mod unit_tests {
                 enabled: true,
                 on_runlist: true,
                 enable_staged: true,
+                preemption_restore_pending: false,
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
@@ -6162,6 +6264,7 @@ mod unit_tests {
             enabled: true,
             on_runlist: true,
             enable_staged: true,
+            preemption_restore_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -6237,6 +6340,7 @@ mod unit_tests {
             enabled: true,
             on_runlist: true,
             enable_staged: true,
+            preemption_restore_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -6569,6 +6673,7 @@ mod unit_tests {
             enabled: true,
             on_runlist: true,
             enable_staged: true,
+            preemption_restore_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -6609,6 +6714,7 @@ mod unit_tests {
             enabled: true,
             on_runlist: true,
             enable_staged: true,
+            preemption_restore_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,

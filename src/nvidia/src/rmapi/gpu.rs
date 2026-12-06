@@ -2844,6 +2844,11 @@ impl GpuFacts {
     /// State of the class database, when its inputs are known. After the sweep the display
     /// fuse decides which records are left; without a read of it the list is unavailable.
     pub fn class_stage(&self) -> Option<Stage> {
+        self.class_stage_with_ce3(true)
+    }
+    /// Like `class_stage`, allowing callers with a live `Engine` to gate Quadro P2000
+    /// Mobile's CE3 class on whether engine 12 actually resolves a runlist.
+    pub fn class_stage_with_ce3(&self, p2000_ce3: bool) -> Option<Stage> {
         if !self.swept {
             return Some(Stage::Constructed);
         }
@@ -2852,8 +2857,13 @@ impl GpuFacts {
             .or_else(|| self.is_gv11b().then_some(DisplayFuse { jtag: 0, fuse: 1 }))?;
         Some(match self.ce {
             CeState::Loaded(mapping) if self.is_quadro_p2000_mobile() => {
-                // Keep the class database consistent with the four reported logical CEs.
-                Stage::Loaded(fuse, mapping.stubbed() & !0x0f)
+                // Keep the class database consistent with the reported logical CEs.
+                let stubbed = if p2000_ce3 {
+                    mapping.stubbed() & !0x0f
+                } else {
+                    (mapping.stubbed() & !0x07) | 0x08
+                };
+                Stage::Loaded(fuse, stubbed)
             }
             CeState::Loaded(mapping) => kernel_ce::stage(fuse, &mapping),
             // With the mapping unknown the class list is taken as unaffected, which holds
@@ -6266,10 +6276,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Err(status) => return status,
         };
         // The class database of the GPU says which engines still own the class.
+        let p2000_ce3 = !self.engine.present(device.gpu_id)
+            || self.engine.engine_runlist(device.gpu_id, 12).is_some();
         let Some((arch, stage)) = self
             .gpus
             .facts_mut(device.gpu_id)
-            .and_then(|facts| facts.class_stage().map(|s| (facts.arch(), s)))
+            .and_then(|facts| facts.class_stage_with_ce3(p2000_ce3).map(|s| (facts.arch(), s)))
         else {
             return status::NOT_SUPPORTED;
         };
@@ -7000,7 +7012,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             .classes
             .find(object.client, object.handle)
             .filter(|entry| {
-                entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id)
+                entry.kind == Kind::Subdevice && self.engine.supports_gp107_cuda_boost(entry.gpu_id)
             })
         {
             let _ = self.engine.gp107_cuda_boost(
@@ -7802,7 +7814,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_PERF_BOOST
-                if entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id) =>
+                if entry.kind == Kind::Subdevice
+                    && self.engine.supports_gp107_cuda_boost(entry.gpu_id) =>
             {
                 if params.len() != 8 {
                     return status::INVALID_PARAM_STRUCT;
@@ -8164,11 +8177,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_CE_ALL_CAPS
                 if gpu.swept && gpu.is_quadro_p2000_mobile() && gpu.ce != CeState::NotLoaded =>
             {
+                let p2000_ce3 = !self.engine.present(entry.gpu_id)
+                    || self.engine.engine_runlist(entry.gpu_id, 12).is_some();
                 clear(params);
-                // NVIDIA reports two shared graphics CEs and two bidirectional async CEs.
+                // NVIDIA reports two shared graphics CEs and up to two bidirectional async CEs.
                 put(params, 0, 0x03e3_03e3);
-                put(params, 4, 0x03e0_03e0);
-                put(params, 0x80, 0x0f);
+                put(params, 4, if p2000_ce3 { 0x03e0_03e0 } else { 0x0000_03e0 });
+                put(params, 0x80, if p2000_ce3 { 0x0f } else { 0x07 });
                 status::OK
             }
             CMD_CE_ALL_CAPS => match gpu.ce {
@@ -8450,39 +8465,49 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 params[0x3d8] = 0;
                 status::OK
             }
-            CMD_CLASS_LIST => match gpu.class_stage() {
-                Some(stage) => class_list_for_arch(gpu.arch(), stage, params),
-                // The sweep ran but the display fuse was never read from the GPU.
-                None => status::NOT_SUPPORTED,
-            },
-            0x80_0201 => match gpu.class_stage() {
-                Some(stage) => {
-                    let arch = gpu.arch();
-                    let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
-                    if list_ptr == 0 {
-                        let mut count = 0u32;
-                        let mut prev = 0u32;
-                        for (cls, _) in class_db::records_for_arch(arch, stage) {
-                            if cls != prev {
-                                count += 1;
-                                prev = cls;
+            CMD_CLASS_LIST => {
+                let p2000_ce3 = !gpu.is_quadro_p2000_mobile()
+                    || !self.engine.present(entry.gpu_id)
+                    || self.engine.engine_runlist(entry.gpu_id, 12).is_some();
+                match gpu.class_stage_with_ce3(p2000_ce3) {
+                    Some(stage) => class_list_for_arch(gpu.arch(), stage, params),
+                    // The sweep ran but the display fuse was never read from the GPU.
+                    None => status::NOT_SUPPORTED,
+                }
+            }
+            0x80_0201 => {
+                let p2000_ce3 = !gpu.is_quadro_p2000_mobile()
+                    || !self.engine.present(entry.gpu_id)
+                    || self.engine.engine_runlist(entry.gpu_id, 12).is_some();
+                match gpu.class_stage_with_ce3(p2000_ce3) {
+                    Some(stage) => {
+                        let arch = gpu.arch();
+                        let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
+                        if list_ptr == 0 {
+                            let mut count = 0u32;
+                            let mut prev = 0u32;
+                            for (cls, _) in class_db::records_for_arch(arch, stage) {
+                                if cls != prev {
+                                    count += 1;
+                                    prev = cls;
+                                }
                             }
-                        }
-                        put(params, 0, count);
-                        status::OK
-                    } else {
-                        let cap = get(params, 0);
-                        match class_db::class_list_for_arch(arch, stage, cap, self.nested) {
-                            Ok(count) => {
-                                put(params, 0, count);
-                                status::OK
+                            put(params, 0, count);
+                            status::OK
+                        } else {
+                            let cap = get(params, 0);
+                            match class_db::class_list_for_arch(arch, stage, cap, self.nested) {
+                                Ok(count) => {
+                                    put(params, 0, count);
+                                    status::OK
+                                }
+                                Err(st) => st,
                             }
-                            Err(st) => st,
                         }
                     }
+                    None => status::NOT_SUPPORTED,
                 }
-                None => status::NOT_SUPPORTED,
-            },
+            }
             0x80_1713 => {
                 if params.len() < 2 {
                     return status::INVALID_PARAM_STRUCT;
@@ -8571,7 +8596,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return status::INVALID_DEVICE;
                 }
                 if p2000_mobile {
-                    return kernel_ce::quadro_p2000_mobile_engines(params);
+                    let p2000_ce3 = !self.engine.present(entry.gpu_id)
+                        || self.engine.engine_runlist(entry.gpu_id, 12).is_some();
+                    return kernel_ce::quadro_p2000_mobile_engines_with_ce3(params, p2000_ce3);
                 }
                 if gtx_1080_ti {
                     return kernel_ce::gtx_1080_ti_engines(params);

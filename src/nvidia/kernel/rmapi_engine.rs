@@ -592,6 +592,7 @@ pub struct LiveEngine {
     pub arch_mode: EngineArchMode,
     pub bar1_identity_base: u64,
     pascal_userd_bar1: Option<PascalUserdBar1>,
+    pascal_copy_runlists: Option<[Option<u8>; 9]>,
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
@@ -681,6 +682,7 @@ impl LiveEngine {
             arch_mode: EngineArchMode::VoltaGv100,
             bar1_identity_base: 0,
             pascal_userd_bar1: None,
+            pascal_copy_runlists: None,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
             vram_floor: 0x7_e000_0000,
@@ -3174,6 +3176,7 @@ impl LiveEngine {
             return Err(-16);
         }
         let mut drained = true;
+        self.pascal_copy_runlists = None;
         self.unmap_scrub_ce_bar1();
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = false;
@@ -4212,6 +4215,16 @@ impl LiveEngine {
         };
         self.gr_ctx_count = 2;
         self.gp107_graphics = graphics.copied();
+        self.pascal_copy_runlists = if matches!(
+            self.arch_mode,
+            EngineArchMode::Pascal(
+                ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107
+            )
+        ) {
+            self.read_pascal_copy_runlists()
+        } else {
+            None
+        };
         if let Some(saved) = graphics {
             self.gr_ctx_vram = saved.template;
             if let Some(bytes) = golden_image {
@@ -4818,6 +4831,25 @@ fn write_pramin_word_verified(
     verified && restored
 }
 
+impl LiveEngine {
+    fn read_pascal_copy_runlists(&self) -> Option<[Option<u8>; 9]> {
+        if self.pci.is_null() {
+            return None;
+        }
+        let words = (0..64).map(|index| {
+            let offset = mmu_v1::NV_PTOP_DEVICE_INFO_BASE + index * 4;
+            let mut word = 0;
+            // Preserve BAR0 read failures instead of treating them as empty PTOP slots.
+            if unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut word) } == 0 {
+                word
+            } else {
+                u32::MAX
+            }
+        });
+        legacy_fifo::pascal_copy_runlists(words)
+    }
+}
+
 impl Engine for LiveEngine {
     fn present(&self, gpu: u32) -> bool {
         self.active && self.gpu_id == gpu
@@ -4850,17 +4882,15 @@ impl Engine for LiveEngine {
                     EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107)
                 ) =>
             {
-                let words = (0..64).map(|index| {
-                    let offset = mmu_v1::NV_PTOP_DEVICE_INFO_BASE + index * 4;
-                    let mut word = 0;
-                    // Preserve BAR0 read failures instead of treating them as empty PTOP slots.
-                    if unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut word) } == 0 {
-                        word
-                    } else {
-                        u32::MAX
+                let table = match self.pascal_copy_runlists {
+                    Some(cached) => cached,
+                    None => {
+                        let parsed = self.read_pascal_copy_runlists()?;
+                        self.pascal_copy_runlists = Some(parsed);
+                        parsed
                     }
-                });
-                legacy_fifo::pascal_copy_runlists(words)?[(engine - 9) as usize].map(u32::from)
+                };
+                table[(engine - 9) as usize].map(u32::from)
             }
             1 | 9 | 10 => Some(0),
             11..=17 => Some(engine - 5),
@@ -4878,6 +4908,10 @@ impl Engine for LiveEngine {
 
     fn uses_gp107_ramfc(&self, _gpu: u32) -> bool {
         matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107))
+    }
+
+    fn supports_gp107_cuda_boost(&self, _gpu: u32) -> bool {
+        matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp102 | ChipId::Gp107))
     }
 
     fn gp107_cuda_boost(
@@ -6719,6 +6753,11 @@ impl Engine for LiveEnginePool {
 
     fn uses_gp107_ramfc(&self, gpu: u32) -> bool {
         self.by_gpu(gpu).is_some_and(|engine| engine.uses_gp107_ramfc(gpu))
+    }
+
+    fn supports_gp107_cuda_boost(&self, gpu: u32) -> bool {
+        self.by_gpu(gpu)
+            .is_some_and(|engine| engine.supports_gp107_cuda_boost(gpu))
     }
 
     fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> Result<bool, NvStatus> {
