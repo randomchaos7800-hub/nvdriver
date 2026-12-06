@@ -55,13 +55,20 @@ Boost only runs while CUDA work is running. An idle card sits at its idle clock.
    ```sh
    MODPROBE_ARGS="driver_version=580.178.04 gp10x_fan_pmu=1 gp10x_mclk_p0=3 gp10x_boost3=1" ./install.sh
    ```
-   On Linux 7.3, the DRM part of the build fails until upstream [#541](https://github.com/nvdriver/nvdriver/pull/541) lands. If it does, build the compute driver alone with `make modules CONFIG_DRM=`.
+   `install.sh` extracts the Pascal firmware (`gp107-acr.fw`, `gp107-pmu.fw`) from your local 580.178.04 userspace on its own; there is no separate firmware step.
    If the installer's UVM bridge check fails on your kernel, `BUILD_BRIDGES=0` is how the test bench was first set up.
 4. Check that it's alive: `dmesg | grep nvidia_rs`, then `nvidia-smi`, then a small CUDA program. The test bench runs CUDA programs through `tools/rmapi_namespace_launcher.py` (see the main README); that's the tested path. Clocks, power, fan and temperature are in hwmon (`sensors`, or `/sys/class/hwmon/*/` with name `nvdriver`).
 
 `./uninstall.sh` removes it again.
 
-## Recent fixes (2026-12-04)
+## Recent fixes (2026-12-06)
+
+- **Up to date with upstream master** (56 commits, including #644's DMA batching and #566's shared-pin fix). Same numbers on our bench and gdevenyi's board.
+- **Killing CUDA programs no longer wedges the card.** 25 rounds of force-killing running PyTorch jobs on our bench, 10 on gdevenyi's: no hung processes, and the next program starts.
+- **Managed memory no longer hangs** when the CPU touches it while the GPU has it mapped (legacy Pascal has no replayable faults).
+- **Many CUDA contexts at once no longer stall** (16 to 32 starting together).
+
+## Earlier fixes (2026-12-04)
 
 - **CUDA starts in about 0.3 s instead of 8.5 s.** This adapts dcr000's GP100 interrupt fix (#488).
 - **The first unload after boot no longer locks the card.** This combines forkymcforkface's WPR fix (#549) with a fix to our own clock-state check.
@@ -71,8 +78,8 @@ Boost only runs while CUDA work is running. An idle card sits at its idle clock.
 
 ## Known limits
 
-- **Tested on the GTX 1080 Ti only** (two boards). Other Pascal cards need their own testing.
-- **Killing a CUDA program in the middle of a long kernel** (tens of milliseconds or more) leaves the next CUDA program unable to start until a reboot. Short kernels recover cleanly. The cause is in the shared teardown path and is being worked on.
+- **Tested on the GTX 1080 Ti** (two boards). One tester has run CUDA on a GTX 1080 (GP104) at boot clocks; other Pascal cards need their own testing.
+- **Idle power is higher than stock:** about 25 W at idle, where NVIDIA's driver drops to about 10 W. The card doesn't drop to its lowest power state yet.
 - **Multi-GPU silicon validation pending.** Boost 3.0 telemetry/VID caches, fault injection, and per-BDF overrides are now isolated per GPU and unit-tested with two simulated adapters; live two-card silicon testing starts when the second GTX 1080 Ti arrives.
 - **CUDA 12.x userspace.** The card runs NVIDIA's 580 userspace; CUDA 13 dropped Pascal as a build target.
 
