@@ -45,7 +45,7 @@ Boost only runs while CUDA work is running. An idle card sits at its idle clock.
    git clone https://github.com/randomchaos7800-hub/nvdriver.git
    cd nvdriver && git checkout gp102-1080ti
    ```
-3. Install with the options you want. A safe first run is the fan dry run, at the default clocks:
+3. Install with the options you want. If `nvidia_rs` is already loaded from a previous run, stop any GPU applications and unload it (or run `./uninstall.sh`) before rerunning `./install.sh`. A safe first run is the fan dry run, at the default clocks:
    ```sh
    MODPROBE_ARGS="driver_version=580.178.04 gp10x_fan_pmu=2" ./install.sh
    ```
