@@ -1891,11 +1891,11 @@ fn apply_xp_pcie_gen_override<R: nv_rs_core::gpu::registers::RegisterIo>(
     auto_max: bool,
     slot: XpLinkSlot,
 ) -> Result<(), i32> {
+    restore_xp_pcie_link(pci, io, device_max, slot)?;
     let req_gen = effective_force_pcie_gen(pci);
     if req_gen == nv_rs_core::gpu::pcie_bif::PCIE_GEN_NO_TOUCH {
         return Ok(());
     }
-    restore_xp_pcie_link(pci, io, device_max, slot)?;
     let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
     let mut recovery = None;
     let result = nv_rs_core::gpu::pcie_bif::apply_xp_pcie_gen_override_with_upstream(
@@ -1942,17 +1942,21 @@ fn finish_xp_apply_failure(
 }
 
 // Removal has drained operations; a new registration never inherits these baselines.
+// Returns `true` if a pending XP link recovery record was still unrecovered when retired.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_retire_link_recovery(generation: u64) {
+pub unsafe extern "C" fn nv_rs_retire_link_recovery(generation: u64) -> bool {
     let flags = PascalFlushOwnerStore::lock();
     let slots = unsafe { &mut *RETAINED_XP_LINKS.0.get() };
+    let mut had_pending = false;
     for slot in slots.iter_mut() {
         if slot.0 == generation {
+            had_pending |= slot.1.is_some();
             *slot = (0, None);
         }
     }
     clear_retained_gddr5x_baseline(generation);
     PascalFlushOwnerStore::unlock(flags);
+    had_pending
 }
 
 #[inline(never)]
@@ -1997,6 +2001,47 @@ fn restore_xp_pcie_after_unlock(lease: &GpuLease, slot: XpLinkSlot) -> Result<()
         nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
         slot,
     )
+}
+
+/// Retries pending XP PCIe link restoration for `generation` before unbind/removal.
+/// Returns `0` when no recovery is pending, `1` when pending recovery was restored,
+/// or a negative errno if restoration failed (leaving the recovery record intact).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_retry_link_recovery(
+    storage: *mut crate::gpu::KernelGpu,
+    generation: u64,
+) -> i32 {
+    if generation == 0 {
+        return 0;
+    }
+    let slot = {
+        let flags = PascalFlushOwnerStore::lock();
+        let slots = unsafe { &*RETAINED_XP_LINKS.0.get() };
+        let found = slots.iter().enumerate().find_map(|(index, entry)| {
+            (entry.0 == generation && entry.1.is_some()).then_some(XpLinkSlot {
+                index,
+                generation,
+            })
+        });
+        PascalFlushOwnerStore::unlock(flags);
+        found
+    };
+    let Some(slot) = slot else {
+        return 0;
+    };
+    let Some(pci) = (unsafe { crate::gpu::pci_ptr_for_storage(storage) }) else {
+        return -22;
+    };
+    let mut io = crate::gpu::DirectPciRegIo(pci);
+    match restore_xp_pcie_link(
+        pci,
+        &mut io,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+        slot,
+    ) {
+        Ok(()) => 1,
+        Err(err) => err,
+    }
 }
 
 #[cfg(test)]
@@ -2121,7 +2166,10 @@ mod xp_recovery_tests {
         save_xp_link(slot, None);
         drop(XpLinkReservation(slot));
         let flags = PascalFlushOwnerStore::lock();
-        assert_eq!(unsafe { (*RETAINED_XP_LINKS.0.get())[slot.index].0 }, 0);
+        assert_ne!(
+            unsafe { (*RETAINED_XP_LINKS.0.get())[slot.index].0 },
+            slot.generation
+        );
         PascalFlushOwnerStore::unlock(flags);
     }
 }
@@ -2991,6 +3039,11 @@ fn try_gp107_signed_runtime_with_pcie(
         if profile.id != nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107 {
             let post = guard.read(nv_rs_core::gpu::legacy_hal::pre_gsp_boot::NV_PTOP_SCRATCH0)?;
             if !nv_rs_core::gpu::legacy_hal::pre_gsp_boot::is_pascal_devinit_completed(post) {
+                if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+                    && matches!(lease.device(), Ok(0x1bb3 | 0x1b81))
+                {
+                    return Ok(false);
+                }
                 unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_UNPOSTED, post) };
                 return Err(-6);
             }
@@ -3122,6 +3175,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     {
         crate::gp102_devinit::post_if_cold(&mut guard)?;
     }
+    #[cfg(nv_rs_edu_guest)]
+    let posted_vram = None;
+    #[cfg(not(nv_rs_edu_guest))]
+    let posted_vram = if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
+        crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &legacy_fw)?
+    } else {
+        None
+    };
     if profile.id.is_pascal() && profile.id != nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107 {
         let post = guard.read(pre_gsp_boot::NV_PTOP_SCRATCH0)?;
         if !pre_gsp_boot::is_pascal_devinit_completed(post) {
@@ -3140,14 +3201,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell1
     } else {
         nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
-    };
-    #[cfg(nv_rs_edu_guest)]
-    let posted_vram = None;
-    #[cfg(not(nv_rs_edu_guest))]
-    let posted_vram = if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
-        crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &legacy_fw)?
-    } else {
-        None
     };
     let probed_vram_bytes = posted_vram.or_else(|| {
         nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok())

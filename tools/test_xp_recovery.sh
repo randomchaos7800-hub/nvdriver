@@ -50,11 +50,16 @@ fn no_touch_blocks_replay_before_any_register_access() {
         saved_upstream_tls: Some(1), saved_registers: Some([0; 3]) }));
     REQUEST.store(PCIE_GEN_NO_TOUCH, core::sync::atomic::Ordering::Relaxed);
     let pci = core::ptr::null_mut();
-    assert_eq!(apply_xp_pcie_gen_override(pci, &mut ForbiddenIo, PcieSpeed::Gen3, true, slot), Ok(()));
+    assert_eq!(apply_xp_pcie_gen_override(pci, &mut ForbiddenIo, PcieSpeed::Gen3, true, slot), Err(-16));
     assert_eq!(restore_xp_pcie_link(pci, &mut ForbiddenIo, PcieSpeed::Gen3, slot), Err(-16));
     assert!(saved_xp_link(slot).is_some());
+    // Without pending recovery, no-touch succeeds with zero register access.
+    let clean_slot = xp_link_slot(9011).unwrap();
+    assert_eq!(apply_xp_pcie_gen_override(pci, &mut ForbiddenIo, PcieSpeed::Gen3, true, clean_slot), Ok(()));
+    drop(XpLinkReservation(clean_slot));
     REQUEST.store(0, core::sync::atomic::Ordering::Relaxed);
-    unsafe { nv_rs_retire_link_recovery(9010); }
+    assert!(unsafe { nv_rs_retire_link_recovery(9010) });
+    assert!(!unsafe { nv_rs_retire_link_recovery(9010) });
 }
 '''
 core = Path('src/nvidia/src/gpu/pcie_bif.rs').read_text()

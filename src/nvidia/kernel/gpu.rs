@@ -1568,7 +1568,15 @@ pub(crate) unsafe fn with_pci_registers<T>(
     op(&mut DirectPciRegIo(pci))
 }
 
-pub(crate) struct DirectPciRegIo(*mut c_void);
+pub(crate) struct DirectPciRegIo(pub(crate) *mut c_void);
+
+pub(crate) unsafe fn pci_ptr_for_storage(storage: *mut KernelGpu) -> Option<*mut c_void> {
+    if unsafe { valid(storage) } {
+        Some(unsafe { (*storage).pci.as_ptr() })
+    } else {
+        None
+    }
+}
 
 impl nv_rs_core::gpu::registers::RegisterIo for DirectPciRegIo {
     fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
