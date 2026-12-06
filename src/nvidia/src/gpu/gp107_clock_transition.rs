@@ -244,8 +244,10 @@ pub fn boost_operating_point(
     Ok(OperatingPoint { clocks, rail })
 }
 
-/// Restore FLL clocks and logic-rail voltage independently so a failed clock
-/// restore never skips voltage restoration. Returns the first error seen.
+/// Restore FLL clocks before logic-rail voltage. If a dirty FLL restore fails,
+/// skip voltage restoration so the logic rail is never lowered while clocks may
+/// still be boosted. If clocks are already clean (voltage-only dirty), restore
+/// voltage directly.
 pub fn restore_clock_and_voltage<C, F, V>(
     ctx: &mut C,
     clock_changed: &mut bool,
@@ -257,32 +259,15 @@ where
     F: FnOnce(&mut C) -> Result<(), NvStatus>,
     V: FnOnce(&mut C) -> Result<(), NvStatus>,
 {
-    let clock_err = if *clock_changed {
-        match restore_clocks(ctx) {
-            Ok(()) => {
-                *clock_changed = false;
-                None
-            }
-            Err(err) => Some(err),
-        }
-    } else {
-        None
-    };
-    let voltage_err = if *voltage_changed {
-        match restore_voltage(ctx) {
-            Ok(()) => {
-                *voltage_changed = false;
-                None
-            }
-            Err(err) => Some(err),
-        }
-    } else {
-        None
-    };
-    match clock_err.or(voltage_err) {
-        Some(err) => Err(err),
-        None => Ok(()),
+    if *clock_changed {
+        restore_clocks(ctx)?;
+        *clock_changed = false;
     }
+    if *voltage_changed {
+        restore_voltage(ctx)?;
+        *voltage_changed = false;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -445,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_attempts_voltage_even_when_fll_restore_fails() {
+    fn restore_skips_voltage_when_fll_restore_fails_and_restores_when_clocks_clean() {
         let mut log = std::vec::Vec::new();
         let mut clock_changed = true;
         let mut voltage_changed = true;
@@ -464,8 +449,29 @@ mod tests {
             },
         );
         assert_eq!(result, Err(fll_err));
-        assert_eq!(log, std::vec!["fll", "volt"]);
+        assert_eq!(log, std::vec!["fll"]);
         assert!(clock_changed);
+        assert!(voltage_changed);
+
+        // Voltage-only dirty path still restores voltage without invoking FLL restore.
+        log.clear();
+        clock_changed = false;
+        let ok = restore_clock_and_voltage(
+            &mut log,
+            &mut clock_changed,
+            &mut voltage_changed,
+            |log| {
+                log.push("fll");
+                Ok(())
+            },
+            |log| {
+                log.push("volt");
+                Ok(())
+            },
+        );
+        assert_eq!(ok, Ok(()));
+        assert_eq!(log, std::vec!["volt"]);
+        assert!(!clock_changed);
         assert!(!voltage_changed);
     }
 
@@ -490,7 +496,7 @@ mod tests {
             },
         );
         assert_eq!(result, Err(fll_err));
-        assert_eq!(log, std::vec!["fll", "volt"]);
+        assert_eq!(log, std::vec!["fll"]);
         assert!(clock_changed);
         assert!(voltage_changed);
 
