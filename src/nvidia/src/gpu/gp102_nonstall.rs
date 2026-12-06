@@ -236,6 +236,26 @@ fn routing_bits_of_slots(routing: &Routing, slots: u32) -> u32 {
     m
 }
 
+/// Re-enables `owned_stall` in `PMC_INTR_EN_SET_STALL` only when `PMC_INTR_STALL` has
+/// no pending bit in `owned_stall` (and is not `u32::MAX`). Immediately after the enable
+/// write, calls `disabled_after_write`; if the storm guard tripped or service stopped
+/// concurrently, clears `owned_stall` again so the trip/stop stays in effect.
+pub fn rearm_stall_hw(
+    io: &mut impl Bar0,
+    owned_stall: u32,
+    disabled_after_write: impl FnOnce() -> bool,
+) -> bool {
+    let pending = io.rd(PMC_INTR_STALL);
+    if pending == u32::MAX || pending & owned_stall != 0 {
+        return false;
+    }
+    io.wr(PMC_INTR_EN_SET_STALL, owned_stall);
+    if disabled_after_write() {
+        io.wr(PMC_INTR_EN_CLEAR_STALL, owned_stall);
+    }
+    true
+}
+
 pub fn rate_tick(start: u64, count: u32, now: u64, window_ns: u64, limit: u32) -> (u64, u32, bool) {
     if count == 0 || now < start || now - start >= window_ns {
         return (now, 1, false);

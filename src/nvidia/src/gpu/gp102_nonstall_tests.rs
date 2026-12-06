@@ -231,3 +231,33 @@ fn packing() {
     );
     assert_eq!(pack_seen(0b1011, 70_000), 0xffff_000b);
 }
+
+#[test]
+fn rearm_stall_clears_enable_if_tripped_concurrently_and_skips_when_pending() {
+    let mask = 1 << 12;
+
+    // Pending stall bit keeps source masked and returns false.
+    let mut m = Mock::default();
+    m.set(PMC_INTR_STALL, mask);
+    assert!(!rearm_stall_hw(&mut m, mask, || false));
+    assert!(m.writes.is_empty());
+
+    // Lost GPU (u32::MAX) also returns false with no writes.
+    let mut m = Mock::default();
+    m.set(PMC_INTR_STALL, u32::MAX);
+    assert!(!rearm_stall_hw(&mut m, mask, || false));
+    assert!(m.writes.is_empty());
+
+    // Clean stall re-enables without clearing when not tripped.
+    let mut m = Mock::default();
+    assert!(rearm_stall_hw(&mut m, mask, || false));
+    assert_eq!(m.writes, [(PMC_INTR_EN_SET_STALL, mask)]);
+
+    // Concurrent storm trip or stop immediately clears the stall enable after setting it.
+    let mut m = Mock::default();
+    assert!(rearm_stall_hw(&mut m, mask, || true));
+    assert_eq!(
+        m.writes,
+        [(PMC_INTR_EN_SET_STALL, mask), (PMC_INTR_EN_CLEAR_STALL, mask)]
+    );
+}
