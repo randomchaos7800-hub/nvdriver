@@ -28,6 +28,7 @@ struct nv_rs_rmapi_gpu_desc {
     u32 boot0;
     u8 dma_bits;
     int (*read32)(void *cookie, u64 offset, u32 *value);
+    int (*write32)(void *cookie, u64 offset, u32 value);
     void (*release)(void *cookie);
     void *cookie;
 };

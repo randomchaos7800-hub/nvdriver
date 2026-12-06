@@ -9050,9 +9050,16 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
     use crate::mmu::l2_flush;
     use nv_rs_abi::NvStatus;
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum OsEvent {
+        Flush(u32, u32),
+        Free(OsToken),
+    }
+
     struct RecordingOs {
         next_token: u64,
         flushes: std::vec::Vec<(u32, u32)>,
+        events: std::vec::Vec<OsEvent>,
         op_status: NvStatus,
     }
     impl OsMemory for RecordingOs {
@@ -9068,7 +9075,9 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
             self.next_token += 1;
             Ok(self.next_token)
         }
-        fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
+        fn free_pages(&mut self, _: u32, token: OsToken, _: u64, _: bool, _: u32) {
+            self.events.push(OsEvent::Free(token));
+        }
         fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
             Ok(())
         }
@@ -9112,9 +9121,12 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
         }
         fn flush_gpu_cache(&mut self, gpu: u32) {
             self.flushes.push((gpu, l2_flush::OP_EVICT_SYSMEM));
+            self.events
+                .push(OsEvent::Flush(gpu, l2_flush::OP_EVICT_SYSMEM));
         }
         fn flush_gpu_cache_op(&mut self, gpu: u32, op_mask: u32) -> NvStatus {
             self.flushes.push((gpu, op_mask));
+            self.events.push(OsEvent::Flush(gpu, op_mask));
             self.op_status
         }
         fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
@@ -9129,6 +9141,7 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
     let mut os = RecordingOs {
         next_token: 0x100,
         flushes: std::vec::Vec::new(),
+        events: std::vec::Vec::new(),
         op_status: status::OK,
     };
     let mut writes = UserWrites::default();
@@ -9158,8 +9171,9 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
         control_node: true,
     };
     let mut flush_p = std::vec![0u8; 4024];
-    // APERTURE_SYSTEM_MEMORY (1) | WRITE_BACK_YES (1<<3) | INVALIDATE_YES (1<<4) | FULL_CACHE (1<<5)
-    let evict_flags: u32 = 1 | (1 << 3) | (1 << 4) | (1 << 5);
+    // 580.178.04 ABI flags 0x1d: APERTURE_SYSTEM_MEMORY (1) | WRITE_BACK (bit 2) |
+    // INVALIDATE (bit 3) | FULL_CACHE (bit 4).
+    let evict_flags: u32 = 0x1d;
     flush_p[4016..4020].copy_from_slice(&evict_flags.to_le_bytes());
     let mut top = ctrl_req;
     assert_eq!(
@@ -9186,10 +9200,11 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
     );
     assert_eq!(word(&top, 28), status::GPU_IS_LOST.0);
 
-    // 3. Invalid aperture returns INVALID_ARGUMENT without invoking hardware flush.
+    // 3. Invalid aperture (3 | FULL_CACHE bit 4 = 0x13) returns INVALID_ARGUMENT without invoking hardware flush.
     os.flushes.clear();
+    os.events.clear();
     os.op_status = status::OK;
-    flush_p[4016..4020].copy_from_slice(&(7u32 | (1 << 5)).to_le_bytes());
+    flush_p[4016..4020].copy_from_slice(&0x13u32.to_le_bytes());
     let mut top = ctrl_req;
     assert_eq!(
         node.execute_with(&mut os, &ctrl_call, &mut top, &mut flush_p, &mut writes),
@@ -9229,7 +9244,9 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
     alloc_sys(&mut node, &mut os, 0x3002, false);
     alloc_sys(&mut node, &mut os, 0x3003, true);
 
-    // Explicit RM_FREE of uncached 0x3002 -> no L2 flush; cacheable 0x3001 -> 1 L2 flush.
+    // Explicit RM_FREE of uncached 0x3002 (token 0x102) -> Free only;
+    // cacheable 0x3001 (token 0x101) -> Flush strictly before Free.
+    os.events.clear();
     let free_call = Call {
         caller: user,
         escape: escape::RM_FREE,
@@ -9248,13 +9265,16 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
         assert_eq!(os.flushes.len(), expect_flushes);
     }
 
-    // Process teardown (close_with) with 0x3003 still live -> flushes L2 before freeing.
+    // Process teardown (close_with) with 0x3003 (token 0x103) still live -> flushes L2 before freeing.
     assert_eq!(node.close_with(&mut os, user.owner), 1);
     assert_eq!(
-        os.flushes,
+        os.events,
         std::vec![
-            (0xb300, l2_flush::OP_EVICT_SYSMEM),
-            (0xb300, l2_flush::OP_EVICT_SYSMEM),
+            OsEvent::Free(0x102),
+            OsEvent::Flush(0xb300, l2_flush::OP_EVICT_SYSMEM),
+            OsEvent::Free(0x101),
+            OsEvent::Flush(0xb300, l2_flush::OP_EVICT_SYSMEM),
+            OsEvent::Free(0x103),
         ]
     );
 }

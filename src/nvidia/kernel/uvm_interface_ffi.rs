@@ -1643,8 +1643,6 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                 }
             }
         }
-        *num_written_out = to_write;
-        *num_remaining_out = total_ptes.saturating_sub(to_write);
         drop(_guard);
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(gpu_id) = evict_gpu {
@@ -1653,9 +1651,21 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                 fn nv_rs_rmapi_node_unlock();
             }
             nv_rs_rmapi_node_lock();
-            let _ = crate::rmapi_node::flush_gpu_l2_sysmem(gpu_id);
+            let flush_st = crate::rmapi_node::flush_gpu_l2_sysmem(gpu_id);
             nv_rs_rmapi_node_unlock();
+            if flush_st != NvStatus::OK {
+                let mut i = 0u64;
+                while i < to_write {
+                    core::ptr::write_volatile(pte_buf.add(i as usize), 0);
+                    i += 1;
+                }
+                *num_written_out = 0;
+                *num_remaining_out = total_ptes;
+                return flush_st.0;
+            }
         }
+        *num_written_out = to_write;
+        *num_remaining_out = total_ptes.saturating_sub(to_write);
         NvStatus::OK.0
     }
 }

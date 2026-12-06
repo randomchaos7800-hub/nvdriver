@@ -831,6 +831,16 @@ fn valid(file: *mut UvmFile) -> bool {
     !file.is_null() && (file as usize).is_multiple_of(mem::align_of::<UvmFile>())
 }
 
+unsafe fn evict_tree_l2_sysmem(tree: &mut PageTree) -> NvStatus {
+    let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+    if st == status::OK {
+        tree.cached_sysmem.clear_evict_pending();
+    } else {
+        tree.cached_sysmem.mark_evict_pending();
+    }
+    st
+}
+
 /// Per-ioctl output shared with the C logging adapter. Stage is a static C string.
 #[repr(C)]
 #[derive(Default)]
@@ -914,8 +924,12 @@ impl Backend for KernelUvmBackend {
             let needs_l2_evict = tree.cached_sysmem.needs_evict();
             let gpu_id = tree.gpu_id;
             unsafe { rmapi_node::flush_gpu_tlb(gpu_id, tree.root_phys) };
-            if needs_l2_evict {
-                let _ = unsafe { rmapi_node::flush_gpu_l2_sysmem(gpu_id) };
+            if needs_l2_evict && unsafe { evict_tree_l2_sysmem(tree) } != status::OK {
+                // Keep the tree retained (like a failed UNSET) when L2 sysmem eviction fails
+                // so dirty GPU L2 lines cannot overwrite freed host pages.
+                tree.token = 0;
+                tree.hold = TreeHold::Kept;
+                return Ok(());
             }
             tree.destroy();
         }
@@ -1199,8 +1213,13 @@ impl Backend for KernelUvmBackend {
             return Ok(failure.status);
         }
         unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-        if cached {
-            let _ = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+        if cached || tree.cached_sysmem.evict_pending() {
+            let flush_st = unsafe { evict_tree_l2_sysmem(tree) };
+            if flush_st != status::OK {
+                tree.unmap_range(base, length);
+                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                return Ok(flush_st);
+            }
         }
         Ok(status::OK)
     }
@@ -1214,8 +1233,8 @@ impl Backend for KernelUvmBackend {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             let had_cached_sysmem = tree.unmap_range(base, length);
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-            if had_cached_sysmem {
-                let _ = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+            if had_cached_sysmem || tree.cached_sysmem.evict_pending() {
+                let _ = unsafe { evict_tree_l2_sysmem(tree) };
             }
         }
         Ok(())
@@ -1322,9 +1341,9 @@ impl Backend for KernelUvmBackend {
             for i in 0..(size / PAGE_4K) {
                 had_cached_sysmem |= tree.unmap_page_4k(va + i * PAGE_4K);
             }
-            if had_cached_sysmem {
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-                let _ = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            if had_cached_sysmem || tree.cached_sysmem.evict_pending() {
+                let _ = unsafe { evict_tree_l2_sysmem(tree) };
             }
         }
         Ok(())
@@ -1414,8 +1433,18 @@ impl Backend for KernelUvmBackend {
             }
         }
         unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-        if cached {
-            let _ = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+        if cached || tree.cached_sysmem.evict_pending() {
+            let flush_st = unsafe { evict_tree_l2_sysmem(tree) };
+            if flush_st != status::OK {
+                for slot in table.pages.iter() {
+                    if slot.pool == pool_idx as u32 {
+                        let va = base + u64::from(slot.index) * PAGE_4K;
+                        tree.unmap_page_4k(va);
+                    }
+                }
+                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                return Ok(flush_st);
+            }
         }
         Ok(status::OK)
     }
@@ -1435,8 +1464,8 @@ impl Backend for KernelUvmBackend {
                     had_cached_sysmem |= tree.unmap_page_4k(base + i * PAGE_4K);
                 }
                 unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-                if had_cached_sysmem {
-                    let _ = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+                if had_cached_sysmem || tree.cached_sysmem.evict_pending() {
+                    let _ = unsafe { evict_tree_l2_sysmem(tree) };
                 }
             }
         }
@@ -1739,8 +1768,8 @@ impl Backend for KernelUvmBackend {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             let had_cached_sysmem = tree.unmap_range(base, length);
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-            if had_cached_sysmem {
-                let _ = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+            if had_cached_sysmem || tree.cached_sysmem.evict_pending() {
+                let _ = unsafe { evict_tree_l2_sysmem(tree) };
             }
         }
         Ok(())
@@ -2311,10 +2340,11 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
         for tree in trees.iter_mut() {
             if tree.active {
-                if tree.cached_sysmem.needs_evict() {
-                    let _ = rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id);
+                if !tree.cached_sysmem.needs_evict()
+                    || evict_tree_l2_sysmem(tree) == status::OK
+                {
+                    tree.destroy();
                 }
-                tree.destroy();
             } else {
                 for page in tree.pages.iter() {
                     free_children(page.children);

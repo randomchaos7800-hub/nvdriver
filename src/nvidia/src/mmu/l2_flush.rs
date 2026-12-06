@@ -37,8 +37,6 @@ const FLUSH_PARAMS_MIN_LEN: usize = 4020;
 const APERTURE_VIDEO_MEMORY: u32 = 0;
 const APERTURE_SYSTEM_MEMORY: u32 = 1;
 const APERTURE_PEER_MEMORY: u32 = 2;
-const APERTURE_DIRTY_MEMORY: u32 = 3;
-const APERTURE_COMPTAG_MEMORY: u32 = 4;
 
 const STATUS_INVALID_ARGUMENT: NvStatus = NvStatus(0x1f);
 
@@ -113,13 +111,19 @@ pub fn decode_fb_flush_gpu_cache(params: &[u8]) -> Result<u32, NvStatus> {
         params[FLUSH_PARAMS_FLAGS_OFF + 2],
         params[FLUSH_PARAMS_FLAGS_OFF + 3],
     ]);
-    let aperture = flags & 0x7;
-    let write_back = ((flags >> 3) & 1) != 0;
-    let invalidate = ((flags >> 4) & 1) != 0;
-    let full_cache = ((flags >> 5) & 1) != 0;
-    let fb_flush = ((flags >> 6) & 1) != 0;
+    // 580.178.04 ctrl2080fb.h NV2080_CTRL_FB_FLUSH_GPU_CACHE_FLAGS_*:
+    //   1:0 APERTURE (0=VIDEO, 1=SYSTEM, 2=PEER)
+    //   2:2 WRITE_BACK
+    //   3:3 INVALIDATE
+    //   4:4 FLUSH_MODE (0=ADDRESS_ARRAY, 1=FULL_CACHE)
+    //   5:5 FB_FLUSH
+    let aperture = flags & 0x3;
+    let write_back = ((flags >> 2) & 1) != 0;
+    let invalidate = ((flags >> 3) & 1) != 0;
+    let full_cache = ((flags >> 4) & 1) != 0;
+    let fb_flush = ((flags >> 5) & 1) != 0;
 
-    if aperture > APERTURE_COMPTAG_MEMORY {
+    if aperture > APERTURE_PEER_MEMORY {
         return Err(STATUS_INVALID_ARGUMENT);
     }
     if !full_cache && addr_count > NV2080_CTRL_FB_FLUSH_GPU_CACHE_MAX_ADDRESSES {
@@ -152,12 +156,6 @@ pub fn decode_fb_flush_gpu_cache(params: &[u8]) -> Result<u32, NvStatus> {
                 op |= OP_FB_FLUSH | OP_L2_PEERMEM_INVALIDATE;
             }
         }
-        APERTURE_DIRTY_MEMORY => {
-            op |= OP_FB_FLUSH | OP_L2_FLUSH_DIRTY;
-        }
-        APERTURE_COMPTAG_MEMORY => {
-            op |= OP_FB_FLUSH | OP_L2_CLEAN_COMPTAGS;
-        }
         _ => return Err(STATUS_INVALID_ARGUMENT),
     }
     Ok(op)
@@ -178,12 +176,16 @@ pub const fn is_cached_sysmem_pte(pte: u64) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CachedSysmemPteCount {
     live: u64,
+    evict_pending: bool,
 }
 
 impl CachedSysmemPteCount {
     #[inline]
     pub const fn new() -> Self {
-        Self { live: 0 }
+        Self {
+            live: 0,
+            evict_pending: false,
+        }
     }
 
     /// Number of currently live cached-sysmem PTEs.
@@ -192,16 +194,35 @@ impl CachedSysmemPteCount {
         self.live
     }
 
+    /// Whether a previous L2 sysmem eviction on this tree failed and still needs retry.
+    #[inline]
+    pub const fn evict_pending(&self) -> bool {
+        self.evict_pending
+    }
+
+    /// Records a failed L2 sysmem eviction so later unmaps or teardown retry it.
+    #[inline]
+    pub fn mark_evict_pending(&mut self) {
+        self.evict_pending = true;
+    }
+
+    /// Clears the pending eviction latch after `flush_gpu_l2_sysmem` succeeds.
+    #[inline]
+    pub fn clear_evict_pending(&mut self) {
+        self.evict_pending = false;
+    }
+
     /// Whether tearing down the page tree still requires an L2 sysmem eviction.
     #[inline]
     pub const fn needs_evict(&self) -> bool {
-        self.live != 0
+        self.live != 0 || self.evict_pending
     }
 
     /// Resets the count when the tree is destroyed.
     #[inline]
     pub fn reset(&mut self) {
         self.live = 0;
+        self.evict_pending = false;
     }
 
     /// Accounts for writing `new_pte` over `old_pte` in one PTE slot (4 KiB leaf or 2 MiB PDE0).
@@ -346,14 +367,16 @@ mod tests {
         // Zeroed params -> no-op OK.
         assert_eq!(decode_fb_flush_gpu_cache(&buf), Ok(0));
 
-        // Sysmem full-cache write-back + invalidate -> OP_EVICT_SYSMEM.
-        let flags = APERTURE_SYSTEM_MEMORY | (1 << 3) | (1 << 4) | (1 << 5);
+        // 580.178.04 ABI value 0x1d: APERTURE=SYSTEM_MEMORY(1) | WRITE_BACK(bit 2) |
+        // INVALIDATE(bit 3) | FULL_CACHE(bit 4) -> OP_EVICT_SYSMEM.
+        let flags: u32 = 0x1d;
         buf[FLUSH_PARAMS_FLAGS_OFF..FLUSH_PARAMS_FLAGS_OFF + 4]
             .copy_from_slice(&flags.to_le_bytes());
         assert_eq!(decode_fb_flush_gpu_cache(&buf), Ok(OP_EVICT_SYSMEM));
 
-        // Peermem invalidate only -> FB_FLUSH + L2_PEERMEM_INVALIDATE.
-        let flags_peer = APERTURE_PEER_MEMORY | (1 << 4) | (1 << 5);
+        // Peermem invalidate + full cache (0x1a: aperture 2 | bit 3 | bit 4) ->
+        // FB_FLUSH + L2_PEERMEM_INVALIDATE.
+        let flags_peer: u32 = 0x1a;
         buf[FLUSH_PARAMS_FLAGS_OFF..FLUSH_PARAMS_FLAGS_OFF + 4]
             .copy_from_slice(&flags_peer.to_le_bytes());
         assert_eq!(
@@ -361,17 +384,17 @@ mod tests {
             Ok(OP_FB_FLUSH | OP_L2_PEERMEM_INVALIDATE)
         );
 
-        // Comptag aperture -> FB_FLUSH + L2_CLEAN_COMPTAGS.
-        let flags_ctag = APERTURE_COMPTAG_MEMORY | (1 << 5);
+        // Video memory write-back + FB_FLUSH (0x34: aperture 0 | bit 2 | bit 4 | bit 5).
+        let flags_vid: u32 = 0x34;
         buf[FLUSH_PARAMS_FLAGS_OFF..FLUSH_PARAMS_FLAGS_OFF + 4]
-            .copy_from_slice(&flags_ctag.to_le_bytes());
+            .copy_from_slice(&flags_vid.to_le_bytes());
         assert_eq!(
             decode_fb_flush_gpu_cache(&buf),
-            Ok(OP_FB_FLUSH | OP_L2_CLEAN_COMPTAGS)
+            Ok(OP_FB_FLUSH | OP_L2_FLUSH_DIRTY)
         );
 
-        // Invalid aperture (5) -> INVALID_ARGUMENT.
-        let flags_bad = 5u32 | (1 << 5);
+        // Invalid aperture 3 (0x13: aperture 3 | FULL_CACHE bit 4) -> INVALID_ARGUMENT.
+        let flags_bad: u32 = 0x13;
         buf[FLUSH_PARAMS_FLAGS_OFF..FLUSH_PARAMS_FLAGS_OFF + 4]
             .copy_from_slice(&flags_bad.to_le_bytes());
         assert_eq!(
@@ -379,15 +402,34 @@ mod tests {
             Err(STATUS_INVALID_ARGUMENT)
         );
 
-        // Address-array mode with count > 500 -> INVALID_ARGUMENT.
+        // Address-array mode (bit 4 == 0) with count > 500 -> INVALID_ARGUMENT.
         buf[FLUSH_PARAMS_FLAGS_OFF..FLUSH_PARAMS_FLAGS_OFF + 4]
-            .copy_from_slice(&(APERTURE_SYSTEM_MEMORY | (1 << 3)).to_le_bytes());
+            .copy_from_slice(&(APERTURE_SYSTEM_MEMORY | (1 << 2)).to_le_bytes());
         buf[FLUSH_PARAMS_ADDR_COUNT_OFF..FLUSH_PARAMS_ADDR_COUNT_OFF + 4]
             .copy_from_slice(&501u32.to_le_bytes());
         assert_eq!(
             decode_fb_flush_gpu_cache(&buf),
             Err(STATUS_INVALID_ARGUMENT)
         );
+    }
+
+    #[test]
+    fn cached_sysmem_count_retains_failed_evict_pending_across_zero_live() {
+        let mut count = CachedSysmemPteCount::new();
+        let cached_sys = make_pte_4k(0x1_2345_6000, false, Protection::ReadWriteAtomic, true);
+        assert!(!count.needs_evict());
+        assert!(!count.record_replace(0, cached_sys));
+        assert!(count.needs_evict());
+        assert!(count.record_clear(cached_sys));
+        assert_eq!(count.live(), 0);
+        // Simulate unmap L2 eviction failure: evict_pending keeps needs_evict() true.
+        count.mark_evict_pending();
+        assert!(count.evict_pending());
+        assert!(count.needs_evict());
+        // Successful retry clears the pending latch.
+        count.clear_evict_pending();
+        assert!(!count.evict_pending());
+        assert!(!count.needs_evict());
     }
 
     #[test]
@@ -708,7 +750,10 @@ mod tests {
         assert_eq!(zero.live(), 0);
 
         // Overflow saturates at u64::MAX (never panics even with overflow-checks).
-        let mut max = CachedSysmemPteCount { live: u64::MAX };
+        let mut max = CachedSysmemPteCount {
+            live: u64::MAX,
+            evict_pending: false,
+        };
         assert!(!max.record_replace(0, cached));
         assert_eq!(max.live(), u64::MAX);
         assert!(max.needs_evict());
