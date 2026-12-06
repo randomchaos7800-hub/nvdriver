@@ -3290,75 +3290,76 @@ impl<A: RmAlloc> Table<A> {
         let mut result = status::OK;
         let mut restore_failed = false;
         let mut mode_unverified = group.compute_preemption_unverified;
-        let mode_applied = if has_main {
-            let mut disabled = 0;
-            if group.in_use {
-                result = engine.runlist_wait(gpu, group.runlist);
-                if result != status::OK {
-                    return result;
-                }
-                for channel in self.members(client, group.handle).filter(|ch| ch.enabled) {
-                    result = engine.disable(gpu, channel.id);
+        let mode_applied =
+            if has_main {
+                let mut disabled = 0;
+                if group.in_use {
+                    result = engine.runlist_wait(gpu, group.runlist);
                     if result != status::OK {
-                        break;
+                        return result;
                     }
-                    disabled += 1;
+                    for channel in self.members(client, group.handle).filter(|ch| ch.enabled) {
+                        result = engine.disable(gpu, channel.id);
+                        if result != status::OK {
+                            break;
+                        }
+                        disabled += 1;
+                    }
+                    if result == status::OK {
+                        result = engine.preempt_group(gpu, group.id, true, None);
+                    }
                 }
                 if result == status::OK {
-                    result = engine.preempt_group(gpu, group.id, true, None);
+                    result = engine.gp107_write_compute_preemption(gpu, group.id, mode);
+                    // The write can reach MAIN before a flush or readback fails.
+                    mode_unverified = result != status::OK
+                        && engine.gp107_write_compute_preemption(
+                            gpu,
+                            group.id,
+                            group.compute_preemption,
+                        ) != status::OK;
                 }
-            }
-            if result == status::OK {
-                result = engine.gp107_write_compute_preemption(gpu, group.id, mode);
-                // The write can reach MAIN before a flush or readback fails.
-                mode_unverified = result != status::OK
-                    && engine.gp107_write_compute_preemption(
-                        gpu,
-                        group.id,
-                        group.compute_preemption,
-                    ) != status::OK;
-            }
-            let mode_applied = result == status::OK;
-            let mut disabled_left = disabled;
-            for channel in self.channels.live_mut().flatten().filter(|ch| {
-                !ch.retire_pending && ch.client == client && ch.group == group.handle
-            }) {
-                let was_disabled_here = if channel.enabled && disabled_left > 0 {
-                    disabled_left -= 1;
-                    true
-                } else {
-                    false
-                };
-                if !was_disabled_here && !channel.preemption_restore_pending {
-                    continue;
-                }
-                if mode_unverified {
-                    channel.enabled = false;
-                    channel.enable_staged = false;
-                    channel.preemption_restore_pending = true;
-                    continue;
-                }
-                let restore = engine.enable(gpu, channel.id);
-                if restore == status::OK {
-                    channel.enabled = true;
-                    channel.enable_staged = true;
-                    channel.preemption_restore_pending = false;
-                } else {
-                    channel.enabled = false;
-                    channel.enable_staged = false;
-                    channel.preemption_restore_pending = true;
-                    restore_failed = true;
-                    if result == status::OK {
-                        result = restore;
+                let mode_applied = result == status::OK;
+                let mut disabled_left = disabled;
+                for channel in self.channels.live_mut().flatten().filter(|ch| {
+                    !ch.retire_pending && ch.client == client && ch.group == group.handle
+                }) {
+                    let was_disabled_here = if channel.enabled && disabled_left > 0 {
+                        disabled_left -= 1;
+                        true
+                    } else {
+                        false
+                    };
+                    if !was_disabled_here && !channel.preemption_restore_pending {
+                        continue;
+                    }
+                    if mode_unverified {
+                        channel.enabled = false;
+                        channel.enable_staged = false;
+                        channel.preemption_restore_pending = true;
+                        continue;
+                    }
+                    let restore = engine.enable(gpu, channel.id);
+                    if restore == status::OK {
+                        channel.enabled = true;
+                        channel.enable_staged = true;
+                        channel.preemption_restore_pending = false;
+                    } else {
+                        channel.enabled = false;
+                        channel.enable_staged = false;
+                        channel.preemption_restore_pending = true;
+                        restore_failed = true;
+                        if result == status::OK {
+                            result = restore;
+                        }
                     }
                 }
-            }
-            mode_applied
-        } else {
-            // Carry the requested mode into this TSG's first private clone.
-            mode_unverified = false;
-            true
-        };
+                mode_applied
+            } else {
+                // Carry the requested mode into this TSG's first private clone.
+                mode_unverified = false;
+                true
+            };
         let any_restore_pending = self.channels.live().flatten().any(|ch| {
             !ch.retire_pending
                 && ch.client == client
@@ -3376,8 +3377,7 @@ impl<A: RmAlloc> Table<A> {
             if mode_applied {
                 group.compute_preemption = mode;
             }
-            let cleared_restore =
-                group.compute_preemption_restore_pending && !now_restore_pending;
+            let cleared_restore = group.compute_preemption_restore_pending && !now_restore_pending;
             group.compute_preemption_unverified = mode_unverified;
             group.compute_preemption_restore_pending = now_restore_pending;
             if now_restore_pending {
@@ -5444,7 +5444,12 @@ mod unit_tests {
         );
         assert_eq!(
             engine.preemption_ops,
-            [Preempt(1), Write(1, ComputePreemptMode::Wfi), Enable(2), Enable(3)]
+            [
+                Preempt(1),
+                Write(1, ComputePreemptMode::Wfi),
+                Enable(2),
+                Enable(3)
+            ]
         );
         assert!(table.channel(client, channel).unwrap().enabled);
         assert!(table.channel(client, second_channel).unwrap().enabled);

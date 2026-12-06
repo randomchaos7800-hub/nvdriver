@@ -1914,8 +1914,7 @@ mod tests {
         assert!(clock_changed && voltage_changed);
 
         // A poisoned transport can run neither readback nor the voltage request.
-        let (outcome, _, n, clock_changed, voltage_changed) =
-            teardown(true, true, Ok(()), Ok(()));
+        let (outcome, _, n, clock_changed, voltage_changed) = teardown(true, true, Ok(()), Ok(()));
         assert_eq!(outcome, TeardownOutcome::TransportPoisoned);
         assert_eq!(n, 0);
         assert!(clock_changed && voltage_changed);

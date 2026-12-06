@@ -1221,7 +1221,7 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_cleanup(storage: *mut KernelGpu) {
 pub(crate) struct DirectPciRegIo(pub(crate) *mut c_void);
 
 pub(crate) unsafe fn pci_ptr_for_storage(storage: *mut KernelGpu) -> Option<*mut c_void> {
-    if unsafe { valid(storage) } {
+    if valid(storage) {
         Some(unsafe { (*storage).pci.as_ptr() })
     } else {
         None

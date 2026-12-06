@@ -579,8 +579,16 @@ impl PcieBifState {
         }
 
         let switch_res: Result<(PcieSpeed, u8), NvStatus> = (|| {
-            write_xp_verified(io, NV_XVE_PRIV_XV_0, saved_xv0 | XVE_PRIV_XV_0_CYA_ASPM_MASK)?;
-            write_xp_verified(io, NV_XP_DL_CYA_1, saved_b8c0 | XP_DL_CYA_1_SPEED_CHANGE_BIT)?;
+            write_xp_verified(
+                io,
+                NV_XVE_PRIV_XV_0,
+                saved_xv0 | XVE_PRIV_XV_0_CYA_ASPM_MASK,
+            )?;
+            write_xp_verified(
+                io,
+                NV_XP_DL_CYA_1,
+                saved_b8c0 | XP_DL_CYA_1_SPEED_CHANGE_BIT,
+            )?;
             let target_cfg = (initial_cfg
                 & !(XP_LINK_CONFIG_MAX_LINK_RATE_MASK | XP_LINK_CONFIG_TARGET_WIDTH_MASK))
                 | rate_bits
@@ -1781,10 +1789,7 @@ mod tests {
 
         // Rejected speed-change write must also abort before issuing XP directive.
         let mut regs = MockXpRegs::gp102_gen1_x16();
-        regs.reject_write = Some((
-            NV_XP_DL_CYA_1,
-            regs.b8c0 | XP_DL_CYA_1_SPEED_CHANGE_BIT,
-        ));
+        regs.reject_write = Some((NV_XP_DL_CYA_1, regs.b8c0 | XP_DL_CYA_1_SPEED_CHANGE_BIT));
         let mut recovery = None;
         let res = apply_xp_pcie_gen_override_with_upstream(
             3,
@@ -1823,7 +1828,8 @@ mod tests {
         let saved = recovery.expect("recovery retained while directive pending");
 
         // Restore while directive still stuck must keep temporary controls set too.
-        let res = restore_xp_pcie_link_with_upstream(saved, PcieSpeed::Gen3, |_| 0, &mut regs, |_| {});
+        let res =
+            restore_xp_pcie_link_with_upstream(saved, PcieSpeed::Gen3, |_| 0, &mut regs, |_| {});
         assert_eq!(res, Err(NvStatus(0x65)));
         assert_eq!(regs.xv0, orig_xv0 | XVE_PRIV_XV_0_CYA_ASPM_MASK);
         assert_eq!(regs.b8c0, orig_b8c0 | XP_DL_CYA_1_SPEED_CHANGE_BIT);
