@@ -1009,6 +1009,9 @@ pub struct ScopeProbe {
 /// interpreted.
 pub fn gp102_strap0_scope(probe: &ScopeProbe) -> Option<u8> {
     let chip = (probe.boot0 >> 20) & 0x1ff;
+    if probe.strap == u32::MAX || (probe.strap >> 20) == 0xbad {
+        return None;
+    }
     let strap = (probe.strap & 0x3c) >> 2;
     if chip != 0x132
         || probe.pci_id != PCI_ID_GTX_1080_TI
@@ -1133,12 +1136,67 @@ pub const MCLK_P8_KHZ: u32 = 405_000;
 pub fn mclk_reads_p8(mux_f0: u32, ref_coeff: u32, ref_sdm: u32) -> bool {
     if [mux_f0, ref_coeff, ref_sdm]
         .iter()
-        .any(|&value| (value >> 20) == 0xbad)
+        .any(|&value| value == u32::MAX || (value >> 20) == 0xbad)
     {
         return false;
     }
     mux_f0 & 3 == 1
         && refmpll_khz(ref_coeff, ref_sdm).is_some_and(|khz| khz <= MCLK_P8_KHZ + MCLK_P8_KHZ / 100)
+}
+
+/// True when a single FBP's training-status word (`0x900974 + fbp * FBP_STRIDE`) is a valid
+/// BAR0 read with all active subpartition training bits clear. Rejects PRI-error words
+/// (`0xbadXXXXX`) and `u32::MAX` before masking.
+pub const fn training_status_ok(st: u32, mask: u32) -> bool {
+    st != u32::MAX && (st >> 20) != 0xbad && (st & mask) == 0
+}
+
+/// True when every FBP reports clean GDDR5X training status for `active_subp0`.
+pub fn training_clean(active_subp0: u8, mut read: impl FnMut(u32) -> Option<u32>) -> bool {
+    let mut fbp = 0usize;
+    while fbp < FBP_COUNT {
+        let mask = training_status_mask(active_subp0, fbp);
+        let reg = 0x0090_0974 + (fbp as u32) * FBP_STRIDE;
+        let Some(st) = read(reg) else {
+            return false;
+        };
+        if !training_status_ok(st, mask) {
+            return false;
+        }
+        fbp += 1;
+    }
+    true
+}
+
+/// Sample GP102 REFMPLL/DRAMPLL telemetry. When `mode == 0` and MCLK was never sampled,
+/// performs no BAR0 reads (preserving default-off boot behavior). Once sampled, continues
+/// reading after `mode` returns to `0` so a P0 -> P8 restore refreshes telemetry instead
+/// of leaving stale P0 frequency published.
+pub fn sample_gp102_mclk_telemetry<R: FnMut(u32) -> u32>(
+    mode: u32,
+    sampled: &mut bool,
+    live_mclk_khz: &mut u32,
+    mut rd: R,
+) {
+    if mode == 0 && !*sampled {
+        return;
+    }
+    *sampled = true;
+    let mux_f0 = rd(0x13_73f0);
+    let ref_coeff = rd(0x13_2024);
+    let ref_sdm = rd(0x13_2034);
+    let dram_coeff = rd(0x13_2004);
+    if [mux_f0, ref_coeff, ref_sdm, dram_coeff]
+        .iter()
+        .any(|&v| v == u32::MAX || (v >> 20) == 0xbad)
+    {
+        *live_mclk_khz = 0;
+        return;
+    }
+    match mclk_khz(mux_f0, ref_coeff, ref_sdm, dram_coeff) {
+        Some(khz) if (200_000..=6_500_000).contains(&khz) => *live_mclk_khz = khz,
+        _ => *live_mclk_khz = 0,
+    }
 }
 
 /// How the teardown last resort for a latched MCLK failure ended.
@@ -1172,44 +1230,32 @@ impl TeardownOutcome {
 
 pub struct TeardownFlags<'a> {
     pub transport_failed: bool,
-    /// DRAM was left at P0 by a failure that predates this teardown.
-    pub retry_mclk: bool,
     pub clock_changed: &'a mut bool,
     pub voltage_changed: &'a mut bool,
 }
 
 /// Last resort at teardown once `mclk_restore_failed` is latched, so the next owner of
-/// the GPU does not inherit a raised rail when that can be shown to be avoidable.
+/// the GPU does not inherit a raised rail when DRAM is already confirmed clean at P8.
 ///
-/// Order, with every step conditional on the one before:
-/// 1. `retry_mclk` (DRAM was left at P0 by an earlier failure): run the P0 -> P8 scripts
-///    once more. A failure stops here.
-/// 2. Read the memory clock back. Anything other than a positive P8 reading stops here.
-/// 3. Only then lower the core clocks and the logic rail to the boot point, clocks first
-///    (`gp107_clock_transition::restore_clock_and_voltage`).
-///
-/// The rail is therefore never lowered while the memory clock may be above P8.
-pub fn teardown_last_resort<Ctx, RestoreMclk, MclkAtP8, RestoreClock, RestoreVoltage>(
+/// A latched teardown never replays the P0 -> P8 scripts (`SEQ3`/`SEQ4`): an earlier
+/// failure may have left DRAM at P5 or mid-phase, states `SEQ3` was never recorded from.
+/// Instead, teardown verifies P8 + clean DRAM training first, and lowers core clocks and
+/// logic voltage only on that positive readback; otherwise it keeps the fail-closed
+/// quarantine with the rail raised.
+pub fn teardown_last_resort<Ctx, MclkAtP8, RestoreClock, RestoreVoltage>(
     ctx: &mut Ctx,
     flags: TeardownFlags<'_>,
-    restore_mclk: RestoreMclk,
     mclk_at_p8: MclkAtP8,
     restore_clock: RestoreClock,
     restore_voltage: RestoreVoltage,
 ) -> TeardownOutcome
 where
-    RestoreMclk: FnOnce(&mut Ctx) -> Result<(), NvStatus>,
     MclkAtP8: FnOnce(&mut Ctx) -> bool,
     RestoreClock: FnOnce(&mut Ctx) -> Result<(), NvStatus>,
     RestoreVoltage: FnOnce(&mut Ctx) -> Result<(), NvStatus>,
 {
     if flags.transport_failed {
         return TeardownOutcome::TransportPoisoned;
-    }
-    if flags.retry_mclk {
-        if let Err(status) = restore_mclk(ctx) {
-            return TeardownOutcome::MclkRestoreFailed(status);
-        }
     }
     if !mclk_at_p8(ctx) {
         return TeardownOutcome::MclkNotAtP8;
@@ -1815,8 +1861,6 @@ mod tests {
     /// Runs the teardown last resort and returns the outcome with the steps it took.
     fn teardown(
         transport_failed: bool,
-        retry_mclk: bool,
-        mclk: Result<(), NvStatus>,
         at_p8: bool,
         core: Result<(), NvStatus>,
         voltage: Result<(), NvStatus>,
@@ -1829,14 +1873,8 @@ mod tests {
             &mut (&mut events, &mut n),
             TeardownFlags {
                 transport_failed,
-                retry_mclk,
                 clock_changed: &mut clock_changed,
                 voltage_changed: &mut voltage_changed,
-            },
-            |(ev, len)| {
-                ev[**len] = "mclk";
-                **len += 1;
-                mclk
             },
             |(ev, len)| {
                 ev[**len] = "readback";
@@ -1860,36 +1898,24 @@ mod tests {
     #[test]
     fn teardown_lowers_the_rail_only_after_a_positive_p8_readback() {
         let (outcome, events, n, clock_changed, voltage_changed) =
-            teardown(false, true, Ok(()), true, Ok(()), Ok(()));
-        assert_eq!(outcome, TeardownOutcome::Restored);
-        assert_eq!(&events[..n], &["mclk", "readback", "core", "voltage"]);
-        assert!(!clock_changed && !voltage_changed);
-
-        // DRAM was never taken to P0: no script, but the readback still decides.
-        let (outcome, events, n, ..) = teardown(false, false, Ok(()), true, Ok(()), Ok(()));
+            teardown(false, true, Ok(()), Ok(()));
         assert_eq!(outcome, TeardownOutcome::Restored);
         assert_eq!(&events[..n], &["readback", "core", "voltage"]);
+        assert!(!clock_changed && !voltage_changed);
     }
 
     #[test]
     fn teardown_leaves_the_rail_raised_when_mclk_is_not_shown_at_p8() {
-        // The scripts fail again: no readback, no core, no voltage.
+        // Without a positive P8 + clean training readback, no script replay and no rail drop.
         let (outcome, events, n, clock_changed, voltage_changed) =
-            teardown(false, true, Err(NvStatus(0x65)), true, Ok(()), Ok(()));
-        assert_eq!(outcome, TeardownOutcome::MclkRestoreFailed(NvStatus(0x65)));
-        assert_eq!(&events[..n], &["mclk"]);
-        assert!(clock_changed && voltage_changed);
-
-        // The scripts report success but the clock does not read back at P8.
-        let (outcome, events, n, clock_changed, voltage_changed) =
-            teardown(false, true, Ok(()), false, Ok(()), Ok(()));
+            teardown(false, false, Ok(()), Ok(()));
         assert_eq!(outcome, TeardownOutcome::MclkNotAtP8);
-        assert_eq!(&events[..n], &["mclk", "readback"]);
+        assert_eq!(&events[..n], &["readback"]);
         assert!(clock_changed && voltage_changed);
 
-        // A poisoned transport can run neither the scripts nor the voltage request.
+        // A poisoned transport can run neither readback nor the voltage request.
         let (outcome, _, n, clock_changed, voltage_changed) =
-            teardown(true, true, Ok(()), true, Ok(()), Ok(()));
+            teardown(true, true, Ok(()), Ok(()));
         assert_eq!(outcome, TeardownOutcome::TransportPoisoned);
         assert_eq!(n, 0);
         assert!(clock_changed && voltage_changed);
@@ -1898,10 +1924,83 @@ mod tests {
     #[test]
     fn teardown_reports_a_core_restore_failure_and_keeps_rail_voltage_raised() {
         let (outcome, events, n, clock_changed, voltage_changed) =
-            teardown(false, false, Ok(()), true, Err(NvStatus(0x40)), Ok(()));
+            teardown(false, true, Err(NvStatus(0x40)), Ok(()));
         assert_eq!(outcome, TeardownOutcome::CoreRestoreFailed(NvStatus(0x40)));
         assert_eq!(&events[..n], &["readback", "core"]);
         assert!(clock_changed && voltage_changed);
+    }
+
+    #[test]
+    fn scope_guard_rejects_pri_error_strap_word() {
+        let mut probe = ScopeProbe {
+            boot0: 0x1320_00a1,
+            pci_id: PCI_ID_GTX_1080_TI,
+            strap: 0xbadf_1100,
+            fbp_count: FBP_COUNT as u32,
+            fuse_subp0: 0x0000_0001,
+        };
+        assert_eq!(gp102_strap0_scope(&probe), None);
+        probe.strap = u32::MAX;
+        assert_eq!(gp102_strap0_scope(&probe), None);
+    }
+
+    #[test]
+    fn training_clean_rejects_pri_error_and_untrained_fbps() {
+        assert!(training_clean(TRACED_ACTIVE_SUBP0, |_| Some(0x10)));
+        // PRI error 0xbadf_1100 has low nibble 0 but must still be rejected.
+        assert!(!training_clean(TRACED_ACTIVE_SUBP0, |reg| {
+            Some(if reg == 0x0090_0974 + 2 * FBP_STRIDE {
+                0xbadf_1100
+            } else {
+                0
+            })
+        }));
+        assert!(!training_clean(TRACED_ACTIVE_SUBP0, |_| Some(u32::MAX)));
+        assert!(!training_clean(TRACED_ACTIVE_SUBP0, |reg| {
+            if reg == 0x0090_0974 + 3 * FBP_STRIDE {
+                None
+            } else {
+                Some(0)
+            }
+        }));
+    }
+
+    #[test]
+    fn mclk_telemetry_refreshes_after_override_disabled() {
+        let mut sampled = false;
+        let mut live_khz = 0u32;
+        let mut reads = 0u32;
+        // Untouched mode 0 does no BAR0 reads.
+        sample_gp102_mclk_telemetry(0, &mut sampled, &mut live_khz, |_| {
+            reads += 1;
+            0
+        });
+        assert_eq!((sampled, live_khz, reads), (false, 0, 0));
+
+        // Opt-in mode 3 samples P0 (5508 MHz).
+        sample_gp102_mclk_telemetry(3, &mut sampled, &mut live_khz, |reg| match reg {
+            0x13_73f0 => 2,
+            0x13_2024 => 0x0005_3201,
+            0x13_2034 => 0x0e5f_1000,
+            0x13_2004 => 0x0001_1401,
+            _ => 0,
+        });
+        assert!(sampled);
+        assert_eq!(live_khz, 5_508_000);
+
+        // Disabling override back to 0 must keep reading so restored P8 (405 MHz) replaces 5508 MHz.
+        sample_gp102_mclk_telemetry(0, &mut sampled, &mut live_khz, |reg| match reg {
+            0x13_73f0 => 1,
+            0x13_2024 => 0x0004_3b01,
+            0x13_2034 => 0x0667_1000,
+            0x13_2004 => 0x0001_1401,
+            _ => 0,
+        });
+        assert_eq!(live_khz, 405_000);
+
+        // Unreadable PLL fails closed to 0 instead of keeping stale value.
+        sample_gp102_mclk_telemetry(0, &mut sampled, &mut live_khz, |_| 0xbadf_1100);
+        assert_eq!(live_khz, 0);
     }
 
     #[test]
