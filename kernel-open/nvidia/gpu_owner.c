@@ -407,11 +407,11 @@ void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
 }
 static unsigned int force_pcie_gen = 0;
 module_param(force_pcie_gen, uint, 0644);
-MODULE_PARM_DESC(force_pcie_gen, "PCIe link-speed override (0=auto max on Pascal / untouched elsewhere, 1=Gen1 2.5GT/s pin (including Volta), 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s, #168)");
+MODULE_PARM_DESC(force_pcie_gen, "PCIe link-speed override (0=auto max on Pascal / untouched elsewhere, 1=Gen1 2.5GT/s pin on pre-GSP XP (including Volta), 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s, #168)");
 u32 nv_rs_force_pcie_gen(void) { return READ_ONCE(force_pcie_gen); }
 static char force_pcie_gen_map[256] = "";
 module_param_string(force_pcie_gen_map, force_pcie_gen_map, sizeof(force_pcie_gen_map), 0644);
-MODULE_PARM_DESC(force_pcie_gen_map, "Optional per-PCI-BDF PCIe link-speed overrides, e.g. '0000:01:00.0=2,02:00.0=1' (0=leave this device untouched, 1=Gen1 pin including Volta; absent entry uses global policy, #168)");
+MODULE_PARM_DESC(force_pcie_gen_map, "Optional per-PCI-BDF PCIe link-speed overrides, e.g. '0000:01:00.0=2,02:00.0=1' (0=block new retraining while allowing cleanup, 1=Gen1 pin on pre-GSP XP including Volta; absent entry uses global policy, #168)");
 size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap)
 {
     size_t n, i;
@@ -954,11 +954,17 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
 static bool nv_rs_gpu_owner_runtime_reclaim_locked(struct nv_rs_gpu_owner *owner)
 {
     struct task_struct *task = READ_ONCE(owner->runtime_task);
+    int exit_err;
 
     if (!task && !smp_load_acquire(&owner->runtime_stopping))
         return true;
     if (!try_wait_for_completion(&owner->runtime_stopped))
         return false;
+    exit_err = READ_ONCE(owner->runtime_exit_error);
+    if (exit_err)
+        dev_warn(nv_rs_pci_device(owner->pci),
+                 "nvidia_rs: deferred runtime worker stopped with teardown error %d; link recovery may remain pending\n",
+                 exit_err);
     if (task) {
         kthread_stop(task);
         put_task_struct(task);

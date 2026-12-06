@@ -379,14 +379,15 @@ pub fn restore_xp_pcie_link_with_upstream<R: RegisterIo>(
     mut delay_us: impl FnMut(u32),
 ) -> Result<XpLinkSwitchOutcome, NvStatus> {
     let bif = PcieBifState::new(device_max.min(PcieSpeed::Gen3));
-    let res = bif.switch_xp_link_speed(io, saved.before, &mut delay_us);
+    let res = bif.switch_xp_link(io, saved.before, Some(saved.before_width), &mut delay_us);
     let mut cleanup = Ok(());
     if let Some([cfg, xv0, b8c0]) = saved.saved_registers {
-        cleanup = wait_xp_idle(io, &mut delay_us)
-            .and_then(|_| write_xp_verified(io, NV_XP_PL_LINK_CONFIG_0, cfg));
-        let dl = write_xp_verified(io, NV_XP_DL_CYA_1, b8c0);
-        let aspm = write_xp_verified(io, NV_XVE_PRIV_XV_0, xv0);
-        cleanup = cleanup.and(dl).and(aspm);
+        cleanup = wait_xp_idle(io, &mut delay_us).and_then(|_| {
+            let cfg_restore = write_xp_verified(io, NV_XP_PL_LINK_CONFIG_0, cfg);
+            let dl = write_xp_verified(io, NV_XP_DL_CYA_1, b8c0);
+            let aspm = write_xp_verified(io, NV_XVE_PRIV_XV_0, xv0);
+            cfg_restore.and(dl).and(aspm)
+        });
     }
     if let Some(prev_tls) = saved.saved_upstream_tls {
         if set_upstream_tls(prev_tls) != 0 {
@@ -549,6 +550,16 @@ impl PcieBifState {
         &self,
         io: &mut impl RegisterIo,
         target: PcieSpeed,
+        delay_us: impl FnMut(u32),
+    ) -> Result<XpLinkSwitchOutcome, NvStatus> {
+        self.switch_xp_link(io, target, None, delay_us)
+    }
+
+    fn switch_xp_link(
+        &self,
+        io: &mut impl RegisterIo,
+        target: PcieSpeed,
+        target_width: Option<u8>,
         mut delay_us: impl FnMut(u32),
     ) -> Result<XpLinkSwitchOutcome, NvStatus> {
         if target > self.max_speed {
@@ -562,8 +573,9 @@ impl PcieBifState {
         }
         let before = PcieSpeed::from_raw(((lcs >> 16) & 0xf) as u8).ok_or(NvStatus(0x40))?;
         let width = ((lcs >> 20) & 0x3f) as u8;
-        let width_bits = xp_width_bits(width).ok_or(NvStatus(0x40))?;
-        if before == target {
+        let requested_width = target_width.unwrap_or(width);
+        let width_bits = xp_width_bits(requested_width).ok_or(NvStatus(0x40))?;
+        if before == target && width == requested_width {
             return Ok(XpLinkSwitchOutcome {
                 before,
                 target,
@@ -641,6 +653,7 @@ impl PcieBifState {
             Ok((observed, final_width))
         })();
 
+        wait_xp_idle(io, &mut delay_us)?;
         let dl_restore = write_xp_verified(io, NV_XP_DL_CYA_1, saved_b8c0);
         let aspm_restore = write_xp_verified(io, NV_XVE_PRIV_XV_0, saved_xv0);
         let rollback = if switch_res.is_err() || dl_restore.is_err() || aspm_restore.is_err() {
@@ -657,7 +670,7 @@ impl PcieBifState {
             after,
             width: final_width,
             before_width: width,
-            changed: after != before,
+            changed: after != before || final_width != width,
             saved_upstream_tls: None,
             saved_registers: None,
         })
@@ -1151,9 +1164,17 @@ mod tests {
                             };
                             let next_gen = self.train_to.unwrap_or(rate_gen);
                             self.lcs = (self.lcs & !(0xf << 16)) | (next_gen << 16);
-                            if let Some(width) = self.train_width {
-                                self.lcs = (self.lcs & !(0x3f << 20)) | (u32::from(width) << 20);
-                            }
+                            let width = self.train_width.unwrap_or({
+                                match (value & XP_LINK_CONFIG_TARGET_WIDTH_MASK) >> 20 {
+                                    0 => 16,
+                                    7 => 1,
+                                    6 => 2,
+                                    5 => 4,
+                                    4 => 8,
+                                    _ => 0,
+                                }
+                            });
+                            self.lcs = (self.lcs & !(0x3f << 20)) | (u32::from(width) << 20);
                         }
                     } else if !self.reject_cfg {
                         self.link_cfg0 = value;
@@ -1532,12 +1553,24 @@ mod tests {
         assert_eq!(saved.before, PcieSpeed::Gen1);
         assert_eq!(saved.saved_upstream_tls, Some(1));
         assert_eq!(saved.saved_registers.unwrap()[0], 0x8008_5800);
+        let controls = (regs.xv0, regs.b8c0);
+        assert_ne!(controls, (0xe000_0015, 0x0064_0003));
+        assert!(restore_xp_pcie_link_with_upstream(
+            saved,
+            PcieSpeed::Gen3,
+            |_| 0,
+            &mut regs,
+            |_| {}
+        )
+        .is_err());
+        assert_eq!((regs.xv0, regs.b8c0), controls);
         regs.stuck_directive = false;
         regs.link_cfg0 &= !XP_LINK_CONFIG_DIRECTIVE_MASK;
         restore_xp_pcie_link_with_upstream(saved, PcieSpeed::Gen3, |_| 0, &mut regs, |_| {})
             .unwrap();
         assert_eq!((regs.lcs >> 16) & 0xf, 1);
         assert_eq!(regs.link_cfg0, 0x8008_5800);
+        assert_eq!((regs.xv0, regs.b8c0), (0xe000_0015, 0x0064_0003));
     }
 
     #[test]
@@ -1869,17 +1902,14 @@ mod tests {
                 ),
                 Err(NvStatus(0x65))
             );
-            assert_eq!(
-                regs.triggers - triggers,
-                usize::from(!already_at_baseline_speed)
-            );
+            assert_eq!(regs.triggers - triggers, 1);
             assert_eq!((regs.lcs >> 16) & 0xf, 1);
             assert_eq!((regs.lcs >> 20) & 0x3f, 8);
             assert_eq!(
                 Some([regs.link_cfg0, regs.xv0, regs.b8c0]),
                 saved.saved_registers
             );
-            regs.lcs = (regs.lcs & !(0x3f << 20)) | (16 << 20);
+            regs.train_width = None;
             assert!(restore_xp_pcie_link_with_upstream(
                 saved,
                 PcieSpeed::Gen3,

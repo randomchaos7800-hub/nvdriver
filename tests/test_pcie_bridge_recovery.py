@@ -110,6 +110,7 @@ static bool stop_completes = true;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define smp_store_release(p, v) (*(p) = (v))
+#define smp_load_acquire(p) (*(p))
 #define dev_warn(...) (++warning_count)
 static int nv_rs_gpu_first_open(int *key) { (void)key; return first_open_error; }
 static void mutex_lock(int *lock) { (void)lock; }
@@ -128,7 +129,7 @@ static int wait_for_completion_timeout(int *completion, int timeout)
 { (void)timeout; return stop_completes && *completion; }
 ''' + "\n".join(function(name) for name in ("runtime_kthread_fn",
             "nv_rs_gpu_owner_runtime_stop_impl", "nv_rs_gpu_owner_runtime_stop",
-            "nv_rs_gpu_owner_runtime_stop_bounded")) + r'''
+            "nv_rs_gpu_owner_runtime_stop_bounded", "nv_rs_gpu_owner_runtime_reclaim_locked")) + r'''
 int main(void) {
     struct nv_rs_gpu_owner owner = { .runtime_parked = true, .runtime_started = true };
     first_open_error = -ETIMEDOUT;
@@ -147,6 +148,15 @@ int main(void) {
     stop_completes = false;
     assert(!nv_rs_gpu_owner_runtime_stop_bounded(&owner, 10));
     assert(warning_count == 2 && owner.runtime_stopping);
+    owner.runtime_exit_error = -EIO;
+    owner.runtime_stopped = 0;
+    assert(!nv_rs_gpu_owner_runtime_reclaim_locked(&owner));
+    assert(warning_count == 2);
+    owner.runtime_stopped = 1;
+    assert(nv_rs_gpu_owner_runtime_reclaim_locked(&owner));
+    assert(warning_count == 3 && !owner.runtime_stopping);
+    assert(nv_rs_gpu_owner_runtime_reclaim_locked(&owner));
+    assert(warning_count == 3);
     return 0;
 }
 ''')

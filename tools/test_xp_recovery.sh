@@ -37,7 +37,7 @@ const NOTE_LEGACY_PCIE_RESTORE: u32 = 1;
 '''
 extra = '''
 #[test]
-fn no_touch_blocks_replay_before_any_register_access() {
+fn no_touch_blocks_new_retraining_but_allows_cleanup() {
     let _guard = xp_recovery_tests::RECOVERY_TEST_LOCK.lock().unwrap();
     struct ForbiddenIo;
     impl nv_rs_core::gpu::registers::RegisterIo for ForbiddenIo {
@@ -52,8 +52,9 @@ fn no_touch_blocks_replay_before_any_register_access() {
     REQUEST.store(PCIE_GEN_NO_TOUCH, core::sync::atomic::Ordering::Relaxed);
     let pci = core::ptr::null_mut();
     assert_eq!(apply_xp_pcie_gen_override(pci, &mut ForbiddenIo, PcieSpeed::Gen3, true, slot), Ok(()));
-    assert_eq!(restore_xp_pcie_link(pci, &mut ForbiddenIo, PcieSpeed::Gen3, slot), Err(-16));
-    assert!(saved_xp_link(slot).is_some());
+    let mut regs = MockXpRegs::gp102_gen1_x16();
+    assert_eq!(restore_xp_pcie_link(pci, &mut regs, PcieSpeed::Gen3, slot), Ok(()));
+    assert!(saved_xp_link(slot).is_none());
     REQUEST.store(0, core::sync::atomic::Ordering::Relaxed);
     unsafe { nv_rs_retire_link_recovery(9010); }
 }
@@ -61,6 +62,19 @@ fn no_touch_blocks_replay_before_any_register_access() {
 core = Path('src/nvidia/src/gpu/pcie_bif.rs').read_text()
 mock = core[core.index('    struct MockXpRegs {'):core.index('    #[test]\n    fn xp_auto_switches_gp102_gen1_to_gen3_and_restores_controls_and_link')]
 extra += r'''
+#[test]
+fn auto_pending_directive_without_baseline_fails_closed() {
+    let _guard = xp_recovery_tests::RECOVERY_TEST_LOCK.lock().unwrap();
+    REQUEST.store(0, core::sync::atomic::Ordering::Relaxed);
+    let mut regs = MockXpRegs::gp102_gen1_x16();
+    regs.link_cfg0 |= XP_LINK_CONFIG_DIRECTIVE_CHANGE_SPEED;
+    let slot = xp_link_slot(9022).unwrap();
+    assert_eq!(apply_xp_pcie_gen_override(core::ptr::null_mut(), &mut regs, PcieSpeed::Gen3, true, slot), Err(-5));
+    assert!(saved_xp_link(slot).is_none());
+    assert_eq!(regs.writes, 0);
+    unsafe { nv_rs_retire_link_recovery(9022); }
+}
+
 #[test]
 fn apply_failure_rolls_back_before_auto_continue_or_explicit_error() {
     let _guard = xp_recovery_tests::RECOVERY_TEST_LOCK.lock().unwrap();

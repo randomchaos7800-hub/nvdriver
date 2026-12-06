@@ -1759,6 +1759,9 @@ fn apply_xp_pcie_gen_override<R: nv_rs_core::gpu::registers::RegisterIo>(
         Ok(None) => Ok(()),
         Err(status) => {
             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_SWITCH, 0x8000_0000 | status.0) };
+            if recovery.is_none() {
+                return Err(status_errno(status));
+            }
             finish_xp_apply_failure(req_gen, auto_max, status_errno(status), || {
                 restore_xp_pcie_link(pci, io, device_max, slot)
             })
@@ -1804,9 +1807,6 @@ fn restore_xp_pcie_link<R: nv_rs_core::gpu::registers::RegisterIo>(
     let Some(saved) = saved_xp_link(slot) else {
         return Ok(());
     };
-    if effective_force_pcie_gen(pci) == nv_rs_core::gpu::pcie_bif::PCIE_GEN_NO_TOUCH {
-        return Err(-16);
-    }
     let result = nv_rs_core::gpu::pcie_bif::restore_xp_pcie_link_with_upstream(
         saved,
         device_max,
@@ -1829,7 +1829,9 @@ fn restore_xp_pcie_after_unlock(lease: &GpuLease, slot: XpLinkSlot) -> Result<()
     if saved_xp_link(slot).is_none() {
         return Ok(());
     }
-    let mut guard = unsafe { lease.lock_register_io() }?;
+    let mut guard = unsafe { lease.lock_register_io() }.inspect_err(|error| unsafe {
+        nv_rs_bringup_note(lease.pci_token(), NOTE_LEGACY_PCIE_RESTORE, *error as u32);
+    })?;
     restore_xp_pcie_link(
         lease.pci_token(),
         &mut guard,
@@ -1999,7 +2001,11 @@ fn run_first_open_stages(
     }
     let result = stages.finish_result(pre_init_outcome, init_outcome, load_outcome);
     #[cfg(not(nv_rs_edu_guest))]
-    restore_xp_pcie_after_unlock(lease, pcie_slot)?;
+    {
+        let restored = restore_xp_pcie_after_unlock(lease, pcie_slot);
+        return result.and(restored);
+    }
+    #[cfg(nv_rs_edu_guest)]
     result
 }
 
@@ -3130,7 +3136,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     clear_retained_gddr5x_baseline(recovery_key);
                 }
             }
-            return pcie_restore.and(Err(err));
+            let _ = pcie_restore;
+            return Err(err);
         }
     };
 
@@ -3155,7 +3162,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             ) {
                 let restored = restore_xp_pcie_after_unlock(lease, pcie_slot);
                 crate::rmapi_node::deactivate_runtime(pci);
-                restored?;
+                let _ = restored;
                 return Err(err);
             }
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
