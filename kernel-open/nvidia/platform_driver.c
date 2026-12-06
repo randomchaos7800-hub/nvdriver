@@ -742,6 +742,11 @@ static int nv_rs_platform_rmapi_read32(void *cookie, u64 offset, u32 *value)
     return nv_rs_platform_read32((struct nv_rs_platform_gpu *)cookie, offset, value);
 }
 
+static int nv_rs_platform_rmapi_write32(void *cookie, u64 offset, u32 value)
+{
+    return nv_rs_platform_write32((struct nv_rs_platform_gpu *)cookie, offset, value);
+}
+
 static void nv_rs_platform_rmapi_release(void *cookie)
 {
     struct nv_rs_platform_gpu *g = (struct nv_rs_platform_gpu *)cookie;
@@ -1539,6 +1544,7 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
             .boot0 = g->boot0,
             .dma_bits = (u8)g->dma_bits,
             .read32 = nv_rs_platform_rmapi_read32,
+            .write32 = nv_rs_platform_rmapi_write32,
             .release = nv_rs_platform_rmapi_release,
             .cookie = g,
         };

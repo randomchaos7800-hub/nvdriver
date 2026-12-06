@@ -804,6 +804,7 @@ struct nv_rs_rmapi_dma_map {
      * address taken by another one, before the map is destroyed. */
     u64 alloc_token;
     struct nv_rs_rmapi_alloc *alloc;
+    struct list_head deferred_node;
     u32 gpu_id;
     bool contiguous;
     /* `charge` is exactly what was admitted for this map - the encoded addresses every mapping needs and, for a range
@@ -882,7 +883,10 @@ struct nv_rs_rmapi_alloc {
      * `external_rel_work` onto `nv_rs_ext_release_wq` outside `nv_rs_rmapi_lock`. */
     bool external_dma;
     bool dma_quarantined;
+    bool destroy_deferred;
+    unsigned int retiring_dma_refs;
     u64 retained_charge;
+    struct list_head retire_node;
     /* `cache` is uncached or write-combined and the kernel mapping of the pages was made uncached
      * (nv_rs_sysmem_make_uncached): user mappings carry `cache`, the kernel mapping (vmap) is uncached as the
      * original's for either type, and the pages get their write-back attribute back before they are freed or
@@ -2543,11 +2547,47 @@ static void nv_rs_rmapi_dma_unmap_whole_discard(struct nv_rs_rmapi_dma_map *dm)
     dm->needs_sync = false;
 }
 
+static struct device *nv_rs_retiring_devs[NV_RS_RMAPI_MAX_GPUS];
+static LIST_HEAD(nv_rs_deferred_dma_list);
+
+static bool nv_rs_dev_is_retiring_locked(struct device *dev)
+{
+    int i;
+
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        if (nv_rs_retiring_devs[i] == dev)
+            return true;
+    }
+    return false;
+}
+
+/* Called under nv_rs_rmapi_lock before clearing/dropping the node lock so no
+ * concurrent allocation destructor can unmap DMA records or free backing pages
+ * before removal establishes DMA quiescence. Lock order: rmapi_lock -> alloc_lock. */
+static void nv_rs_rmapi_allocs_begin_retire_dev(struct device *dev)
+{
+    int i, free_slot = -1;
+
+    if (!dev)
+        return;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        if (nv_rs_retiring_devs[i] == dev) {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            return;
+        }
+        if (free_slot < 0 && !nv_rs_retiring_devs[i])
+            free_slot = i;
+    }
+    if (free_slot >= 0)
+        nv_rs_retiring_devs[free_slot] = dev;
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+}
+
 /* Unmaps all DMA maps belonging to `alloc` during final release (`nv_rs_rmapi_alloc_destroy`).
- * Each popped DMA map that holds streaming mappings is published on `nv_rs_rmapi_pending_unmap_list`
- * across its unlocked `dma_unmap_*` call so live physical-page aliases observe the in-flight
- * unmap ONLY for pages actually mapped by that DMA map (pages without DMA entries do not block).
- * `alloc->pages` and `dm->encoded[]` remain valid until after `dm` is unlinked here. */
+ * If a map's device is mid-removal, hold the DMA mapping and defer backing release until
+ * `nv_rs_rmapi_allocs_retire_dev()` establishes DMA quiescence. Otherwise publish each
+ * active map on `nv_rs_rmapi_pending_unmap_list` across its unlocked `dma_unmap_*` call. */
 static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc)
 {
     struct nv_rs_rmapi_dma_map *dm;
@@ -2559,6 +2599,11 @@ static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc)
         dm = nv_rs_dma_reg_pop_for_alloc(alloc);
         if (!dm)
             break;
+        if (nv_rs_dev_is_retiring_locked(dm->dev)) {
+            alloc->retiring_dma_refs++;
+            list_add_tail(&dm->deferred_node, &nv_rs_deferred_dma_list);
+            continue;
+        }
         publish = nv_rs_rmapi_dma_map_has_mappings(dm);
         if (publish) {
             dm->pending_owner_alloc = alloc;
@@ -2599,16 +2644,62 @@ static bool nv_rs_rmapi_has_pending_unmap_for_dev_locked(struct device *dev)
     return false;
 }
 
+static void nv_rs_rmapi_alloc_finish_destroy(struct nv_rs_rmapi_alloc *alloc);
+
 /* Detach every record before PCI removes its DMA context. If bus mastering
  * could not be stopped (`!dma_quiesced`), also retain the allocation and DMA
- * backing for reboot. When `dma_quiesced`, unmap all retained per-GPU DMA
- * records for `dev` while publishing each active `dm` on
+ * backing for reboot. When `dma_quiesced`, unmap all deferred and retained
+ * per-GPU DMA records for `dev` while publishing each active `dm` on
  * `nv_rs_rmapi_pending_unmap_list` and waiting for any in-flight unmaps. */
 static void nv_rs_rmapi_allocs_retire_dev(struct device *dev, bool dma_quiesced)
 {
-    struct nv_rs_rmapi_dma_map *dm;
+    struct nv_rs_rmapi_dma_map *dm, *tmp;
+    struct nv_rs_rmapi_alloc *a, *atmp;
+    LIST_HEAD(deferred_unmap);
+    LIST_HEAD(to_free);
+    int i;
+
     if (!dev)
         return;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        if (nv_rs_retiring_devs[i] == dev)
+            nv_rs_retiring_devs[i] = NULL;
+    }
+    list_for_each_entry_safe(dm, tmp, &nv_rs_deferred_dma_list, deferred_node) {
+        if (dm->dev != dev)
+            continue;
+        list_del(&dm->deferred_node);
+        a = dm->alloc;
+        if (dma_quiesced) {
+            list_add_tail(&dm->deferred_node, &deferred_unmap);
+        } else {
+            if (a) {
+                a->dma_quarantined = true;
+                if (a->retiring_dma_refs > 0)
+                    a->retiring_dma_refs--;
+            }
+        }
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+
+    list_for_each_entry_safe(dm, tmp, &deferred_unmap, deferred_node) {
+        list_del(&dm->deferred_node);
+        a = dm->alloc;
+        if (nv_rs_rmapi_dma_map_has_mappings(dm))
+            nv_rs_rmapi_dma_map_unmap_hw(dm, 0);
+        nv_rs_rmapi_dma_map_free_unmapped(dm);
+        if (a) {
+            mutex_lock(&nv_rs_rmapi_alloc_lock);
+            if (a->retiring_dma_refs > 0)
+                a->retiring_dma_refs--;
+            if (a->retiring_dma_refs == 0 && a->destroy_deferred && !a->dma_quarantined)
+                list_add_tail(&a->retire_node, &to_free);
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        }
+    }
+
     if (!dma_quiesced) {
         for (;;) {
             mutex_lock(&nv_rs_rmapi_alloc_lock);
@@ -2628,73 +2719,78 @@ static void nv_rs_rmapi_allocs_retire_dev(struct device *dev, bool dma_quiesced)
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
             break;
         }
-        return;
-    }
-    for (;;) {
-        struct nv_rs_rmapi_alloc *alloc = NULL;
-        bool has_map = false;
-        bool publish = false;
-
-        mutex_lock(&nv_rs_rmapi_alloc_lock);
-        dm = nv_rs_dma_reg_pop_for_dev(dev);
-        if (dm) {
-            has_map = nv_rs_rmapi_dma_map_has_mappings(dm);
-            alloc = nv_rs_alloc_reg_retain_any(dm->alloc_token);
-            publish = alloc && has_map;
-            if (publish) {
-                dm->pending_owner_alloc = alloc;
-                list_add(&dm->pending_unmap_node, &nv_rs_rmapi_pending_unmap_list);
-                nv_rs_rmapi_total_pending_dma_unmaps++;
-            }
-            /* When retention fails (final release already removed the allocation slot and
-             * `nv_rs_rmapi_alloc_destroy` is about to drain), keep `nv_rs_rmapi_alloc_lock`
-             * held through `nv_rs_rmapi_dma_map_unmap_hw` so teardown cannot free/pool pages
-             * and concurrent DMA admissions cannot race the streaming unmap. */
-            if (!has_map || alloc)
-                mutex_unlock(&nv_rs_rmapi_alloc_lock);
-        } else if (nv_rs_rmapi_has_pending_unmap_for_dev_locked(dev)) {
-            DEFINE_WAIT(wait);
-
-            prepare_to_wait(&nv_rs_rmapi_pending_unmap_wq, &wait, TASK_UNINTERRUPTIBLE);
-            mutex_unlock(&nv_rs_rmapi_alloc_lock);
-            schedule();
-            finish_wait(&nv_rs_rmapi_pending_unmap_wq, &wait);
-            continue;
-        } else {
-            mutex_unlock(&nv_rs_rmapi_alloc_lock);
-            break;
-        }
-        if (has_map)
-            nv_rs_rmapi_dma_map_unmap_hw(dm, 0);
-        if (has_map && !alloc)
-            mutex_unlock(&nv_rs_rmapi_alloc_lock);
-        if (publish || alloc) {
-            u64 charge = 0;
-            bool destroy = false;
-            bool kick_events = false;
+    } else {
+        for (;;) {
+            struct nv_rs_rmapi_alloc *alloc = NULL;
+            bool has_map = false;
+            bool publish = false;
 
             mutex_lock(&nv_rs_rmapi_alloc_lock);
-            if (publish) {
-                list_del_init(&dm->pending_unmap_node);
-                dm->pending_owner_alloc = NULL;
-                if (nv_rs_rmapi_total_pending_dma_unmaps > 0)
-                    nv_rs_rmapi_total_pending_dma_unmaps--;
-                if (nv_rs_rmapi_pending_unmap_had_busy) {
-                    nv_rs_rmapi_pending_unmap_had_busy = false;
-                    kick_events = true;
+            dm = nv_rs_dma_reg_pop_for_dev(dev);
+            if (dm) {
+                has_map = nv_rs_rmapi_dma_map_has_mappings(dm);
+                alloc = nv_rs_alloc_reg_retain_any(dm->alloc_token);
+                publish = alloc && has_map;
+                if (publish) {
+                    dm->pending_owner_alloc = alloc;
+                    list_add(&dm->pending_unmap_node, &nv_rs_rmapi_pending_unmap_list);
+                    nv_rs_rmapi_total_pending_dma_unmaps++;
                 }
+                /* When retention fails (final release already removed the allocation slot and
+                 * `nv_rs_rmapi_alloc_destroy` is about to drain), keep `nv_rs_rmapi_alloc_lock`
+                 * held through `nv_rs_rmapi_dma_map_unmap_hw` so teardown cannot free/pool pages
+                 * and concurrent DMA admissions cannot race the streaming unmap. */
+                if (!has_map || alloc)
+                    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            } else if (nv_rs_rmapi_has_pending_unmap_for_dev_locked(dev)) {
+                DEFINE_WAIT(wait);
+
+                prepare_to_wait(&nv_rs_rmapi_pending_unmap_wq, &wait, TASK_UNINTERRUPTIBLE);
+                mutex_unlock(&nv_rs_rmapi_alloc_lock);
+                schedule();
+                finish_wait(&nv_rs_rmapi_pending_unmap_wq, &wait);
+                continue;
+            } else {
+                mutex_unlock(&nv_rs_rmapi_alloc_lock);
+                break;
             }
-            if (alloc)
-                destroy = nv_rs_alloc_reg_put_ptr(alloc, &charge);
-            mutex_unlock(&nv_rs_rmapi_alloc_lock);
-            if (publish)
-                nv_rs_rmapi_pending_unmap_wake(kick_events);
-            nv_rs_rmapi_dma_map_free_unmapped(dm);
-            if (destroy)
-                nv_rs_rmapi_alloc_destroy(alloc, charge);
-        } else {
-            nv_rs_rmapi_dma_map_free_unmapped(dm);
+            if (has_map)
+                nv_rs_rmapi_dma_map_unmap_hw(dm, 0);
+            if (has_map && !alloc)
+                mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            if (publish || alloc) {
+                u64 charge = 0;
+                bool destroy = false;
+                bool kick_events = false;
+
+                mutex_lock(&nv_rs_rmapi_alloc_lock);
+                if (publish) {
+                    list_del_init(&dm->pending_unmap_node);
+                    dm->pending_owner_alloc = NULL;
+                    if (nv_rs_rmapi_total_pending_dma_unmaps > 0)
+                        nv_rs_rmapi_total_pending_dma_unmaps--;
+                    if (nv_rs_rmapi_pending_unmap_had_busy) {
+                        nv_rs_rmapi_pending_unmap_had_busy = false;
+                        kick_events = true;
+                    }
+                }
+                if (alloc)
+                    destroy = nv_rs_alloc_reg_put_ptr(alloc, &charge);
+                mutex_unlock(&nv_rs_rmapi_alloc_lock);
+                if (publish)
+                    nv_rs_rmapi_pending_unmap_wake(kick_events);
+                nv_rs_rmapi_dma_map_free_unmapped(dm);
+                if (destroy)
+                    nv_rs_rmapi_alloc_destroy(alloc, charge);
+            } else {
+                nv_rs_rmapi_dma_map_free_unmapped(dm);
+            }
         }
+    }
+
+    list_for_each_entry_safe(a, atmp, &to_free, retire_node) {
+        list_del(&a->retire_node);
+        nv_rs_rmapi_alloc_finish_destroy(a);
     }
 }
 
@@ -2722,20 +2818,64 @@ static void nv_rs_rmapi_alloc_unmap(struct nv_rs_rmapi_alloc *alloc)
 
 static void nv_rs_rmapi_put_sources(struct nv_rs_rmapi_alloc **sources, u64 count);
 
-/* Releases DMA maps, kernel mapping, OS page references, and the record itself
- * after Rust's AllocLedger has dropped its final reference. */
 /* Drops one use of a shared-file extent's charge (nv_rs_rmapi_pin_charge). */
 static void nv_rs_rmapi_shared_release(int extent);
 
-/* `charge` is what the record held of the budget (nv_rs_alloc_reg_put_ptr, nv_rs_alloc_reg_mark_freed_and_put,
- * nv_rs_alloc_reg_pop_any). It is released last, after the pages it paid for are pooled or freed: the record leaves
- * the registry before its pages are back, and a page that is in neither the budget nor the pool would let an
- * admission pass the ceiling (AllocLedger::release_charge). */
-static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charge)
+static void nv_rs_rmapi_alloc_finish_destroy(struct nv_rs_rmapi_alloc *alloc)
 {
     u64 index;
+    u64 charge = alloc->retained_charge;
+    u64 sorted_charge = alloc->sorted_pfns_charge;
+    bool user_pinned = alloc->user_pinned;
+
+    if (alloc->coherent_cpu) {
+        dma_free_coherent(alloc->coherent_dev, alloc->coherent_bytes,
+                          alloc->coherent_cpu, alloc->coherent_dma);
+        put_device(alloc->coherent_dev);
+        alloc->coherent_cpu = NULL;
+        alloc->coherent_dev = NULL;
+        alloc->kernel = NULL;
+    } else if (user_pinned) {
+        unpin_user_pages_dirty_lock(alloc->pages, alloc->count, alloc->writable);
+        /* Only now may the allocations the range was pinned through restore write-back, pool or free their pages.
+         * They are never pinned records themselves, so this does not recurse further. */
+        nv_rs_rmapi_put_sources(alloc->sources, alloc->source_count);
+        nv_rs_rmapi_shared_release(alloc->extent);
+    } else if (!nv_rs_sysmem_may_release(alloc->pages, alloc->count, alloc->kernel_uc)) {
+        /* nv_free_system_pages restores write-back first (580.178.04 nv-vm.c:619-620). Pages that may still be
+         * uncached are leaked: never pooled, never handed back to the page allocator. */
+        pr_warn_ratelimited("nvidia_rs: leaking %llu pages whose cached attribute could not be restored\n",
+                            alloc->count);
+    } else {
+        int retain_mb = READ_ONCE(system_memory_pool_retain_mb);
+        if (retain_mb != 0) {
+            nv_rs_sysmem_pool_push_pages(alloc->pages, alloc->count);
+        } else {
+            for (index = 0; index < alloc->count; index++)
+                __free_page(alloc->pages[index]);
+        }
+    }
+    kvfree(alloc->sorted_pfns);
+    alloc->sorted_pfns = NULL;
+    alloc->sorted_pfn_count = 0;
+    alloc->sorted_pfns_charge = 0;
+    kvfree(alloc);
+    /* The charge goes last: while the pages above were being pooled or freed it was still counted, so a teardown
+     * beside an admission cannot leave a page in neither the budget nor the pool. */
+    nv_rs_rmapi_release_charge(charge, user_pinned);
+    if (sorted_charge)
+        nv_rs_rmapi_uncharge_extra(sorted_charge, user_pinned);
+}
+
+/* Releases DMA maps, kernel mapping, OS page references, and the record itself
+ * after Rust's AllocLedger has dropped its final reference. `charge` is what the
+ * record held of the budget (nv_rs_alloc_reg_put_ptr, nv_rs_alloc_reg_mark_freed_and_put,
+ * nv_rs_alloc_reg_pop_any). */
+static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charge)
+{
     u64 sorted_charge = 0;
     bool user_pinned = alloc->user_pinned;
+    bool defer_or_quarantined;
 
     if (alloc->atomic_pin_count > 0) {
         mutex_lock(&nv_rs_rmapi_alloc_lock);
@@ -2774,51 +2914,19 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
         return;
     }
     nv_rs_rmapi_alloc_unmap_dma(alloc);
-    /* Read the PFN-index charge only after all DMA maps are unpublished so a concurrent
-     * DMA overlap check can no longer lazily build `sorted_pfns` and charge the budget. */
-    sorted_charge = alloc->sorted_pfns_charge;
     nv_rs_rmapi_alloc_unmap(alloc);
-    if (alloc->dma_quarantined) {
-        alloc->retained_charge = charge;
-        return; /* The pinned pages and their source allocations stay live. */
-    }
-    if (alloc->coherent_cpu) {
-        dma_free_coherent(alloc->coherent_dev, alloc->coherent_bytes,
-                          alloc->coherent_cpu, alloc->coherent_dma);
-        put_device(alloc->coherent_dev);
-        alloc->coherent_cpu = NULL;
-        alloc->coherent_dev = NULL;
-        alloc->kernel = NULL;
-    } else if (user_pinned) {
-        unpin_user_pages_dirty_lock(alloc->pages, alloc->count, alloc->writable);
-        /* Only now may the allocations the range was pinned through restore write-back, pool or free their pages.
-         * They are never pinned records themselves, so this does not recurse further. */
-        nv_rs_rmapi_put_sources(alloc->sources, alloc->source_count);
-        nv_rs_rmapi_shared_release(alloc->extent);
-    } else if (!nv_rs_sysmem_may_release(alloc->pages, alloc->count, alloc->kernel_uc)) {
-        /* nv_free_system_pages restores write-back first (580.178.04 nv-vm.c:619-620). Pages that may still be
-         * uncached are leaked: never pooled, never handed back to the page allocator. */
-        pr_warn_ratelimited("nvidia_rs: leaking %llu pages whose cached attribute could not be restored\n",
-                            alloc->count);
+    alloc->retained_charge = charge;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    if (alloc->retiring_dma_refs > 0) {
+        alloc->destroy_deferred = true;
+        defer_or_quarantined = true;
     } else {
-        int retain_mb = READ_ONCE(system_memory_pool_retain_mb);
-        if (retain_mb != 0) {
-            nv_rs_sysmem_pool_push_pages(alloc->pages, alloc->count);
-        } else {
-            for (index = 0; index < alloc->count; index++)
-                __free_page(alloc->pages[index]);
-        }
+        defer_or_quarantined = alloc->dma_quarantined;
     }
-    kvfree(alloc->sorted_pfns);
-    alloc->sorted_pfns = NULL;
-    alloc->sorted_pfn_count = 0;
-    alloc->sorted_pfns_charge = 0;
-    kvfree(alloc);
-    /* The charge goes last: while the pages above were being pooled or freed it was still counted, so a teardown
-     * beside an admission cannot leave a page in neither the budget nor the pool. */
-    nv_rs_rmapi_release_charge(charge, user_pinned);
-    if (sorted_charge)
-        nv_rs_rmapi_uncharge_extra(sorted_charge, user_pinned);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (defer_or_quarantined)
+        return; /* Either awaiting retirement decision or retained until reboot. */
+    nv_rs_rmapi_alloc_finish_destroy(alloc);
 }
 
 static void nv_rs_rmapi_alloc_put(struct nv_rs_rmapi_alloc *alloc)
@@ -6106,7 +6214,7 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         return 0;
     }
-    if (!nv_rs_rmapi_gpu_device_live(gpu_id, dev)) {
+    if (!nv_rs_rmapi_gpu_device_live(gpu_id, dev) || nv_rs_dev_is_retiring_locked(dev)) {
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         put_device(dev);
         return NV_RS_STATUS_INVALID_ARGUMENT;
@@ -6457,7 +6565,7 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         return 0;
     }
-    if (!nv_rs_rmapi_gpu_device_live(gpu_id, dev)) {
+    if (!nv_rs_rmapi_gpu_device_live(gpu_id, dev) || nv_rs_dev_is_retiring_locked(dev)) {
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         put_device(dev);
         return NV_RS_STATUS_INVALID_ARGUMENT;
@@ -7812,8 +7920,18 @@ static int nv_rs_rmapi_flush_one_gpu(struct nv_rs_rmapi_gpu_node *node, u32 op_m
     };
     size_t s;
 
-    if (!node->live || !node->read32 || !node->write32)
+    if (!node->live)
         return 0;
+    if (!node->read32 || !node->write32) {
+#ifdef NV_RS_PCI_TEST_EDU
+        return 0;
+#else
+        nv_rs_rmapi_gpu_cache_flush_errors++;
+        pr_err_ratelimited("nvidia_rs: GPU 0x%x L2 flush missing BAR0 accessor\n",
+                           node->gpu_id);
+        return -ENODEV;
+#endif
+    }
 
     for (s = 0; s < ARRAY_SIZE(steps); s++) {
         u32 val = 1;
@@ -7862,6 +7980,7 @@ int nv_rs_rmapi_os_flush_gpu_cache(u32 gpu_id, u32 op_mask)
 {
     int i, first_err = 0;
     bool completed = false;
+    bool matched = false;
 
     if (!(op_mask & 0x1fu)) {
         nv_rs_rmapi_gpu_cache_flush_skips++;
@@ -7875,6 +7994,7 @@ int nv_rs_rmapi_os_flush_gpu_cache(u32 gpu_id, u32 op_mask)
             continue;
         if (gpu_id != 0 && node->gpu_id != gpu_id)
             continue;
+        matched = true;
         err = nv_rs_rmapi_flush_one_gpu(node, op_mask);
         if (err > 0)
             completed = true;
@@ -7885,6 +8005,10 @@ int nv_rs_rmapi_os_flush_gpu_cache(u32 gpu_id, u32 op_mask)
     }
     if (first_err)
         return first_err;
+    if (gpu_id != 0 && !matched) {
+        nv_rs_rmapi_gpu_cache_flush_errors++;
+        return -ENODEV;
+    }
     if (completed)
         nv_rs_rmapi_gpu_cache_flushes++;
     else
@@ -9295,6 +9419,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
     node->misc.mode = 0666;
     mutex_lock(&nv_rs_rmapi_lock);
     node->read32 = desc->read32;
+    node->write32 = desc->write32;
     node->release = desc->release;
     node->cookie = desc->cookie;
     node->minor_index = minor;
@@ -9341,6 +9466,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         unsigned long flags;
         mutex_lock(&nv_rs_rmapi_lock);
         node->read32 = NULL;
+        node->write32 = NULL;
         node->release = NULL;
         node->cookie = NULL;
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
@@ -9592,6 +9718,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         owner = nv_rs_rmapi_gpu_nodes[minor].owner;
         nv_rs_rmapi_gpu_nodes[minor].owner = NULL;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+        nv_rs_rmapi_allocs_begin_retire_dev(dev);
         generation = nv_rs_rmapi_gpu_nodes[minor].generation;
         nv_rs_rmapi_gpu_nodes[minor].generation = nv_rs_gpu_slot_deactivate((u32)minor);
         release = nv_rs_rmapi_gpu_nodes[minor].release;
@@ -9613,6 +9740,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
             release = nv_rs_rmapi_gpu_nodes[minor].release;
             cookie = nv_rs_rmapi_gpu_nodes[minor].cookie;
             nv_rs_rmapi_gpu_nodes[minor].read32 = NULL;
+            nv_rs_rmapi_gpu_nodes[minor].write32 = NULL;
             nv_rs_rmapi_gpu_nodes[minor].release = NULL;
             nv_rs_rmapi_gpu_nodes[minor].cookie = NULL;
         }
@@ -9628,9 +9756,11 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
     if (nv_rs_gpu_owner_is_gp107(owner))
         dma_quiesced = nv_rs_gpu_owner_quiesce_retained_dma(owner);
     if (dev) {
-        nv_rs_rmapi_allocs_retire_dev(dev, retired || dma_quiesced);
-        nv_rs_uvm_retire_gpu_dma(dev, retired || dma_quiesced);
-        if (!retired && !dma_quiesced)
+        bool dma_fenced = nv_rs_gpu_owner_is_gp107(owner) ? dma_quiesced : retired;
+
+        nv_rs_rmapi_allocs_retire_dev(dev, dma_fenced);
+        nv_rs_uvm_retire_gpu_dma(dev, dma_fenced);
+        if (!dma_fenced)
             dev_err(dev, "nvidia_rs: retaining DMA backing until reboot\n");
         put_device(dev);
     }
