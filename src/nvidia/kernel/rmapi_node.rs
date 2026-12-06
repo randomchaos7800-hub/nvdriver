@@ -1778,9 +1778,15 @@ fn stop_retained_channel(
     use nv_rs_core::rmapi::status;
 
     if evict_main {
+        // `evict_ctx` disables the channel before it points NV_RAMIN_ENGINE_WFI_PTR at
+        // VA 0, whatever its preempt returned. The channel must be recorded as disabled:
+        // `stop_channel` re-enables every member still marked enabled when a sibling
+        // leaves the group, and an evicted channel with GPFIFO work left (a killed
+        // client) would then be loaded with a context at VA 0: GR MMU fault, FECS
+        // fault during ctxsw and watchdog (`0x409c18` = 0x90000), GR busy for good.
         return (
             engine.evict_ctx(info.gpu, info.group_id, info.id, info.instance),
-            false,
+            true,
         );
     }
     let disabled = engine.disable(info.gpu, info.id);
