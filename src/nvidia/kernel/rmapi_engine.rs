@@ -57,6 +57,9 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_unmap(pci: *mut c_void);
     fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_bar1_scrub_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
+    fn nv_rs_pci_bar1_scrub_unmap(pci: *mut c_void);
+    fn nv_rs_pci_bar1_scrub_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_rmapi_userd_block_available(gpu_id: u32, block: u32, owner: u64) -> bool;
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
@@ -2682,7 +2685,7 @@ impl LiveEngine {
     fn unmap_scrub_ce_bar1(&mut self) {
         if self.scrub_ce.bar1_mapped {
             if !self.pci.is_null() {
-                unsafe { nv_rs_pci_bar1_unmap(self.pci) };
+                unsafe { nv_rs_pci_bar1_scrub_unmap(self.pci) };
             }
             self.scrub_ce.bar1_mapped = false;
         }
@@ -2847,13 +2850,13 @@ impl LiveEngine {
 
         let bar1_page_va = Span::VA + (userd_slot_off & !(Span::PAGE - 1));
         let bar1_put_off = (userd_slot_off & (Span::PAGE - 1)) + nv_rs_core::fifo::USERD_GP_PUT;
-        if unsafe { nv_rs_pci_bar1_map(self.pci, bar1_page_va, Span::PAGE) } != 0 {
+        if unsafe { nv_rs_pci_bar1_scrub_map(self.pci, bar1_page_va, Span::PAGE) } != 0 {
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 10) };
             return;
         }
 
         let Ok(bind_word) = nv_rs_core::fifo::ccsr_binding(inst_vram, Aperture::Video) else {
-            unsafe { nv_rs_pci_bar1_unmap(self.pci) };
+            unsafe { nv_rs_pci_bar1_scrub_unmap(self.pci) };
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 7) };
             return;
         };
@@ -3065,7 +3068,21 @@ impl LiveEngine {
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0004) };
             return false;
         }
-        let _ = self.unbind(gpu_id, u32::from(SCRUB_CHID));
+        if self.arch_mode.is_pascal() {
+            let ccsr = CCSR_BASE + 8 * u64::from(SCRUB_CHID);
+            if self.write_pascal_register(ccsr, 0).is_err()
+                || self.flush_pascal_bar1().is_err()
+                || self.read_pascal_register(ccsr as u32) != Some(0)
+            {
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0006) };
+                return false;
+            }
+            if self.rd32(0x2100) != 0 {
+                self.clear_pfifo_pbdma_intrs();
+            }
+        } else {
+            let _ = self.unbind(gpu_id, u32::from(SCRUB_CHID));
+        }
         self.flush_bus();
         self.scrub_ce.retire_pending = false;
         true
@@ -3107,7 +3124,7 @@ impl LiveEngine {
         if self.scrub_ce.pascal_bar1_doorbell {
             self.flush_bus();
             let rc = unsafe {
-                nv_rs_pci_bar1_write32(self.pci, self.scrub_ce.bar1_put_off, next_put)
+                nv_rs_pci_bar1_scrub_write32(self.pci, self.scrub_ce.bar1_put_off, next_put)
             };
             if rc != 0 {
                 if self.stop_scrub_ce(runlists) {
@@ -3457,9 +3474,14 @@ impl LiveEngine {
             // 1. Disable all channels ever bound/enabled (`0x800004 + 8*ch |= 0x800`).
             for &ch in self.tracked_channels.as_slice() {
                 let reg = CCSR_BASE + 4 + 8 * u64::from(ch);
-                let cur = self.rd32(reg);
-                drained &= self.write_pascal_register(reg, cur | 0x800).is_ok()
-                    && cur != u32::MAX;
+                if let Some(cur) = self
+                    .read_pci_checked(reg)
+                    .filter(|&value| value != u32::MAX && (!verified || value >> 20 != 0xbad))
+                {
+                    drained &= self.write_pascal_register(reg, cur | 0x800).is_ok();
+                } else {
+                    drained = false;
+                }
             }
             // 2. Preempt all TSGs ever scheduled (`_nv040364rm` + `_nv028338rm`:
             //    write `0x2634 = 0x0100_0000 | tsg`, poll `0x2634 & (1 << 20) == 0`).
@@ -5492,6 +5514,11 @@ impl Engine for LiveEngine {
         if page < binding.data || page - binding.data >= binding.bytes {
             return status::INVALID_ADDRESS;
         }
+        if (self.scrub_ce.active || self.scrub_ce.retire_pending)
+            && page == (self.scrub_ce.userd_vram & !(Span::PAGE - 1))
+        {
+            return status::INVALID_STATE;
+        }
         if self.pramin_zero_pascal_checked(page, Span::PAGE).is_err()
             || self.flush_pascal_bar1().is_err()
             || self
@@ -7259,7 +7286,8 @@ impl Engine for LiveEnginePool {
     fn userd_block_available(&self, gpu: u32, block: u32, owner: u64) -> bool {
         self.by_gpu(gpu).is_none_or(|engine| {
             !engine.has_pascal_userd_bar1()
-                || unsafe { nv_rs_rmapi_userd_block_available(gpu, block, owner) }
+                || (block != u32::from(SCRUB_CHID) / 8
+                    && unsafe { nv_rs_rmapi_userd_block_available(gpu, block, owner) })
         })
     }
 

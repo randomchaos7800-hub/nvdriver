@@ -67,6 +67,15 @@ int main(void){
  lookup_device=NULL;
  u32 v=0xabcdef;CHECK(nv_rs_pci_read32(lease,1,&v)==-EINVAL&&v==0xabcdef);CHECK(nv_rs_pci_read32(lease,sizeof mmio,&v)==-ERANGE);
  CHECK(!nv_rs_pci_write32(lease,4,0x12345678));CHECK(!nv_rs_pci_read32(lease,4,&v)&&v==0x12345678);CHECK(!nv_rs_pci_flush32(lease,4,&v));
+ /* Scrub BAR1 mapping stays intact across transient bar1_map/bar1_unmap. */
+ CHECK(!nv_rs_pci_bar1_scrub_map(lease, 0, 0x1000));
+ CHECK(nv_rs_pci_bar1_scrub_map(lease, 0, 0x1000) == -EBUSY);
+ CHECK(!nv_rs_pci_bar1_map(lease, 0, 0x1000));
+ nv_rs_pci_bar1_unmap(lease);
+ CHECK(nv_rs_pci_bar1_write32(lease, 8, 0x11111111) == -ENXIO);
+ CHECK(!nv_rs_pci_bar1_scrub_write32(lease, 8, 0x55aa1234) && mmio[8 / 4] == 0x55aa1234);
+ nv_rs_pci_bar1_scrub_unmap(lease);
+ CHECK(nv_rs_pci_bar1_scrub_write32(lease, 8, 0) == -ENXIO);
  CHECK(!nv_rs_pci_dma_acquire(lease,48));CHECK(!nv_rs_pci_dma_acquire(lease,48));CHECK(nv_rs_pci_negotiate_dma(lease,32)==-EBUSY);CHECK(nv_rs_pci_dma_acquire(lease,32)==-EBUSY);CHECK(p.dev.mask==((1ULL<<48)-1));
  nv_rs_pci_dma_release(lease);CHECK(nv_rs_pci_negotiate_dma(lease,32)==-EBUSY);nv_rs_pci_dma_release(lease);CHECK(!nv_rs_pci_negotiate_dma(lease,32));
  CHECK(nv_rs_pci_negotiate_dma(lease,0)==-EINVAL);CHECK(nv_rs_pci_negotiate_dma(lease,65)==-EINVAL);

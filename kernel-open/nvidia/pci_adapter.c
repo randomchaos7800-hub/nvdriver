@@ -134,6 +134,8 @@ struct nv_rs_pci {
     resource_size_t bar2_length;
     void __iomem *bar1;
     resource_size_t bar1_length;
+    void __iomem *bar1_scrub;
+    resource_size_t bar1_scrub_length;
     void __iomem *bar1_wc;
     resource_size_t bar1_wc_length;
     struct mutex access;
@@ -193,6 +195,7 @@ static void nv_rs_pci_release(struct kref *ref)
         pci_clear_master(p->pdev);
     if (p->bar2) pci_iounmap(p->pdev, p->bar2);
     if (p->bar1_wc) iounmap(p->bar1_wc);
+    if (p->bar1_scrub) pci_iounmap(p->pdev, p->bar1_scrub);
     if (p->bar1) pci_iounmap(p->pdev, p->bar1);
     pci_iounmap(p->pdev, p->bar0);
     pci_disable_device(p->pdev);
@@ -1504,6 +1507,50 @@ int nv_rs_pci_bar1_zero_wc(struct nv_rs_pci *p, u64 offset, u64 bytes)
     }
     return 0;
 #endif
+}
+int nv_rs_pci_bar1_scrub_map(struct nv_rs_pci *p, u64 offset, u64 bytes)
+{
+    int error = 0;
+    if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
+#ifdef NV_RS_PCI_TEST_EDU
+    return -ENODEV;
+#else
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p)) error = -ENODEV;
+    else if (p->bar1_scrub) error = -EBUSY;
+    else if (!(pci_resource_flags(p->pdev, 1) & IORESOURCE_MEM) ||
+             !pci_resource_start(p->pdev, 1) || pci_resource_len(p->pdev, 1) < bytes ||
+             offset > pci_resource_len(p->pdev, 1) - bytes)
+        error = -ENXIO;
+    else {
+        p->bar1_scrub = pci_iomap_range(p->pdev, 1, offset, bytes);
+        if (!p->bar1_scrub) error = -ENOMEM;
+        else p->bar1_scrub_length = bytes;
+    }
+    mutex_unlock(&p->access);
+    return error;
+#endif
+}
+void nv_rs_pci_bar1_scrub_unmap(struct nv_rs_pci *p)
+{
+    if (!p) return;
+    mutex_lock(&p->access);
+    if (p->bar1_scrub) pci_iounmap(p->pdev, p->bar1_scrub);
+    p->bar1_scrub = NULL;
+    p->bar1_scrub_length = 0;
+    mutex_unlock(&p->access);
+}
+int nv_rs_pci_bar1_scrub_write32(struct nv_rs_pci *p, u64 offset, u32 value)
+{
+    int error = 0;
+    if (!p || (offset & 3)) return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p)) error = -ENODEV;
+    else if (!p->bar1_scrub) error = -ENXIO;
+    else if (p->bar1_scrub_length < 4 || offset > p->bar1_scrub_length - 4) error = -ERANGE;
+    else writel(value, p->bar1_scrub + offset);
+    mutex_unlock(&p->access);
+    return error;
 }
 /* Zeroes BAR1 [offset, offset + bytes) through a mapping of its own. The read makes sure the writes have arrived. */
 int nv_rs_pci_bar1_zero(struct nv_rs_pci *p, u64 offset, u64 bytes)
