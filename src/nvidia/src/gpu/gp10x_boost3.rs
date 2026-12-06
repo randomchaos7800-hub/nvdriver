@@ -1956,8 +1956,7 @@ mod tests {
         assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), Some(150_000));
 
         // One dead channel (0 V) alongside two live channels -> None.
-        status[0x10 + 2 * 0x60 + 0x14..0x10 + 2 * 0x60 + 0x18]
-            .copy_from_slice(&0u32.to_le_bytes());
+        status[0x10 + 2 * 0x60 + 0x14..0x10 + 2 * 0x60 + 0x18].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), None);
     }
 

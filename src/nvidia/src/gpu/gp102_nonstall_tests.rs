@@ -258,6 +258,9 @@ fn rearm_stall_clears_enable_if_tripped_concurrently_and_skips_when_pending() {
     assert!(rearm_stall_hw(&mut m, mask, || true));
     assert_eq!(
         m.writes,
-        [(PMC_INTR_EN_SET_STALL, mask), (PMC_INTR_EN_CLEAR_STALL, mask)]
+        [
+            (PMC_INTR_EN_SET_STALL, mask),
+            (PMC_INTR_EN_CLEAR_STALL, mask)
+        ]
     );
 }

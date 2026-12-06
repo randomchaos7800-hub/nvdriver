@@ -850,7 +850,7 @@ fn valid(file: *mut UvmFile) -> bool {
     !file.is_null() && (file as usize).is_multiple_of(mem::align_of::<UvmFile>())
 }
 
-unsafe fn evict_tree_l2_sysmem(tree: &mut PageTree) -> NvStatus {
+unsafe fn evict_tree_l2_sysmem(tree: &mut SysmemPageTree) -> NvStatus {
     let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
     if st == status::OK {
         tree.cached_sysmem.clear_evict_pending();

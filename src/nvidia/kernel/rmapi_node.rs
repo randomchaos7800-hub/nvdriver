@@ -2332,7 +2332,7 @@ pub(crate) unsafe fn update_live_telemetry(
                         mode,
                         &mut f.gp102_mclk_sampled,
                         &mut f.live_mclk_khz,
-                        &mut rd,
+                        |reg| rd(u64::from(reg)),
                     );
                     f.live_mclk_observed = f.gp102_mclk_sampled;
                     None

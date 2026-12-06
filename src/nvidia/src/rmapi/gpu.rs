@@ -8483,11 +8483,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         // The class database of the GPU says which engines still own the class.
         let p2000_ce3 = !self.engine.present(device.gpu_id)
             || self.engine.engine_runlist(device.gpu_id, 12).is_some();
-        let Some((arch, stage)) = self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .and_then(|facts| facts.class_stage_with_ce3(p2000_ce3).map(|s| (facts.arch(), s)))
-        else {
+        let Some((arch, stage)) = self.gpus.facts_mut(device.gpu_id).and_then(|facts| {
+            facts
+                .class_stage_with_ce3(p2000_ce3)
+                .map(|s| (facts.arch(), s))
+        }) else {
             return status::NOT_SUPPORTED;
         };
         let class_on = |class: u32, descriptor: u32| {
@@ -11522,7 +11522,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 match gpu.class_stage_with_ce3(p2000_ce3) {
                     Some(stage) => {
                         let arch = gpu.arch();
-                        let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
+                        let list_ptr =
+                            u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
                         if list_ptr == 0 {
                             let mut count = 0u32;
                             let mut prev = 0u32;

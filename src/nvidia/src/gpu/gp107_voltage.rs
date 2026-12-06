@@ -537,8 +537,7 @@ mod tests {
             .copy_from_slice(&300_000u32.to_le_bytes());
         groups[DEVICES_OFFSET + 0x10..DEVICES_OFFSET + 0x14]
             .copy_from_slice(&1_300_001u32.to_le_bytes());
-        groups[DEVICES_OFFSET + 0x1c..DEVICES_OFFSET + 0x20]
-            .copy_from_slice(&160u32.to_le_bytes());
+        groups[DEVICES_OFFSET + 0x1c..DEVICES_OFFSET + 0x20].copy_from_slice(&160u32.to_le_bytes());
         groups[DEVICES_OFFSET + 0x20..DEVICES_OFFSET + 0x24]
             .copy_from_slice(&300_000u32.to_le_bytes());
         groups[DEVICES_OFFSET + 0x24..DEVICES_OFFSET + 0x28]
@@ -561,7 +560,7 @@ mod tests {
         rom[bit + 8] = 12; // header size
         rom[bit + 9] = 6; // token size
         rom[bit + 10] = 1; // token count
-        // Clock token ('C' = 0x43, version 2, size 12, ptr 0x40).
+                           // Clock token ('C' = 0x43, version 2, size 12, ptr 0x40).
         rom[bit + 12] = b'C';
         rom[bit + 13] = 2;
         rom[bit + 14..bit + 16].copy_from_slice(&12u16.to_le_bytes());

@@ -18753,13 +18753,7 @@ fn perf_boost_noops_when_ramfc_is_gp107_but_cuda_boost_unsupported_and_p2000m_ga
         fn timeslice_fields(&mut self, _: u32, _: u64) -> Result<(u8, u8), nv_rs_abi::NvStatus> {
             Err(status::NOT_SUPPORTED)
         }
-        fn set_timeslice(
-            &mut self,
-            _: u32,
-            _: Option<u32>,
-            _: u32,
-            _: u64,
-        ) -> nv_rs_abi::NvStatus {
+        fn set_timeslice(&mut self, _: u32, _: Option<u32>, _: u32, _: u64) -> nv_rs_abi::NvStatus {
             status::NOT_SUPPORTED
         }
     }
