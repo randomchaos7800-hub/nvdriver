@@ -1,6 +1,7 @@
 """Offline failure injection for the Linux bridge and runtime-stop boundary."""
 
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -10,7 +11,9 @@ SOURCE = Path(__file__).resolve().parents[1] / "kernel-open/nvidia/gpu_owner.c"
 
 def function(name):
     source = SOURCE.read_text()
-    start = source.rfind("\n", 0, source.index(name + "(")) + 1
+    match = re.search(r"^(?:static )?\w[\w *]*\b" + re.escape(name) + r"\(", source, re.MULTILINE)
+    assert match is not None, name
+    start = match.start()
     brace = source.index("{", start)
     depth = 1
     end = brace + 1
@@ -98,7 +101,10 @@ struct nv_rs_gpu_owner {
     bool runtime_parked, runtime_started, runtime_stopping, runtime_stop_req;
 };
 #define NV_RS_MAX_RUNTIME_OWNERS 1
+struct task_struct { int unused; };
 static struct nv_rs_gpu_owner *nv_rs_runtime_owners[1];
+static struct task_struct *nv_rs_runtime_tasks[1];
+static unsigned long jiffies;
 static int runtime_owner_lock, first_open_error, warning_count;
 static bool stop_completes = true;
 #define READ_ONCE(x) (x)
@@ -108,12 +114,21 @@ static bool stop_completes = true;
 static int nv_rs_gpu_first_open(int *key) { (void)key; return first_open_error; }
 static void mutex_lock(int *lock) { (void)lock; }
 static void mutex_unlock(int *lock) { (void)lock; }
+static bool mutex_trylock(int *lock) { (void)lock; return true; }
+static bool time_after_eq(unsigned long a, unsigned long b) { return a >= b; }
+static bool time_before(unsigned long a, unsigned long b) { return a < b; }
+static void msleep(int ms) { jiffies += ms; }
+static int kthread_stop(struct task_struct *task) { (void)task; return 0; }
+static void put_task_struct(struct task_struct *task) { (void)task; }
+static bool try_wait_for_completion(int *completion) { return *completion; }
 static void complete(int *completion) { *completion = 1; }
 static void wake_up(int *wq) { (void)wq; }
 static int msecs_to_jiffies(int ms) { return ms; }
 static int wait_for_completion_timeout(int *completion, int timeout)
 { (void)timeout; return stop_completes && *completion; }
-''' + function("runtime_kthread_fn") + "\n" + function("nv_rs_gpu_owner_runtime_stop") + r'''
+''' + "\n".join(function(name) for name in ("runtime_kthread_fn",
+            "nv_rs_gpu_owner_runtime_stop_impl", "nv_rs_gpu_owner_runtime_stop",
+            "nv_rs_gpu_owner_runtime_stop_bounded")) + r'''
 int main(void) {
     struct nv_rs_gpu_owner owner = { .runtime_parked = true, .runtime_started = true };
     first_open_error = -ETIMEDOUT;
@@ -130,7 +145,7 @@ int main(void) {
     assert(warning_count == 1 && owner.runtime_exit_error == 0);
     owner.runtime_started = true;
     stop_completes = false;
-    nv_rs_gpu_owner_runtime_stop(&owner);
+    assert(!nv_rs_gpu_owner_runtime_stop_bounded(&owner, 10));
     assert(warning_count == 2 && owner.runtime_stopping);
     return 0;
 }
