@@ -161,6 +161,65 @@ int main(void) {
 }
 ''')
 
+    def test_owner_remove_retries_xp_recovery_only_on_orderly_unbind(self):
+        self.compile_run(r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+typedef uint64_t u64;
+struct nv_rs_gpu_key { u64 generation; };
+struct nv_rs_pci { bool removed; };
+struct miscdevice { int unused; };
+struct nv_rs_gpu_owner {
+    struct nv_rs_pci *pci;
+    void *gpu;
+    struct nv_rs_gpu_key key;
+    struct miscdevice open_device;
+    bool open_registered;
+    bool registered;
+};
+static int seq, retry_seq, retire_seq, mark_pci_seq, retry_calls, retire_calls, err_logs;
+static int retry_rc;
+#define pr_err(...) (++err_logs)
+static void nv_rs_gpu_mark_removed(void *g) { (void)g; }
+static void misc_deregister(struct miscdevice *m) { (void)m; }
+static int nv_rs_gpu_registry_retire(void *g, const struct nv_rs_gpu_key *k) { (void)g; (void)k; return 0; }
+static void wait_operation(struct nv_rs_gpu_owner *o) { (void)o; }
+static void unlock_operation(struct nv_rs_gpu_owner *o) { (void)o; }
+static bool nv_rs_pci_is_removed(struct nv_rs_pci *p) { return p->removed; }
+static int nv_rs_retry_xp_link_recovery(u64 gen, struct nv_rs_pci *p)
+{ (void)gen; (void)p; retry_calls++; retry_seq = ++seq; return retry_rc; }
+static void nv_rs_retire_link_recovery(u64 gen)
+{ (void)gen; retire_calls++; retire_seq = ++seq; }
+static int nv_rs_gpu_retry_gp100_hbm_restore(void *g) { (void)g; return 0; }
+static void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
+{ p->removed = true; mark_pci_seq = ++seq; }
+static void nv_rs_gpu_release_driver(void *g) { (void)g; }
+''' + function("nv_rs_gpu_owner_remove") + r'''
+int main(void) {
+    struct nv_rs_pci pci = { .removed = false };
+    struct nv_rs_gpu_owner owner = { .pci = &pci, .key = { .generation = 42 }, .registered = true };
+    nv_rs_gpu_owner_remove(&owner);
+    assert(retry_calls == 1 && retire_calls == 1 && err_logs == 0);
+    assert(retry_seq < retire_seq && retire_seq < mark_pci_seq);
+
+    /* Surprise removal: skip retry while still retiring generation. */
+    struct nv_rs_pci gone = { .removed = true };
+    struct nv_rs_gpu_owner owner2 = { .pci = &gone, .key = { .generation = 43 }, .registered = true };
+    nv_rs_gpu_owner_remove(&owner2);
+    assert(retry_calls == 1 && retire_calls == 2 && err_logs == 0);
+
+    /* Orderly unbind where retry fails still logs and retires generation. */
+    struct nv_rs_pci pci3 = { .removed = false };
+    struct nv_rs_gpu_owner owner3 = { .pci = &pci3, .key = { .generation = 44 }, .registered = true };
+    retry_rc = -5;
+    nv_rs_gpu_owner_remove(&owner3);
+    assert(retry_calls == 2 && retire_calls == 3 && err_logs == 1);
+    return 0;
+}
+''')
+
 
 if __name__ == "__main__":
     unittest.main()

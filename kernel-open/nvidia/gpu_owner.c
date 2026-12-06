@@ -1706,6 +1706,14 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
      * prerequisite, not a consequence of this process-context mutex. */
     wait_operation(owner);
     if (!quarantined) {
+        /* Restore the saved Gen1 link while the PCI device is still live and
+         * before the recovery record is retired or the HBM baseline retried.
+         * A quarantined (lost/abandoned) GPU must not take new MMIO. */
+        if (!nv_rs_pci_is_removed(owner->pci)) {
+            int xp_rc = nv_rs_retry_xp_link_recovery(owner->key.generation, owner->pci);
+            if (xp_rc)
+                pr_err("nvidia_rs: PCIe XP link recovery failed (%d) during removal\n", xp_rc);
+        }
         nv_rs_retire_link_recovery(owner->key.generation);
         int hbm_rc = nv_rs_gpu_retry_gp100_hbm_restore(owner->gpu);
         if (hbm_rc)

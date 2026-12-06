@@ -1783,6 +1783,51 @@ fn finish_xp_apply_failure(
     }
 }
 
+fn find_xp_link_slot(generation: u64) -> Option<XpLinkSlot> {
+    if generation == 0 {
+        return None;
+    }
+    let flags = PascalFlushOwnerStore::lock();
+    let slots = unsafe { &*RETAINED_XP_LINKS.0.get() };
+    let found = slots
+        .iter()
+        .position(|slot| slot.0 == generation && slot.1.is_some())
+        .map(|index| XpLinkSlot { index, generation });
+    PascalFlushOwnerStore::unlock(flags);
+    found
+}
+
+fn retry_xp_link_recovery_with_io<R: nv_rs_core::gpu::registers::RegisterIo>(
+    generation: u64,
+    pci: *mut core::ffi::c_void,
+    io: &mut R,
+) -> Result<(), i32> {
+    let Some(slot) = find_xp_link_slot(generation) else {
+        return Ok(());
+    };
+    let _reservation = XpLinkReservation(slot);
+    restore_xp_pcie_link(pci, io, nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3, slot)
+}
+
+fn prepare_volta_xp_link<R: nv_rs_core::gpu::registers::RegisterIo>(
+    pci: *mut core::ffi::c_void,
+    io: &mut R,
+    level: u32,
+    slot: XpLinkSlot,
+) -> Result<(), i32> {
+    restore_xp_pcie_link(pci, io, nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3, slot)?;
+    if level >= 1 {
+        apply_xp_pcie_gen_override(
+            pci,
+            io,
+            nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+            false,
+            slot,
+        )?;
+    }
+    Ok(())
+}
+
 // Removal has drained operations; a new registration never inherits these baselines.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_retire_link_recovery(generation: u64) {
@@ -1838,6 +1883,50 @@ fn restore_xp_pcie_after_unlock(lease: &GpuLease, slot: XpLinkSlot) -> Result<()
         nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
         slot,
     )
+}
+
+struct DirectXpPciIo(*mut core::ffi::c_void);
+
+impl nv_rs_core::gpu::registers::RegisterIo for DirectXpPciIo {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        unsafe extern "C" {
+            fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+        }
+        let mut value = 0u32;
+        if unsafe { nv_rs_pci_read32(self.0, u64::from(offset), &mut value) } != 0 {
+            return Err(NvStatus(0x5b));
+        }
+        Ok(value)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        unsafe extern "C" {
+            fn nv_rs_pci_write32(pci: *mut core::ffi::c_void, offset: u64, value: u32) -> i32;
+        }
+        if unsafe { nv_rs_pci_write32(self.0, u64::from(offset), value) } != 0 {
+            return Err(NvStatus(0x5b));
+        }
+        Ok(())
+    }
+}
+
+/// Gives any pending XP link recovery one final attempt on orderly PCI unbind
+/// while the GPU and upstream bridge are still accessible.
+/// # Safety
+/// Caller holds the GPU owner operation lock before `nv_rs_pci_mark_removed`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_retry_xp_link_recovery(
+    generation: u64,
+    pci: *mut core::ffi::c_void,
+) -> i32 {
+    if pci.is_null() {
+        return -22;
+    }
+    let mut io = DirectXpPciIo(pci);
+    match retry_xp_link_recovery_with_io(generation, pci, &mut io) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
 }
 
 #[cfg(test)]
@@ -1970,22 +2059,7 @@ fn run_first_open_stages(
     #[cfg(not(nv_rs_edu_guest))]
     if level >= 1 || saved_xp_link(pcie_slot).is_some() {
         let mut guard = unsafe { lease.lock_register_io() }?;
-        if level >= 1 {
-            apply_xp_pcie_gen_override(
-                lease.pci_token(),
-                &mut guard,
-                nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
-                false,
-                pcie_slot,
-            )?;
-        } else {
-            restore_xp_pcie_link(
-                lease.pci_token(),
-                &mut guard,
-                nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
-                pcie_slot,
-            )?;
-        }
+        prepare_volta_xp_link(lease.pci_token(), &mut guard, level, pcie_slot)?;
     }
     let bar1_option = unsafe { nv_rs_bringup_bar1() };
     let mut stages = StageOwner::new(lease, firmware, level, runtime, inventory, bar1_option);
