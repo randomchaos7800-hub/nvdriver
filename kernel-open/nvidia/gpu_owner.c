@@ -1472,14 +1472,25 @@ bool nv_rs_gpu_owner_stop_lost_runtime(struct nv_rs_gpu_owner *owner)
 bool nv_rs_gpu_owner_stop_frozen_runtime(struct nv_rs_gpu_owner *owner, bool permanent)
 {
     bool stopped;
+    unsigned long deadline;
 
-    mutex_lock(&owner->runtime_lock);
+    if (!owner)
+        return true;
     if (permanent) {
         smp_store_release(&owner->runtime_draining, true);
         WRITE_ONCE(owner->runtime_lost, true);
     }
     WRITE_ONCE(owner->runtime_abandon, true);
-    stop_runtime_locked(owner, jiffies + msecs_to_jiffies(10000), false, false);
+    deadline = jiffies + msecs_to_jiffies(10000);
+    while (!mutex_trylock(&owner->runtime_lock)) {
+        if (time_after_eq(jiffies, deadline)) {
+            dev_warn(nv_rs_pci_device(owner->pci),
+                     "nvidia_rs: frozen runtime stop timed out waiting for runtime_lock\n");
+            return false;
+        }
+        msleep(10);
+    }
+    stop_runtime_locked(owner, deadline, false, false);
     stopped = !READ_ONCE(owner->runtime_task) && !READ_ONCE(owner->runtime_stopping);
     mutex_unlock(&owner->runtime_lock);
     return stopped;
@@ -1515,6 +1526,18 @@ int nv_rs_gpu_owner_prepare_remove(struct nv_rs_gpu_owner *owner)
     status = stop_runtime_locked(owner, jiffies + msecs_to_jiffies(10000), false, true);
     if (!status && !nv_rs_gpu_owner_gp107_runtime_retired(owner))
         status = -EIO;
+    if (!status) {
+        int link_rc = nv_rs_gpu_retry_link_recovery(owner->gpu, owner->key.generation);
+        if (link_rc < 0) {
+            status = link_rc;
+        } else if (link_rc > 0) {
+            WRITE_ONCE(owner->runtime_exit_error, 0);
+        } else {
+            int exit_err = READ_ONCE(owner->runtime_exit_error);
+            if (exit_err)
+                status = exit_err;
+        }
+    }
     mutex_unlock(&owner->runtime_lock);
     mutex_unlock(&owner->diagnostic_open_lock);
     return status;
@@ -1870,7 +1893,15 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
      * by a running sequence may be held here. Hardware quiescence is a separate
      * prerequisite, not a consequence of this process-context mutex. */
     wait_operation(owner);
-    nv_rs_retire_link_recovery(owner->key.generation);
+    if (!quarantined) {
+        int link_rc = nv_rs_gpu_retry_link_recovery(owner->gpu, owner->key.generation);
+        if (link_rc < 0)
+            dev_err(nv_rs_pci_device(owner->pci),
+                    "nvidia_rs: PCIe link recovery failed (%d) during removal\n", link_rc);
+    }
+    if (nv_rs_retire_link_recovery(owner->key.generation))
+        dev_err(nv_rs_pci_device(owner->pci),
+                "nvidia_rs: retiring generation with unrestored PCIe link baseline\n");
     if (!quarantined) {
         int hbm_rc = nv_rs_gpu_retry_gp100_hbm_restore(owner->gpu);
         if (hbm_rc)
