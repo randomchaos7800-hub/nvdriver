@@ -18577,3 +18577,283 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
         ]
     );
 }
+
+#[test]
+fn perf_boost_noops_when_ramfc_is_gp107_but_cuda_boost_unsupported_and_p2000m_gates_ce3() {
+    use crate::rmapi::channel::{
+        ContextBuffer, Engine, GrObject, Instance, KernelIds, Phase, RamfcPolicy, CONTEXT_BUFFERS,
+        RUNQUEUES,
+    };
+
+    struct PascalTestEngine {
+        ce3_runlist: Option<u32>,
+        boost_calls: u32,
+        supports_boost: bool,
+    }
+    impl Engine for PascalTestEngine {
+        fn present(&self, _: u32) -> bool {
+            true
+        }
+        fn kernel_ids(&mut self, _: u32) -> KernelIds {
+            KernelIds {
+                channel_blocks: 0,
+                groups: 0,
+                channels: 0,
+            }
+        }
+        fn engine_runlist(&mut self, _: u32, engine: u32) -> Option<u32> {
+            match engine {
+                12 => self.ce3_runlist,
+                1 | 9 | 10 => Some(0),
+                11 => Some(6),
+                _ => None,
+            }
+        }
+        fn uses_gp107_ramfc(&self, _: u32) -> bool {
+            true
+        }
+        fn supports_gp107_cuda_boost(&self, _: u32) -> bool {
+            self.supports_boost
+        }
+        fn gp107_cuda_boost(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: bool,
+        ) -> nv_rs_abi::NvStatus {
+            self.boost_calls += 1;
+            status::NOT_SUPPORTED
+        }
+        fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
+            RamfcPolicy {
+                flag_3f9: false,
+                engine_mode_84c: None,
+                subdevice: 0,
+            }
+        }
+        fn timestamp(&mut self, _: u32) -> [u32; 2] {
+            [0, 0]
+        }
+        fn dummy_page(&mut self, _: u32) -> Option<u64> {
+            None
+        }
+        fn method_buffers_alloc(
+            &mut self,
+            _: u32,
+            _: u32,
+        ) -> Result<[u64; RUNQUEUES], nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn method_buffers_free(&mut self, _: u32, _: u32) {}
+        fn instance_alloc(&mut self, _: u32, _: u32) -> Result<Instance, nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn instance_free(&mut self, _: u32, _: u32, _: Instance) {}
+        fn instance_begin(&mut self, _: u32, _: Instance, _: Phase) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn instance_end(&mut self, _: u32, _: Instance, _: Phase) {}
+        fn instance_zero(&mut self, _: u32, _: Instance, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn instance_write64(&mut self, _: u32, _: Instance, _: u32, _: u64) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn instance_write(&mut self, _: u32, _: Instance, _: &[(u32, u32)]) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn instance_flush(&mut self, _: u32, _: Instance) {}
+        fn instance_modify(
+            &mut self,
+            _: u32,
+            _: Instance,
+            _: u32,
+            _: u32,
+            _: u32,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn userd_clear(&mut self, _: u32, _: u64, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn bind(&mut self, _: u32, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn enable(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn disable(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn channel_idle(&mut self, _: u32, _: u32) {}
+        fn unbind(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn channel_status(&mut self, _: u32, _: u32) -> u32 {
+            0
+        }
+        fn bus_flush(&mut self, _: u32) {}
+        fn runlist_flush(&mut self, _: u32) {}
+        fn runlist_begin(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn runlist_group(&mut self, _: u32, _: [u32; 4]) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn runlist_channel(&mut self, _: u32, _: [u32; 4]) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn runlist_submit(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn preempt_group(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: bool,
+            _: Option<u32>,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn gr_object_alloc(&mut self, _: u32, _: &GrObject) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn gr_object_free(&mut self, _: u32, _: &GrObject) {}
+        fn gr_context_buffers(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: &mut [ContextBuffer; CONTEXT_BUFFERS],
+        ) -> Result<usize, nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn timeslice_fields(&mut self, _: u32, _: u64) -> Result<(u8, u8), nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn set_timeslice(
+            &mut self,
+            _: u32,
+            _: Option<u32>,
+            _: u32,
+            _: u64,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+    }
+
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.card.pci_info.device_id = 0x1cba;
+    gpu.facts = Some(GpuFacts::new(0x1370_00a1, 0x1cba_10de, 0x10de, 0xa1));
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut registers = [0xbadf_5040; super::node::ATTACH_REGISTERS.len()];
+    registers[0] = 0xa;
+    registers[1] = 1;
+    node.gpu_attach_registers(0, &registers).unwrap();
+
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut eng = PascalTestEngine {
+        ce3_runlist: None,
+        boost_calls: 0,
+        supports_boost: false,
+    };
+    let mut writes = UserWrites::default();
+
+    // 1. CMD_PERF_BOOST on GP104/GP106 (uses_gp107_ramfc=true, supports_gp107_cuda_boost=false)
+    // must succeed as a no-op without calling gp107_cuda_boost.
+    let mut req = [0u8; 32];
+    req[0..4].copy_from_slice(&client.to_le_bytes());
+    req[4..8].copy_from_slice(&subdevice.to_le_bytes());
+    req[8..12].copy_from_slice(&0x2080_200au32.to_le_bytes()); // CMD_PERF_BOOST
+    req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    req[24..28].copy_from_slice(&8u32.to_le_bytes());
+    let mut boost_params = [0u8; 8];
+    boost_params[0..4].copy_from_slice(&1u32.to_le_bytes());
+    let rc = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &call,
+        &mut req,
+        &mut boost_params,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&req, 28)), (0, status::OK.0));
+    assert_eq!(eng.boost_calls, 0);
+
+    // 2. P2000 Mobile with CE3 absent in PTOP omits engine 12 from CMD_ENGINES and
+    // clears bit 3 from CMD_CE_ALL_CAPS.
+    let mut eng_req = [0u8; 32];
+    eng_req[0..4].copy_from_slice(&client.to_le_bytes());
+    eng_req[4..8].copy_from_slice(&subdevice.to_le_bytes());
+    eng_req[8..12].copy_from_slice(&CMD_ENGINES.to_le_bytes());
+    eng_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    eng_req[24..28].copy_from_slice(&(kernel_ce::ENGINES_BYTES as u32).to_le_bytes());
+    let mut eng_params = std::vec![0u8; kernel_ce::ENGINES_BYTES];
+    let rc = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &call,
+        &mut eng_req,
+        &mut eng_params,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&eng_req, 28)), (0, status::OK.0));
+    let count = word(&eng_params, 0) as usize;
+    assert_eq!(count, 8);
+    let listed: std::vec::Vec<u32> = (0..count).map(|i| word(&eng_params, 4 + 4 * i)).collect();
+    assert!(!listed.contains(&12));
+
+    let mut caps_req = [0u8; 32];
+    caps_req[0..4].copy_from_slice(&client.to_le_bytes());
+    caps_req[4..8].copy_from_slice(&subdevice.to_le_bytes());
+    caps_req[8..12].copy_from_slice(&CMD_CE_ALL_CAPS.to_le_bytes());
+    caps_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    caps_req[24..28].copy_from_slice(&136u32.to_le_bytes());
+    let mut caps_params = [0u8; 136];
+    let rc = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &call,
+        &mut caps_req,
+        &mut caps_params,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&caps_req, 28)), (0, status::OK.0));
+    assert_eq!(word(&caps_params, 0x80), 0x07);
+    assert_eq!(word(&caps_params, 4), 0x0000_03e0);
+
+    // 3. When CE3 IS resolvable in PTOP, engine 12 and bit 3 are both advertised.
+    eng.ce3_runlist = Some(7);
+    let rc = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &call,
+        &mut eng_req,
+        &mut eng_params,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&eng_req, 28)), (0, status::OK.0));
+    let count = word(&eng_params, 0) as usize;
+    assert_eq!(count, 9);
+    let listed: std::vec::Vec<u32> = (0..count).map(|i| word(&eng_params, 4 + 4 * i)).collect();
+    assert!(listed.contains(&12));
+}

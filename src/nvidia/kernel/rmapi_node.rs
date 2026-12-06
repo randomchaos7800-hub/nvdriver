@@ -1519,14 +1519,18 @@ pub(crate) fn drain_gpu_nice_sync_node_budget(node: &mut Node, max_actions: usiz
         max_actions
     };
     let mut cursor = node.gpu_nice.drain_cursor();
-    let mut remaining = if max_actions == 0 {
-        nv_rs_core::gpu_nice::MAX_TRACKED_TSGS
-    } else {
-        node.gpu_nice.drain_remaining()
-    };
     let mut timed_out_gpus = [0u32; nv_rs_core::rmapi::client::MAX_GPUS];
-    let mut timed_out_count = 0usize;
-    let mut next_cursor: Option<usize> = None;
+    let (mut remaining, mut timed_out_count, mut next_cursor) =
+        if max_actions == 0 || !node.gpu_nice.drain_in_progress() {
+            (nv_rs_core::gpu_nice::MAX_TRACKED_TSGS, 0usize, None)
+        } else {
+            (
+                node.gpu_nice.drain_remaining(),
+                node.gpu_nice
+                    .copy_drain_timed_out_gpus(&mut timed_out_gpus),
+                node.gpu_nice.drain_next_cursor(),
+            )
+        };
     let mut drained = 0usize;
     while drained < limit {
         let Some((slot, mut action)) =
@@ -1666,7 +1670,12 @@ pub(crate) fn drain_gpu_nice_sync_node_budget(node: &mut Node, max_actions: usiz
                 !timed_out_gpus[..timed_out_count].contains(&gid)
             });
     if more_pending {
-        node.gpu_nice.set_drain_continuation(cursor, remaining);
+        node.gpu_nice.set_drain_continuation_with_timeouts(
+            cursor,
+            remaining,
+            next_cursor,
+            &timed_out_gpus[..timed_out_count],
+        );
     } else {
         node.gpu_nice.set_drain_cursor(next_cursor.unwrap_or(0));
     }
@@ -1888,17 +1897,20 @@ fn stop_retained_channel(
     engine: &mut dyn nv_rs_core::rmapi::channel::Engine,
     info: nv_rs_core::rmapi::channel::ChannelInfo,
     evict_main: bool,
-) -> nv_rs_abi::NvStatus {
+) -> (nv_rs_abi::NvStatus, bool) {
     use nv_rs_core::rmapi::status;
 
     if evict_main {
-        return engine.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
+        return (
+            engine.evict_ctx(info.gpu, info.group_id, info.id, info.instance),
+            false,
+        );
     }
     let disabled = engine.disable(info.gpu, info.id);
     if disabled != status::OK {
-        return disabled;
+        return (disabled, false);
     }
-    engine.preempt_group(info.gpu, info.group_id, true, None)
+    (engine.preempt_group(info.gpu, info.group_id, true, None), true)
 }
 
 /// Stops a channel during UVM unregister. Forward the immediate flag and
@@ -1929,7 +1941,11 @@ pub(crate) unsafe fn stop_channel_context(
             if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
                 if eng.active {
                     let gp107 = eng.has_gp107_graphics();
-                    let stop = stop_retained_channel(eng, info, !gp107 || info.has_graphics_object);
+                    let (stop, disabled_ok) =
+                        stop_retained_channel(eng, info, !gp107 || info.has_graphics_object);
+                    if disabled_ok {
+                        node.classes.channels.mark_channel_disabled(client, handle);
+                    }
                     if gp107 && stop != nv_rs_core::rmapi::status::OK {
                         return ChannelStop::Unconfirmed;
                     }
