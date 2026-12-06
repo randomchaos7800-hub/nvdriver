@@ -1711,7 +1711,6 @@ impl Session {
             clock.data().hardware.restore(&mut io, &mut self.transport).map_err(errno)?;
             return BoardGroups::set_vfe_active(&mut io, &mut self.transport, false).map_err(errno);
         }
-        let latched_before = clock.data().hardware.mclk_restore_failed;
         let restored = clock.data().hardware.restore(&mut io, &mut self.transport);
         let pci = io.aperture.guard.pci_token();
         crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, 0, None);
@@ -1725,7 +1724,7 @@ impl Session {
             // Nothing after this lowers the rail: without a last resort the next owner of
             // the GPU inherits boost voltage and possibly DRAM at P0.
             let outcome = clock.data().hardware
-                .teardown_last_resort(&mut io, &mut self.transport, latched_before);
+                .teardown_last_resort(&mut io, &mut self.transport);
             io.note(0x4c47_01f0, outcome.note());
             if outcome != gp10x_mclk_p0::TeardownOutcome::Restored {
                 // DRAM is not shown at P8: leave VFE running with the clocks and the rail.
@@ -2785,39 +2784,29 @@ impl ClockHardware {
 impl ClockHardware {
     /// Teardown with `mclk_restore_failed` latched; see `gp10x_mclk_p0::teardown_last_resort`.
     ///
-    /// The P0 -> P8 scripts are replayed only when DRAM was left at P0 by a failure that
-    /// predates this teardown: `restore()` has just run them if the latch is new, and a
-    /// latch without `mclk_p0_active` means SEQ2 never completed, a state SEQ3 was never
-    /// observed from. In every case the rail moves only on a positive P8 readback.
+    /// Never replays `SEQ3`/`SEQ4` from an unverified latched state; the rail moves only on
+    /// a positive P8 clock readback with clean DRAM training on every FBP.
     #[inline(never)]
     fn teardown_last_resort(
         &mut self,
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
-        latched_before: bool,
     ) -> gp10x_mclk_p0::TeardownOutcome {
         let transport_failed = transport.has_failed();
-        let retry_mclk = latched_before && self.mclk_p0_active;
         let fll = self.fll.bytes();
         let vid = &self.vid;
         let baseline = self.baseline;
         let active_subp0 = self.mclk_active_subp0;
-        let Some(seq_buf) = self.seq_buf.as_mut() else { return gp10x_mclk_p0::TeardownOutcome::MclkRestoreFailed(INVALID_STATE); };
         let packet_buf = &mut self.packet;
-        let mclk_active_flag = &mut self.mclk_p0_active;
-        let mut ctx = (io, transport, seq_buf, packet_buf, mclk_active_flag);
+        let mut ctx = (io, transport, packet_buf);
         gp10x_mclk_p0::teardown_last_resort(
             &mut ctx,
             gp10x_mclk_p0::TeardownFlags {
                 transport_failed,
-                retry_mclk,
                 clock_changed: &mut self.clock_changed,
                 voltage_changed: &mut self.voltage_changed,
             },
-            |(io, transport, seq_buf, _, mclk_active_flag)| {
-                Self::restore_mclk_p8_inner(io, transport, seq_buf, active_subp0, mclk_active_flag)
-            },
-            |(io, _, _, _, _)| {
+            |(io, _, _)| {
                 let (Ok(mux_f0), Ok(ref_coeff), Ok(ref_sdm)) = (
                     io.register(0x0013_73f0),
                     io.register(0x0013_2024),
@@ -2828,15 +2817,16 @@ impl ClockHardware {
                 io.note(0x4c47_01f1, mux_f0);
                 io.note(0x4c47_01f2, ref_coeff);
                 gp10x_mclk_p0::mclk_reads_p8(mux_f0, ref_coeff, ref_sdm)
+                    && gp10x_mclk_p0::training_clean(active_subp0, |reg| io.register(reg).ok())
             },
-            |(io, transport, _, packet_buf, _)| {
+            |(io, transport, packet_buf)| {
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                     packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
                 BoardGroups::set_fll_requests(io, transport, fll, baseline, false, packet)?;
                 io.note(0x4c47_01ae, 1);
                 Ok(())
             },
-            |(io, transport, _, packet_buf, _)| {
+            |(io, transport, packet_buf)| {
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                     packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
                 let duty = BoardGroups::set_verified_voltage(io, transport, vid, baseline.rail, packet, true)?;
@@ -3148,7 +3138,7 @@ impl ClockHardware {
             for fbp in 0..gp10x_mclk_p0::FBP_COUNT {
                 let mask = gp10x_mclk_p0::training_status_mask(active_subp0, fbp);
                 let st = io.register(0x0090_0974 + (fbp as u32) * gp10x_mclk_p0::FBP_STRIDE)?;
-                if st & mask != 0 {
+                if !gp10x_mclk_p0::training_status_ok(st, mask) {
                     io.note(0x4c47_01df, 0x4000_0000 | ((fbp as u32) << 8) | (st & 0xff));
                     Self::log_mclk_snapshot(io, 0x0302);
                     return Err(INVALID_STATE);

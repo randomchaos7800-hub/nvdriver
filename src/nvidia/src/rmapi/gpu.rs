@@ -2741,6 +2741,7 @@ pub struct GpuFacts {
     /// True once `live_mclk_khz` has been populated from live hardware telemetry rather than
     /// the `GpuFacts::new` architecture seed.
     pub live_mclk_observed: bool,
+    pub gp102_mclk_sampled: bool,
     pub live_power_mw: u32,
     pub power_limit_mw: u32,
     pub live_gpu_util_pct: u32,
@@ -3008,6 +3009,7 @@ impl GpuFacts {
             live_nvd_khz: 0x0011_bb10,  // 1162 MHz
             live_mclk_khz: default_mclk_khz,
             live_mclk_observed: false,
+            gp102_mclk_sampled: false,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
             power_limit_mw: default_pwr_mw,
             live_gpu_util_pct: 0,

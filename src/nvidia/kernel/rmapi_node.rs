@@ -2310,30 +2310,16 @@ pub(crate) unsafe fn update_live_telemetry(
                     // GP100 HBM2 PLL coefficient at FBPA site 2.
                     nv_rs_core::gpu::hbm_clock::gp100_live_mclk_khz(rd(0x90_9250))
                 }
-                Some(ChipId::Gp102)
-                    if f.pci_device_id == 0x1b06_10de
-                        && crate::adapter_start::effective_gp10x_mclk_p0(pci) != 0 =>
-                {
-                    // GP102 REFMPLL/DRAMPLL decode, sampled only while the MCLK switch is opted in.
-                    let mux_f0 = rd(0x13_73f0);
-                    let ref_coeff = rd(0x13_2024);
-                    let ref_sdm = rd(0x13_2034);
-                    let dram_coeff = rd(0x13_2004);
-                    if (mux_f0 >> 20) != 0xbad
-                        && (ref_coeff >> 20) != 0xbad
-                        && (ref_sdm >> 20) != 0xbad
-                        && (dram_coeff >> 20) != 0xbad
-                    {
-                        nv_rs_core::gpu::gp10x_mclk_p0::mclk_khz(
-                            mux_f0,
-                            ref_coeff,
-                            ref_sdm,
-                            dram_coeff,
-                        )
-                        .filter(|khz| (200_000..=6_500_000).contains(khz))
-                    } else {
-                        None
-                    }
+                Some(ChipId::Gp102) if f.pci_device_id == 0x1b06_10de => {
+                    let mode = crate::adapter_start::effective_gp10x_mclk_p0(pci);
+                    nv_rs_core::gpu::gp10x_mclk_p0::sample_gp102_mclk_telemetry(
+                        mode,
+                        &mut f.gp102_mclk_sampled,
+                        &mut f.live_mclk_khz,
+                        &mut rd,
+                    );
+                    f.live_mclk_observed = f.gp102_mclk_sampled;
+                    None
                 }
                 _ => None,
             };
