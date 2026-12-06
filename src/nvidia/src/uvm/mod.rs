@@ -34,6 +34,7 @@ pub mod perf_heuristics;
 pub mod pushbuffer;
 pub mod replayable_faults;
 pub mod status;
+pub mod sysmem_pins;
 pub mod va_space;
 
 #[cfg(test)]

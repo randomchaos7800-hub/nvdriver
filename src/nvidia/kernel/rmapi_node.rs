@@ -2252,6 +2252,69 @@ pub(crate) unsafe fn flush_gpu_l2_sysmem(_gpu_id: u32) -> nv_rs_abi::NvStatus {
     nv_rs_core::rmapi::status::OK
 }
 
+/// Pins the backing of the system-memory object `(client, handle)` (`0x3e` pages or pinned
+/// user pages) for a cached mapping of the built-in UVM node, with the counting of an exported
+/// handle (`pin_export`): freeing the object, or closing its `/dev/nvidiactl` file, then leaves
+/// the pages allocated until [`uvm_unpin_sysmem`]. NVIDIA's UVM holds a duplicate of the memory
+/// handle for the life of an external mapping for the same reason. Returns the object as it
+/// was, for the unpin. Caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_pin_sysmem(
+    client: u32,
+    handle: u32,
+) -> Option<nv_rs_core::rmapi::memory::Object> {
+    use nv_rs_core::rmapi::memory::Backing;
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let memory = &mut (&mut *ptr).classes.memory;
+        let object = memory.find(client, handle)?;
+        if !matches!(
+            object.backing,
+            Backing::System { .. } | Backing::UserPages { .. }
+        ) {
+            return None;
+        }
+        memory
+            .pin_export(object.gpu, object.backing)
+            .then_some(object)
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_pin_sysmem(
+    _client: u32,
+    _handle: u32,
+) -> Option<nv_rs_core::rmapi::memory::Object> {
+    None
+}
+
+/// Drops a pin of [`uvm_pin_sysmem`]. When nothing else holds the backing any more (the object
+/// was freed while mapped), the pages are released here as `close_full` releases those of an
+/// export: `memory::release` evicts the L2 of GPU-cacheable memory before `free_pages`. Caller
+/// holds `nv_rs_rmapi_lock`, after the mapping's PTEs were cleared, the TLB invalidated and
+/// the L2 of the mapping GPU evicted.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_unpin_sysmem(object: &nv_rs_core::rmapi::memory::Object) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return;
+        }
+        let memory = &mut (&mut *ptr).classes.memory;
+        memory.unpin_export(object.gpu, object.backing);
+        if !memory.has_backing_ref(object.gpu, object.backing) {
+            memory.release_video_scatter(object.backing);
+            nv_rs_core::rmapi::memory::release(object, &mut KernelOs);
+        }
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_unpin_sysmem(_object: &nv_rs_core::rmapi::memory::Object) {}
+
 /// Non-blocking variant of [`flush_gpu_tlb`] for `.mmap` / `vm_ops->close` paths that hold
 /// `mmap_lock` and cannot acquire `nv_rs_rmapi_lock` blocking without AB-BA inversion.
 /// Returns `true` if the flush ran, or `false` if `nv_rs_rmapi_lock` was busy (caller defers).
