@@ -644,6 +644,40 @@ static void test_removal_during_failing_poll_returns_enodata(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
+static void test_gp10x_telemetry_stamps_and_pwm_expiry(void)
+{
+    long v = 0;
+
+    reset_slot();
+    mock_poll_rc = -ENODEV;
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 23) == 0, "register gp10x telemetry slot");
+    mock_jiffies = 5000;
+    nv_rs_hwmon_update_gp10x_telemetry(23, 80000, 950000, 1582);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_power, hwmon_power_average, 0, &v) == 0 && v == 80000000,
+          "gp10x dedicated power sample is readable");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 0, &v) == 0 && v == 950,
+          "gp10x dedicated voltage sample is readable");
+    /* Let sample expire past 2 s TTL, then republish with fresh GP10x sample. */
+    mock_jiffies += 3000;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_power, hwmon_power_average, 0, &v) == -ENODATA,
+          "gp10x power sample expires after TTL");
+    nv_rs_hwmon_update_gp10x_telemetry(23, 85000, 960000, U32_MAX);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_power, hwmon_power_average, 0, &v) == 0 && v == 85000000,
+          "fresh gp10x power sample recovers after expiry");
+
+    /* PWM staleness check: fresh duty reads back, expired duty fails closed with -ENODATA. */
+    nv_rs_hwmon_update_pwm(23, 128);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_pwm, hwmon_pwm_input, 0, &v) == 0 && v == 128,
+          "fresh pwm1 reading succeeds");
+    mock_jiffies += 3000;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_pwm, hwmon_pwm_input, 0, &v) == -ENODATA,
+          "stale pwm1 returns -ENODATA after publication stops");
+    nv_rs_hwmon_update_pwm(23, 140);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_pwm, hwmon_pwm_input, 0, &v) == 0 && v == 140,
+          "pwm1 recovers on fresh publication");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -669,6 +703,8 @@ static void test_disabled_hwmon_stubs(void)
     nv_rs_hwmon_update_sample(77, &m);
     nv_rs_hwmon_mark_polled(77);
     nv_rs_hwmon_set_limits(77, 15000, 85, 95);
+    nv_rs_hwmon_update_pwm(77, 128);
+    nv_rs_hwmon_update_gp10x_telemetry(77, 80000, 950000, 1582);
     nv_rs_hwmon_unregister_dev(&mock_dev);
     CHECK(nv_rs_hwmon_register(NULL) == 0, "disabled pci register succeeds as no-op");
     nv_rs_hwmon_unregister(NULL);
@@ -705,6 +741,7 @@ int main(void)
     test_unregister_drain_skips_poll_and_keeps_gpu_id();
     test_removal_during_failing_poll_returns_enodata();
     test_temp1_label_selection();
+    test_gp10x_telemetry_stamps_and_pwm_expiry();
 #else
     test_disabled_hwmon_stubs();
 #endif

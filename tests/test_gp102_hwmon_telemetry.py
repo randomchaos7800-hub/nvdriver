@@ -25,6 +25,14 @@ typedef uint32_t u32;
 typedef int64_t s64;
 #define U32_MAX UINT32_MAX
 #define NV_RS_HWMON_MAX_GPUS 3
+enum {
+    NV_RS_HWMON_LIVE_TEMP = 0,
+    NV_RS_HWMON_LIVE_POWER = 1,
+    NV_RS_HWMON_LIVE_VOLT = 2,
+    NV_RS_HWMON_LIVE_GPC_CLK = 3,
+    NV_RS_HWMON_LIVE_COUNT = 4,
+};
+static unsigned long jiffies = 100;
 #define READ_ONCE(x) (x)
 #define smp_rmb() ((void)0)
 #define atomic_read(p) (*(p))
@@ -34,9 +42,12 @@ typedef int64_t s64;
 #define spin_unlock_irqrestore(p, flags) do { assert(*(p)); *(p) = 0; (void)(flags); } while (0)
 struct nv_rs_hwmon_slot {
     bool in_use;
+    bool removing;
     u32 gpu_id;
     int sample_lock, valid_mask, volt_mv, gpc_mhz;
     uint64_t mirror_seq;
+    unsigned long live_stamps[NV_RS_HWMON_LIVE_COUNT];
+    uint64_t pub_seq[NV_RS_HWMON_LIVE_COUNT];
     s64 power_uw;
 };
 static struct nv_rs_hwmon_slot nv_rs_hwmon_slots[NV_RS_HWMON_MAX_GPUS];
@@ -55,19 +66,43 @@ int main(void) {
     nv_rs_hwmon_slots[2].in_use = true;
     nv_rs_hwmon_slots[2].gpu_id = 8;
     nv_rs_hwmon_slots[2].valid_mask = unrelated | telemetry;
+    jiffies = 100;
     nv_rs_hwmon_update_gp10x_telemetry(7, 250000, 1062500, 1961);
     assert(target->valid_mask == (int)(unrelated | telemetry));
     assert(target->power_uw == 250000000 && target->volt_mv == 1062);
     assert(target->gpc_mhz == 1961 && target->mirror_seq == 1);
+    assert(target->live_stamps[NV_RS_HWMON_LIVE_POWER] == 100);
+    assert(target->live_stamps[NV_RS_HWMON_LIVE_VOLT] == 100);
+    assert(target->live_stamps[NV_RS_HWMON_LIVE_GPC_CLK] == 100);
+    assert(target->pub_seq[NV_RS_HWMON_LIVE_POWER] == 1);
+    assert(target->pub_seq[NV_RS_HWMON_LIVE_VOLT] == 1);
+    assert(target->pub_seq[NV_RS_HWMON_LIVE_GPC_CLK] == 1);
+    jiffies = 200;
     nv_rs_hwmon_update_gp10x_telemetry(7, 0, 0, 0);
     assert(target->valid_mask == (int)unrelated);
     assert(!target->power_uw && !target->volt_mv && !target->gpc_mhz);
     assert(target->mirror_seq == 2 && !target->sample_lock);
+    assert(target->pub_seq[NV_RS_HWMON_LIVE_POWER] == 2);
+    assert(target->pub_seq[NV_RS_HWMON_LIVE_VOLT] == 2);
+    assert(target->pub_seq[NV_RS_HWMON_LIVE_GPC_CLK] == 2);
+    jiffies = 300;
     nv_rs_hwmon_update_gp10x_telemetry(7, 125000, 900000, 1582);
     assert(target->valid_mask == (int)(unrelated | telemetry));
+    assert(target->power_uw == 125000000 && target->volt_mv == 900);
+    assert(target->gpc_mhz == 1582 && target->mirror_seq == 3);
+    assert(target->live_stamps[NV_RS_HWMON_LIVE_POWER] == 300);
+    assert(target->live_stamps[NV_RS_HWMON_LIVE_VOLT] == 300);
+    assert(target->live_stamps[NV_RS_HWMON_LIVE_GPC_CLK] == 300);
+    assert(target->pub_seq[NV_RS_HWMON_LIVE_GPC_CLK] == 3);
+    jiffies = 400;
     nv_rs_hwmon_update_gp10x_telemetry(7, 0, 0, U32_MAX);
     assert(target->valid_mask == (int)(unrelated | NV_RS_HWMON_VALID_GPC_CLK));
     assert(target->gpc_mhz == 1582 && target->mirror_seq == 4);
+    /* U32_MAX must leave GPC metadata (pub_seq and live_stamps) untouched. */
+    assert(target->pub_seq[NV_RS_HWMON_LIVE_GPC_CLK] == 3);
+    assert(target->live_stamps[NV_RS_HWMON_LIVE_GPC_CLK] == 300);
+    assert(target->pub_seq[NV_RS_HWMON_LIVE_POWER] == 4);
+    assert(target->pub_seq[NV_RS_HWMON_LIVE_VOLT] == 4);
     nv_rs_hwmon_update_gp10x_telemetry(99, 1, 1, 1);
     assert(target->mirror_seq == 4);
     assert(!nv_rs_hwmon_slots[0].mirror_seq && !nv_rs_hwmon_slots[2].mirror_seq);
