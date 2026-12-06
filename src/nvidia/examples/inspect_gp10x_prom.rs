@@ -42,6 +42,40 @@ fn parse_dec_u32_env(name: &str) -> Option<u32> {
     env::var(name).ok()?.trim().parse::<u32>().ok()
 }
 
+fn print_fll_group(fll: &[u8]) {
+    let slots = u16::from_le_bytes([fll[4], fll[5]]);
+    let obj_mask = u32::from_le_bytes([fll[8], fll[9], fll[10], fll[11]]);
+    let masters = u32::from_le_bytes([fll[0x0c], fll[0x0d], fll[0x0e], fll[0x0f]]);
+    let lut_step_uv = u32::from_le_bytes([fll[0x10], fll[0x11], fll[0x12], fll[0x13]]);
+    let lut_min_uv = u32::from_le_bytes([fll[0x14], fll[0x15], fll[0x16], fll[0x17]]);
+    let lut_entries = fll[0x18];
+    let max_min_freq_mhz = u16::from_le_bytes([fll[0x1a], fll[0x1b]]);
+    let dvco_1x_mask = u32::from_le_bytes([fll[0x20], fll[0x21], fll[0x22], fll[0x23]]);
+    println!(
+        "ClockFll::serialize_group: Ok (slots={slots}, enabled={}, mask={obj_mask:#x}, masters={masters:#x}, max_min_freq={max_min_freq_mhz} MHz, lut={lut_entries} pts @ {lut_min_uv} uV +{lut_step_uv} uV, dvco_1x={dvco_1x_mask:#x})",
+        obj_mask.count_ones()
+    );
+    for slot in 0..32usize {
+        if obj_mask & (1u32 << slot) == 0 {
+            continue;
+        }
+        let base = 0x30 + slot * 0x40;
+        let row = &fll[base..base + 0x40];
+        let id = row[4];
+        let mdiv = row[5];
+        let vin_logic = row[6];
+        let vin_sram = row[7];
+        let ref_mhz = u16::from_le_bytes([row[0x0a], row[0x0b]]);
+        let clk_domain = u32::from_le_bytes([row[0x10], row[0x11], row[0x12], row[0x13]]);
+        let ffr_mhz = u16::from_le_bytes([row[0x1e], row[0x1f]]);
+        let skip_pldiv = row[0x23];
+        let broadcast = u32::from_le_bytes([row[0x28], row[0x29], row[0x2a], row[0x2b]]);
+        println!(
+            "  FLL[{slot}]: id={id}, dom={clk_domain:#x}, mdiv={mdiv}, ref={ref_mhz} MHz, ffr={ffr_mhz} MHz, vin=({vin_logic},{vin_sram}), skip_pldiv={skip_pldiv}, broadcast={broadcast:#x}"
+        );
+    }
+}
+
 fn offline_fll_ladder_bound(fll_group: &[u8], anchor_mhz: u32, ceiling_mhz: u16) -> Option<usize> {
     let anchor_u16 = u16::try_from(anchor_mhz).ok()?;
     let scale = gp107_clock_fll::frequency_scale(fll_group, GPC2CLK, None).ok()?;
@@ -392,7 +426,7 @@ fn main() -> ExitCode {
         let mut fll_buf = vec![0u8; gp107_clock_fll::GROUP_BYTES];
         match gp107_clock_fll::serialize_group(rom, d, &mut fll_buf) {
             Ok(()) => {
-                println!("ClockFll::serialize_group: Ok");
+                print_fll_group(&fll_buf);
                 Some(fll_buf)
             }
             Err(status) => {
