@@ -67,7 +67,7 @@ impl ThermalVid {
             || min_uv == 0
             || min_uv > base_uv
             || base_uv > max_uv
-            || scale_uv == 0
+            || scale_uv < period
             || scale_uv > max_uv - base_uv
         {
             return Err(invalid());
@@ -88,10 +88,13 @@ impl ThermalVid {
         }
         let scaled = u64::from(offset) * u64::from(self.period);
         let scale = u64::from(self.scale_uv);
-        if !scaled.is_multiple_of(scale) {
+        let duty = scaled.div_ceil(scale);
+        if duty > u64::from(self.period)
+            || (duty * scale) / u64::from(self.period) != u64::from(offset)
+        {
             return Err(invalid());
         }
-        Ok((scaled / scale) as u32)
+        Ok(duty as u32)
     }
 
     pub const fn calibration(&self) -> (u32, u32, u32) {
@@ -326,7 +329,7 @@ fn programmable_clocks(rom: &[u8], bit: u32) -> Result<u32, NvStatus> {
     }
     let mut mask = 0;
     for (index, record) in records.chunks_exact(stride).enumerate() {
-        match record[0] {
+        match record[0] & 0x1f {
             0 => {}
             1 | 2 => mask |= 1 << index,
             _ => return Err(NvStatus::NOT_SUPPORTED),
@@ -522,6 +525,64 @@ mod tests {
         assert_eq!(
             u32::from_le_bytes(row[0x1c..0x20].try_into().unwrap()),
             VID_COUNT
+        );
+    }
+
+    #[test]
+    fn expected_duty_roundtrips_non_divisible_scale_and_rejects_off_grid() {
+        let mut groups = [0u8; GROUP_BYTES];
+        groups[..3].copy_from_slice(&[1, 0xff, CLASS_DEVICE]);
+        groups[DEVICES_OFFSET] = 3;
+        groups[DEVICES_OFFSET + 0x0c..DEVICES_OFFSET + 0x10]
+            .copy_from_slice(&300_000u32.to_le_bytes());
+        groups[DEVICES_OFFSET + 0x10..DEVICES_OFFSET + 0x14]
+            .copy_from_slice(&1_300_001u32.to_le_bytes());
+        groups[DEVICES_OFFSET + 0x1c..DEVICES_OFFSET + 0x20]
+            .copy_from_slice(&160u32.to_le_bytes());
+        groups[DEVICES_OFFSET + 0x20..DEVICES_OFFSET + 0x24]
+            .copy_from_slice(&300_000u32.to_le_bytes());
+        groups[DEVICES_OFFSET + 0x24..DEVICES_OFFSET + 0x28]
+            .copy_from_slice(&1_000_001u32.to_le_bytes());
+        groups[DEVICES_OFFSET + 0x28..DEVICES_OFFSET + 0x2c].copy_from_slice(&4u32.to_le_bytes());
+        let vid = ThermalVid::from_groups(&groups).unwrap();
+        let (duty, uv) = vid.readback(160, 64).unwrap();
+        assert_eq!((duty, uv), (64, 700_000));
+        assert_eq!(vid.expected_duty(uv), Ok(64));
+        assert_eq!(vid.expected_duty(uv + 1), Err(invalid()));
+        assert_eq!(vid.expected_duty(uv - 1), Err(invalid()));
+    }
+
+    #[test]
+    fn programmable_clocks_masks_upper_domain_usage_bits() {
+        // Minimal ROM with BIT header + Clock ('C' v2) token pointing to a v1.0 domain table.
+        let mut rom = [0u8; 0x100];
+        let bit = 0x20usize;
+        rom[bit..bit + 6].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[bit + 8] = 12; // header size
+        rom[bit + 9] = 6; // token size
+        rom[bit + 10] = 1; // token count
+        // Clock token ('C' = 0x43, version 2, size 12, ptr 0x40).
+        rom[bit + 12] = b'C';
+        rom[bit + 13] = 2;
+        rom[bit + 14..bit + 16].copy_from_slice(&12u16.to_le_bytes());
+        rom[bit + 16..bit + 18].copy_from_slice(&0x40u16.to_le_bytes());
+        // Clock token body at 0x40: domain table pointer at offset 8 -> 0x60.
+        rom[0x48..0x4c].copy_from_slice(&0x60u32.to_le_bytes());
+        // Domain table at 0x60: version 0x10, header size 7, entry size 9, 2 entries.
+        rom[0x60] = 0x10;
+        rom[0x61] = 7;
+        rom[0x62] = 9;
+        rom[0x63] = 2;
+        // Entry 0: usage 0x81 (MASTER with upper flag bit set); Entry 1: usage 0x00 (FIXED).
+        rom[0x67] = 0x81;
+        rom[0x67 + 9] = 0x00;
+        assert_eq!(programmable_clocks(&rom, bit as u32), Ok(0b01));
+
+        // Unsupported low-5-bit usage (0x83 -> 3) still fails closed.
+        rom[0x67] = 0x83;
+        assert_eq!(
+            programmable_clocks(&rom, bit as u32),
+            Err(NvStatus::NOT_SUPPORTED)
         );
     }
 

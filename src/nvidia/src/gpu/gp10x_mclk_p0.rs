@@ -1896,12 +1896,12 @@ mod tests {
     }
 
     #[test]
-    fn teardown_reports_a_core_restore_failure_and_still_tries_the_voltage() {
+    fn teardown_reports_a_core_restore_failure_and_keeps_rail_voltage_raised() {
         let (outcome, events, n, clock_changed, voltage_changed) =
             teardown(false, false, Ok(()), true, Err(NvStatus(0x40)), Ok(()));
         assert_eq!(outcome, TeardownOutcome::CoreRestoreFailed(NvStatus(0x40)));
-        assert_eq!(&events[..n], &["readback", "core", "voltage"]);
-        assert!(clock_changed && !voltage_changed);
+        assert_eq!(&events[..n], &["readback", "core"]);
+        assert!(clock_changed && voltage_changed);
     }
 
     #[test]
@@ -2153,7 +2153,7 @@ mod tests {
             },
         );
         assert_eq!(res, Err(NvStatus(0x40)));
-        assert_eq!(calls, 2);
+        assert_eq!(calls, 1);
         assert!(!failed && !raised && clock_changed && voltage_changed);
     }
 

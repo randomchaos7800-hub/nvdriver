@@ -109,11 +109,10 @@ impl State {
         flags: u32,
         duration: u32,
     ) -> Result<(), NvStatus> {
+        validate_control(flags, duration)?;
         match (flags, duration) {
             (ACQUIRE_CUDA, PERMANENT) => self.acquire(owner, policy),
             (CLEAR_CUDA, 0) => self.release(owner, 1),
-            (ACQUIRE_CUDA, value) if value > MAX_FINITE_SECONDS => Err(NvStatus::INVALID_ARGUMENT),
-            (0x11, _) | (0x13, _) => Err(NvStatus::INVALID_ARGUMENT),
             _ => Err(NvStatus::NOT_SUPPORTED),
         }
     }
