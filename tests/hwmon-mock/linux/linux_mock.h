@@ -87,6 +87,8 @@ enum hwmon_sensor_types {
 #define hwmon_power_average 1
 #define hwmon_power_cap 2
 #define hwmon_in_input 1
+#define hwmon_pwm_input 1
+#define U32_MAX UINT32_MAX
 #define BIT(x) (1UL << (x))
 #define HWMON_T_INPUT BIT(0)
 #define HWMON_T_MAX BIT(1)
@@ -94,6 +96,7 @@ enum hwmon_sensor_types {
 #define HWMON_P_AVERAGE BIT(0)
 #define HWMON_P_CAP BIT(1)
 #define HWMON_I_INPUT BIT(0)
+#define HWMON_PWM_INPUT BIT(0)
 struct hwmon_channel_info { enum hwmon_sensor_types type; const u32 *config; };
 #define HWMON_CHANNEL_INFO(stype, ...) \
     &(struct hwmon_channel_info){ .type = hwmon_##stype, .config = (u32[]){ __VA_ARGS__ } }
@@ -113,7 +116,18 @@ void hwmon_device_unregister(struct device *hwmon);
 #define PTR_ERR(p) ((int)(long)(p))
 
 struct pci_bus { unsigned char number; };
-struct pci_dev { struct pci_bus *bus; unsigned int devfn; struct device dev; };
+struct pci_dev {
+    struct pci_bus *bus;
+    unsigned int devfn;
+    unsigned short vendor;
+    unsigned short device;
+    struct device dev;
+};
+static inline bool dev_is_pci(const struct device *dev) { (void)dev; return false; }
+static inline struct pci_dev *to_pci_dev(const struct device *dev)
+{
+    return (struct pci_dev *)((char *)dev - offsetof(struct pci_dev, dev));
+}
 static inline int pci_domain_nr(struct pci_bus *bus) { (void)bus; return 0; }
 #define PCI_SLOT(devfn) (((devfn) >> 3) & 0x1f)
 
