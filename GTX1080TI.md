@@ -25,7 +25,7 @@ A second board (ASUS, a different VBIOS) has confirmed the memory clock, fan cur
 
 The base is upstream PR #332 (the Pascal runtime) plus [#545](https://github.com/nvdriver/nvdriver/pull/545) (the GTX 1080 Ti on top of it). On top of that, each feature has its own module option. The `gp10x_*` options in the table are **off by default** and limited to `10de:1b06`. PCIe retraining is automatic, and `gp102_cold_post` and the other global GP102 parameters below apply to every GP102 card.
 
-One option comes from the #332 runtime, not from this branch: `gp107_pmu_runtime_clock_control` is **on by default** on every Pascal chip the runtime serves (GP102/GP104/GP106/GP107). It raises the rail and clocks through the signed PMU around each CUDA context and restores them afterwards (bring-up notes `4c470033` / `4c470035`). The 1080 Ti results here all run with it on. `=0` keeps the card at its boot clocks.
+One option comes from the #332 runtime, not from this branch: `gp107_pmu_runtime_clock_control` (on by default). On GP102 and GP107 it lets the signed PMU raise the rail and the GPC, XBAR and SYS clocks when CUDA asks for performance, and restore them afterwards; that is the 1080 Ti's base clock raise, and `gp10x_mclk_p0` / `gp10x_boost3` add to it. On other Pascal chips (GP104, GP106) it currently does nothing: the runtime starts without clock control and the card stays at its boot clocks. `=0` forces that path on GP102/GP107 too. Raises show in `dmesg` as bring-up notes `4c4701b3`, restores as `4c4701ae`.
 
 | Option | What it does | Upstream |
 |---|---|---|
