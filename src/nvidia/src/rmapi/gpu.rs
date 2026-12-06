@@ -2458,6 +2458,180 @@ impl GrFloorsweeping {
     }
 }
 
+/// Hardware framebuffer, L2 cache, and DRAM bus geometry for pre-GSP GPUs
+/// (`NV2080_CTRL_CMD_FB_GET_INFO_V2` indices `0xb`, `0xd`, `0x19`, `0x1a`, `0x1b`, `0x22`, `0x23`),
+/// matching 580.178.04 (`_nv044749rm`, `_nv044750rm`, `_nv044759rm`, `_nv044799rm`, `_nv044800rm`,
+/// `_nv044940rm`, `_nv044942rm`, `_nv044963rm`, `_nv044964rm`, `_nv045280rm`, `_nv045286rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FbGeometry {
+    /// `NV2080_CTRL_FB_INFO_INDEX_BUS_WIDTH` (`0xb`), in bits.
+    pub bus_width: u32,
+    /// `NV2080_CTRL_FB_INFO_INDEX_RAM_TYPE` (`0xd`, `NV2080_CTRL_FB_INFO_RAM_TYPE_*`).
+    pub ram_type: u32,
+    /// `NV2080_CTRL_FB_INFO_INDEX_FBP_COUNT` (`0x19`).
+    pub fbp_count: u32,
+    /// `NV2080_CTRL_FB_INFO_INDEX_FBP_MASK` (`0x1a`).
+    pub fbp_mask: u32,
+    /// `NV2080_CTRL_FB_INFO_INDEX_L2CACHE_SIZE` (`0x1b`), in bytes.
+    pub l2_cache_bytes: u32,
+    /// `NV2080_CTRL_FB_INFO_INDEX_LTC_COUNT` (`0x22`).
+    pub ltc_count: u32,
+    /// `NV2080_CTRL_FB_INFO_INDEX_LTS_COUNT` (`0x23`).
+    pub lts_count: u32,
+}
+
+impl FbGeometry {
+    /// BAR0 registers required by [`Self::from_registers`].
+    pub const REGISTERS: [u32; 11] = [
+        0x0002_2438, // [0] NV_PTOP_SCAL_NUM_FBPS
+        0x0002_243c, // [1] NV_PTOP_SCAL_NUM_FBPAS
+        0x0002_1d38, // [2] NV_FUSE_STATUS_OPT_FBP
+        0x0002_1c14, // [3] NV_FUSE_STATUS_OPT_FBIO
+        0x0002_1c00, // [4] NV_FUSE_STATUS_OPT_HALF_FBPA
+        0x0012_006c, // [5] NV_PPRIV_MASTER_RING_ENUMERATE_RESULTS_L2 (active LTC count)
+        0x0017_e480, // [6] NV_PLTCG_LTCS_LTSS_CBC_PARAM (slices/LTC in [31:28])
+        0x0014_058c, // [7] NV_PLTCG_LTC0_LTS0_TSTG_INFO_1 (Pascal/Volta unicast)
+        0x0017_e58c, // [8] NV_PLTCG_LTCS_LTSS_TSTG_INFO_1 (Pascal/Volta broadcast fallback)
+        0x009a_0590, // [9] NV_PFB_FBPA_FBIO_BROADCAST (Pascal/Volta, _nv045584rm)
+        0x0010_f590, // [10] NV_PFB_FBPA_FBIO_BROADCAST (Maxwell, _nv045583rm)
+    ];
+
+    /// Fallback GV100 (Tesla V100 HBM2) geometry used when hardware registers have not been read.
+    pub const fn gv100_default() -> Self {
+        Self {
+            bus_width: 0x1000,
+            ram_type: 0x0f,
+            fbp_count: 8,
+            fbp_mask: 0xff,
+            l2_cache_bytes: 0x60_0000,
+            ltc_count: 0x10,
+            lts_count: 0x40,
+        }
+    }
+
+    /// Decodes live pre-GSP framebuffer, L2, and bus-width geometry from [`Self::REGISTERS`].
+    /// Returns `None` if any required register reads as a PRI error (`0xbadxxxxx` / `0xffffffff`)
+    /// or zero (e.g. before cold-POST Devinit completes).
+    pub fn from_registers(boot0: u32, words: &[u32; Self::REGISTERS.len()]) -> Option<Self> {
+        let valid = |v: u32| (v >> 20) != 0xbad && v != u32::MAX;
+        let arch = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
+        if !matches!(arch, 0x110 | 0x120 | 0x130 | 0x140) {
+            return None;
+        }
+        if !valid(words[0]) || !valid(words[1]) || !valid(words[2]) || !valid(words[3]) {
+            return None;
+        }
+        let num_fbps = words[0] & 0x1f;
+        let num_fbpas = words[1] & 0x1f;
+        if num_fbps == 0 || num_fbps > 16 || num_fbpas == 0 || num_fbpas > 31 {
+            return None;
+        }
+        let fbp_mask = (!words[2]) & ((1u32 << num_fbps) - 1);
+        let fbp_count = fbp_mask.count_ones();
+        if fbp_count == 0 {
+            return None;
+        }
+        let fbio_mask = (!words[3]) & ((1u32 << num_fbpas) - 1);
+        if fbio_mask == 0 {
+            return None;
+        }
+        if !valid(words[4]) {
+            return None;
+        }
+        let opt_half_fbpa = words[4];
+        let mut active_subpartitions = 0u32;
+        for i in 0..num_fbpas {
+            if (fbio_mask & (1u32 << i)) != 0 {
+                let is_half = ((opt_half_fbpa >> i) & 1) != 0;
+                active_subpartitions += if is_half { 1 } else { 2 };
+            }
+        }
+        let fbio_bc = if matches!(arch, 0x110 | 0x120) {
+            words[10]
+        } else {
+            words[9]
+        };
+        if !valid(fbio_bc) {
+            return None;
+        }
+        let ram_type =
+            crate::gpu::gddr5x_timings::DramType::from_fbio_ddr_mode((fbio_bc & 0x0f) as u8)
+                .nv2080_ram_type();
+        // A zero or unknown DDR_MODE (e.g. before cold-POST Devinit completes) is rejected
+        // first, on every chip.
+        if ram_type == 0 {
+            return None;
+        }
+        // GP100 (arch 0x130, impl 0) is HBM2 on every board, but its FBIO broadcast reads
+        // DDR_MODE 0xb (0x9a0590 = 0xd0b on two Tesla P100 PCIe 16 GB), which the table above
+        // maps to HBM1; 580.178.04 answers NV2080_CTRL_FB_INFO_RAM_TYPE_HBM2 (0xf) there.
+        let ram_type = if arch == 0x130 && ((boot0 >> 20) & 0xf) == 0 {
+            0x0f
+        } else {
+            ram_type
+        };
+        // `_nv044799rm` / `_nv044800rm`: HBM1 (0xe) / HBM2 (0xf) = 128 bits per subpartition;
+        // GDDR5 / GDDR5X / SDDR3 / etc. = 32 bits per subpartition.
+        let bus_width = if ram_type == 0x0e || ram_type == 0x0f {
+            active_subpartitions.saturating_mul(128)
+        } else {
+            active_subpartitions.saturating_mul(32)
+        };
+        if !valid(words[5]) {
+            return None;
+        }
+        let ltc_count = words[5] & 0x1f;
+        if ltc_count == 0 {
+            return None;
+        }
+        let (lts_count, l2_cache_bytes) = if arch == 0x110 {
+            // GM10x Maxwell 1 (`_nv044940rm` + `_nv044963rm`): 16 ways * 128 sets * 128 B = 256 KiB/slice.
+            let slices_per_ltc = if valid(words[6]) && (words[6] >> 28) != 0 {
+                words[6] >> 28
+            } else {
+                4
+            };
+            let lts = ltc_count.saturating_mul(slices_per_ltc);
+            (lts, lts.saturating_mul(256 * 1024))
+        } else if arch == 0x120 {
+            // GM20x Maxwell 2 (`_nv044940rm` + `_nv044964rm`): 16 ways * 64 sets * 128 B = 128 KiB/slice.
+            let slices_per_ltc = if valid(words[6]) && (words[6] >> 28) != 0 {
+                words[6] >> 28
+            } else {
+                4
+            };
+            let lts = ltc_count.saturating_mul(slices_per_ltc);
+            (lts, lts.saturating_mul(128 * 1024))
+        } else {
+            // Pascal / Volta (`_nv044942rm`): `TSTG_INFO_1` [20:16] = slices/LTC, [15:0] = KiB/slice.
+            let tstg1_ok = |v: u32| valid(v) && (v & 0xffff) != 0 && ((v >> 16) & 0x1f) != 0;
+            let tstg1 = if tstg1_ok(words[7]) {
+                words[7]
+            } else if tstg1_ok(words[8]) {
+                words[8]
+            } else {
+                return None;
+            };
+            let slices_per_ltc = (tstg1 >> 16) & 0x1f;
+            let slice_size_kb = tstg1 & 0xffff;
+            let lts = ltc_count.saturating_mul(slices_per_ltc);
+            (lts, lts.saturating_mul(slice_size_kb).saturating_mul(1024))
+        };
+        if lts_count == 0 || l2_cache_bytes == 0 {
+            return None;
+        }
+        Some(Self {
+            bus_width,
+            ram_type,
+            fbp_count,
+            fbp_mask,
+            l2_cache_bytes,
+            ltc_count,
+            lts_count,
+        })
+    }
+}
+
 /// What the original's probe and attach leave in the GPU object for the commands above.
 /// The register-derived fields are named with the routine that fills them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2493,6 +2667,8 @@ pub struct GpuFacts {
     /// Pascal: PES masks the graphics bring-up read and made its SM order from
     /// (`gpu::pascal_sm_order`); `0x2080121b` answers that order. `None` on other chips.
     pub gr_pes: Option<crate::gpu::pascal_sm_order::PesMasks>,
+    /// Pre-GSP framebuffer, L2 cache, and DRAM bus geometry read from BAR0 (`0x20801301`/`0x20801303`).
+    pub fb_geo: Option<FbGeometry>,
     /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
     pub ecc_enabled: bool,
     /// Active GV100 NVLink link bitmask from `NV_PNVL_LINK_STATE` (`0xa10000 + 0x8000 * i`,
@@ -2509,6 +2685,8 @@ pub struct GpuFacts {
     /// Live VBIOS revision from PROM BIT `'B'` (`BIOSDATA`) token (e.g. `0x8800_8000` + `0x01`).
     pub bios_version: u32,
     pub bios_oem_version: u8,
+    /// Per-board P0 / Boost clock ratings parsed from PROM VBIOS (`BIT 'C'` + `BIT 'P'`).
+    pub vbios_clocks: Option<crate::rmapi::nvml_ctrl::VbiosP0Clocks>,
     /// The VBIOS ECC gate (OBJVBIOS+0x2c2 / +0x53c bit 0 in 580.178.04): `Some(bit)` from
     /// PROM BIT `'i'` v2 data byte `0x43` (`nvml_ctrl::read_prom_vbios_ecc_capable`), `None`
     /// where stock leaves the gate unset or it was not read. `Some(false)` makes
@@ -2523,6 +2701,9 @@ pub struct GpuFacts {
     pub live_nvd_khz: u32,
     pub live_mclk_khz: u32,
     pub gp102_mclk_sampled: bool,
+    /// True once `live_mclk_khz` has been populated from live hardware telemetry rather than
+    /// the `GpuFacts::new` architecture seed.
+    pub live_mclk_observed: bool,
     pub live_power_mw: u32,
     pub power_limit_mw: u32,
     pub live_gpu_util_pct: u32,
@@ -2759,6 +2940,7 @@ impl GpuFacts {
             bars: None,
             gr_fs: None,
             gr_pes: None,
+            fb_geo: None,
             ecc_enabled: false,
             active_nvlink_mask: 0,
             nvlink_links: [crate::gpu::nvlink::NvlinkLiveLinkInfo {
@@ -2773,6 +2955,7 @@ impl GpuFacts {
             uuid: [0; 16],
             bios_version: 0x8800_4300,
             bios_oem_version: 0x03,
+            vbios_clocks: None,
             vbios_ecc_capable: None,
             live_gpc_khz: base_gpc_khz,
             live_xbar_khz: 0x0012_c4b0, // 1230 MHz
@@ -2780,6 +2963,7 @@ impl GpuFacts {
             live_nvd_khz: 0x0011_bb10,  // 1162 MHz
             live_mclk_khz: default_mclk_khz,
             gp102_mclk_sampled: false,
+            live_mclk_observed: false,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
             power_limit_mw: default_pwr_mw,
             live_gpu_util_pct: 0,
@@ -2899,6 +3083,11 @@ impl GpuFacts {
     fn is_quadro_p2000_mobile(&self) -> bool {
         self.pci_device_id == 0x1cba_10de && matches!(self.arch(), [0x130, 7, _])
     }
+    /// Tesla P100 (`GP100`, `0x130:0`).
+    pub fn is_gp100(&self) -> bool {
+        let [architecture, implementation, _] = self.arch();
+        (architecture, implementation) == (0x130, 0)
+    }
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
         matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()
@@ -3014,6 +3203,16 @@ fn physical_pre_gsp_without_kernel_nvlink(gpu: &GpuFacts) -> bool {
         && !gpu.props.is_virtual
         && crate::gpu::nvlink::pre_gsp_kernel_nvlink_present(architecture, implementation)
             == Some(false)
+}
+
+/// `0x2080a097` on GP100: the two words stock 580.178.04 puts after a domain's percentage on a
+/// Tesla P100 (recorded under a compute load, the same on two boards). No public header names them.
+const fn gp100_utilization_v2_extra(domain: u32) -> Option<(u32, u32)> {
+    match domain {
+        0x1000 => Some((40, 20)),
+        0x10 => Some((58, 29)),
+        _ => None,
+    }
 }
 
 /// 0x800289 `NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE` (8 bytes): mode word and the GRID
@@ -3332,12 +3531,14 @@ pub fn fb_info_v2(bars: &PciBars, allocated_vram_bytes: u64, params: &mut [u8]) 
 /// Evaluates a single `NV2080_CTRL_FB_INFO` index entry for `fb_info_v1` / `fb_info_v2`.
 fn fb_info_entry(
     bars: &PciBars,
+    fb_geo: Option<FbGeometry>,
     usable_vram_bytes: u64,
     explicit_heap_bytes: Option<u64>,
     allocated_vram_bytes: u64,
     largest_free_bytes: Option<u64>,
     idx: u32,
 ) -> Option<u32> {
+    let geo = fb_geo.unwrap_or_else(FbGeometry::gv100_default);
     let ram_kib = if usable_vram_bytes >= (1u64 << 20) {
         (usable_vram_bytes >> 10).min(u64::from(u32::MAX)) as u32
     } else if bars.bar1_size >= (1u64 << 30) {
@@ -3368,14 +3569,14 @@ fn fb_info_entry(
         0x9 => heap_kib,
         0x12 => largest_free_kib,
         0x16 => free_kib,
-        0xb => 0x1000, // 4096-bit HBM2 bus width
-        0xd => 0xf,    // HBM2
+        0xb => geo.bus_width,
+        0xd => geo.ram_type,
         0x10 | 0x17 | 0x18 | 0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
-        0x19 => 8,         // FBP / partition count
-        0x1a => 0xff,      // active LTC mask
-        0x1b => 0x60_0000, // 6 MiB L2 cache
-        0x22 => 0x10,      // compbit backing store
-        0x23 => 0x40,      // page size / stride
+        0x19 => geo.fbp_count,
+        0x1a => geo.fbp_mask,
+        0x1b => geo.l2_cache_bytes,
+        0x22 => geo.ltc_count,
+        0x23 => geo.lts_count,
         0x3b => 0xffff_ffff,
         _ => return None,
     };
@@ -3403,6 +3604,7 @@ pub fn fb_info_v2_with_heap(
 ) -> NvStatus {
     fb_info_v2_with_stats(
         bars,
+        None,
         usable_vram_bytes,
         explicit_heap_bytes,
         allocated_vram_bytes,
@@ -3413,6 +3615,7 @@ pub fn fb_info_v2_with_heap(
 
 fn fb_info_v2_with_stats(
     bars: &PciBars,
+    fb_geo: Option<FbGeometry>,
     usable_vram_bytes: u64,
     explicit_heap_bytes: Option<u64>,
     allocated_vram_bytes: u64,
@@ -3427,6 +3630,7 @@ fn fb_info_v2_with_stats(
         let idx = get(params, 4 + 8 * i);
         let Some(val) = fb_info_entry(
             bars,
+            fb_geo,
             usable_vram_bytes,
             explicit_heap_bytes,
             allocated_vram_bytes,
@@ -3451,6 +3655,7 @@ pub fn fb_info_v1_with_usable(
 ) -> NvStatus {
     fb_info_v1_with_stats(
         bars,
+        None,
         usable_vram_bytes,
         None,
         allocated_vram_bytes,
@@ -3462,6 +3667,7 @@ pub fn fb_info_v1_with_usable(
 
 fn fb_info_v1_with_stats(
     bars: &PciBars,
+    fb_geo: Option<FbGeometry>,
     usable_vram_bytes: u64,
     explicit_heap_bytes: Option<u64>,
     allocated_vram_bytes: u64,
@@ -3480,6 +3686,7 @@ fn fb_info_v1_with_stats(
         let idx = get(nested, 8 * i);
         let Some(val) = fb_info_entry(
             bars,
+            fb_geo,
             usable_vram_bytes,
             explicit_heap_bytes,
             allocated_vram_bytes,
@@ -5572,6 +5779,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         bytes: u64,
         write_only: bool,
         bar1: bool,
+        compat_window: bool,
     ) -> NvStatus {
         let Some(device) = self
             .device_above(object)
@@ -5602,6 +5810,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     bytes,
                     write_only,
                     bar1,
+                    compat_window,
                 },
                 p2p: 0,
                 duped: false,
@@ -5765,6 +5974,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     cache: request.cache,
                     gpu_cacheable: request.gpu_cacheable,
                     kernel_mapped: request.kernel_mapping,
+                    shared: false,
                 },
                 p2p: 0,
                 duped: false,
@@ -5843,19 +6053,23 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 .map(|e| e.space_id)
         };
         let GpuClasses { memory, spaces, .. } = &mut *self.classes;
-        let range =
-            match memory.virtual_alloc_with_reserved(&mut reply, &heap, gsp_reserved, |c, s| {
-                match target_space_id {
-                    Some(id) => spaces
-                        .iter()
-                        .flatten()
-                        .any(|e| e.client == c && e.handle == s && e.space_id == id),
-                    None => c == object.client && s == 0,
-                }
-            }) {
-                Ok(range) => range,
-                Err(status) => return status,
-            };
+        let range = match memory.virtual_alloc_reserved_matching(
+            &mut reply,
+            &heap,
+            gsp_reserved,
+            None,
+            is_gsp_rm,
+            |c, _, s| match target_space_id {
+                Some(id) => spaces
+                    .iter()
+                    .flatten()
+                    .any(|e| e.client == c && e.handle == s && e.space_id == id),
+                None => c == object.client && s == 0,
+            },
+        ) {
+            Ok(range) => range,
+            Err(status) => return status,
+        };
         if let (true, Some(range)) = (reserves, range) {
             let size = range.last - range.base + 1;
             if self.os.reserve_page_tables(device.gpu_id, range.base, size) != status::OK {
@@ -5870,6 +6084,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         space: handle,
                         range: Some(range),
                         pte_kind: 0,
+                        page_size: 0,
                         sparse: false,
                     },
                     p2p: 0,
@@ -5894,6 +6109,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             reply[32..36].copy_from_slice(&u32::from(virt_kind).to_le_bytes());
         }
         let sparse = (get(&reply, 8) & memory::FLAG_SPARSE) != 0;
+        let virt_page_size = memory::virtual_selected_page_size(params, is_gsp_rm);
         copy_block(&mut params[..memory::PARAMS], &reply);
         self.memory_entry(
             object,
@@ -5906,6 +6122,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     space: handle,
                     range,
                     pte_kind: virt_kind,
+                    page_size: virt_page_size,
                     sparse,
                 },
                 p2p: 0,
@@ -6006,11 +6223,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     || !self
                         .gpus
                         .facts(gpu)
-                        .is_some_and(|facts| facts.arch()[0] == 0x130)
+                        .is_some_and(|facts| matches!(facts.arch()[0], 0x110 | 0x120 | 0x130))
                 {
                     return status::NOT_SUPPORTED;
                 }
-                // A framebuffer-backed Pascal channel maps its USERD through BAR1.
+                // A framebuffer-backed Maxwell/Pascal channel maps its USERD through BAR1.
                 memory::ADDR_SPACE_FBMEM
             }
             // An object without a GPU behind it.
@@ -6859,6 +7076,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             space: h_vaspace,
                             range: None,
                             pte_kind: 0,
+                            page_size: 0,
                             sparse: false,
                         },
                         p2p: 0,
@@ -6873,17 +7091,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             memory::CLASS_VIDEO => self.video_memory(object, params),
             memory::CLASS_SYSTEM => self.system_memory(object, params),
             // `NV01_MEMORY_LOCAL_PRIVILEGED` (`0x3f`, `regmemConstruct_IMPL`): BAR0 register space.
-            // Matches `regmemConstruct_IMPL` admin check so unprivileged clients cannot map BAR0.
+            // NOT admin-gated: the stock userspace GL driver issues exactly this
+            // allocation (RM_ALLOC_MEMORY class 0x3f, 0x10000 bytes) inside
+            // eglCreateContext for every unprivileged client, and stock RM allows it
+            // ([O] ioctl trace, round 38: root status 0x0, uid-1000 status 0x1b here
+            // caused EGL_BAD_ALLOC). Denying it breaks all non-root GL.
             0x3f => {
-                if !scope.caller.admin {
-                    return status::INSUFFICIENT_PERMISSIONS;
-                }
                 let bar0_size = self
                     .device_above(object)
                     .and_then(|d| self.gpus.facts_mut(d.gpu_id))
                     .and_then(|f| f.bars)
                     .map_or(0x100_0000, |b| b.bar0_size.max(0x100_0000));
-                self.register_window(object, 0, bar0_size, false, false)
+                self.register_window(object, 0, bar0_size, false, false, true)
             }
             // `NV01_MEMORY_LOCAL_USER` (`0xc2`, `_rmAllocMemoryLocalUser`): full-FB alias handle
             // returning FB byte length in `params[0..8]` without reserving VRAM heap.
@@ -6922,15 +7141,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let base = if is_gsp { 0xbb_0000 } else { 0x81_0000 };
                 // NV_HOPPER_USERMODE_A_PARAMS: bBar1Mapping, bPriv
                 let bar1 = object.class >= 0xc661 && params.first().is_some_and(|b| *b != 0);
-                self.register_window(object, base, 0x1_0000, true, bar1)
+                self.register_window(object, base, 0x1_0000, true, bar1, false)
             }
             // NvDisplay `DispSfUser` (`*71`, `kdispGetDisplaySfUserBaseAndSize_v03_00`: BAR0 0x6f0000, 4 KiB)
             // and `DispCapabilities` (`*73`, `kdispGetDisplayCapsBaseAndSize_v03_00`: BAR0 0x640000, 4 KiB).
             0xc371 | 0xc671 | 0xc771 | 0xc971 | 0xca71 | 0xcb71 => {
-                self.register_window(object, 0x6f_0000, 0x1000, false, false)
+                self.register_window(object, 0x6f_0000, 0x1000, false, false, false)
             }
             0xc373 | 0xc573 | 0xc673 | 0xc773 | 0xc973 | 0xca73 | 0xcb73 => {
-                self.register_window(object, 0x64_0000, 0x1000, false, false)
+                self.register_window(object, 0x64_0000, 0x1000, false, false, false)
             }
             // NvDisplay Core / Window / WindowImm / CursorImm channels: register BAR0 user-area
             // window (`_nv040100rm`) so kernel/userspace `NvRmMapMemory` maps PUT/GET registers.
@@ -6955,6 +7174,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         u64::from(a.size),
                         false,
                         false,
+                        false,
                     ),
                     _ => self.child(object, Kind::BinaryApi),
                 };
@@ -6976,7 +7196,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(&mut synth, 64, 0x4000);
                 self.system_memory(object, &mut synth)
             }
-            memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false, false),
+            memory::CLASS_SUBDEVICE_MASTER => {
+                self.register_window(object, 0, 0x1000, false, false, false)
+            }
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
             channel::CLASS_SHARE => self.context_share(object, params),
             channel::CLASS_CHANNEL
@@ -7771,6 +7993,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             if method.id == CMD_FB_INFO_V1 {
                                 fb_info_v1_with_stats(
                                     bars,
+                                    gpu.fb_geo,
                                     usable_vram,
                                     explicit_heap,
                                     used,
@@ -7781,6 +8004,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             } else {
                                 fb_info_v2_with_stats(
                                     bars,
+                                    gpu.fb_geo,
                                     usable_vram,
                                     explicit_heap,
                                     used,
@@ -8085,16 +8309,32 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let orig_flag = get(params, 8) & 0x1000_0000;
                 put(params, 8, 0x4 | orig_flag);
                 put(params, 12, 0x1); // P0
-                let (base_gpc_khz, boost_gpc_khz, default_mclk_khz) =
-                    GpuFacts::arch_clock_defaults(gpu.boot0);
+                let (base_gpc_khz, boost_gpc_khz, cuda_max_gpc_khz, p0_mclk_khz) =
+                    match gpu.vbios_clocks {
+                        Some(c) => (
+                            c.base_gpc_khz,
+                            c.boost_gpc_khz,
+                            c.cuda_max_gpc_khz,
+                            c.p0_mclk_khz,
+                        ),
+                        None => {
+                            let (base, boost, mclk) = GpuFacts::arch_clock_defaults(gpu.boot0);
+                            (base, boost, boost, mclk)
+                        }
+                    };
                 let gpc_khz = match idx {
-                    1 | 3 => boost_gpc_khz,
+                    1 => cuda_max_gpc_khz,
+                    3 => boost_gpc_khz,
                     _ => base_gpc_khz,
                 };
-                let mclk_khz = if gpu.live_mclk_khz >= 400_000 {
-                    gpu.live_mclk_khz
-                } else {
-                    default_mclk_khz
+                // Virtual P-state P0/CUDA_MAX reports the P0 maximum MCLK rather than an idle P8
+                // clock (e.g. 405 MHz on GP102 GDDR5X, #631), while still reflecting P0 overclocks
+                // above the VBIOS/arch baseline (e.g. GV100 HBM2 at 1107 MHz vs 877.5 MHz stock).
+                // Before a live hardware sample arrives, do not let the arch seed override a lower
+                // VBIOS P0 MCLK rating.
+                let mclk_khz = match gpu.vbios_clocks {
+                    Some(c) if !gpu.live_mclk_observed => c.p0_mclk_khz,
+                    _ => p0_mclk_khz.max(gpu.live_mclk_khz),
                 };
                 for i in 0..count {
                     let base = 20 + i * 16;
@@ -8288,18 +8528,33 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if num_domains == 0 || num_domains > 32 || num_clk_samples > 32 {
                     return status::INVALID_ARGUMENT;
                 }
+                // GP100: nvidia-smi 580.178.04 asks a Tesla P100 for utilization.gpu as domain
+                // 0x1000 (and utilization.memory as 0x10). Stock answers it with the GPU
+                // utilization, two more words per domain and its own tail [O].
+                let gp100 = gpu.is_gp100();
                 for i in 0..num_domains {
                     let dom = get(params, 4 + 16 * i);
                     let pct = match dom {
                         0x1 => gpu.live_gpu_util_pct.min(100),
                         0x10 => gpu.live_mem_util_pct.min(100),
+                        0x1000 if gp100 => gpu.live_gpu_util_pct.min(100),
                         0x20 | 0x1000 | 0x10_0000 => 0,
                         _ => return status::INVALID_ARGUMENT,
                     };
                     put(params, 8 + 16 * i, pct);
+                    if let Some((first, second)) = gp100_utilization_v2_extra(dom).filter(|_| gp100)
+                    {
+                        put(params, 12 + 16 * i, first);
+                        put(params, 16 + 16 * i, second);
+                    }
                 }
-                put(params, 0x488, 166_667); // samplingPeriodUs
-                put(params, 0x48c, 1); // bValid
+                if gp100 {
+                    put(params, 0x488, 167_000); // samplingPeriodUs
+                    put(params, 0x48c, 0); // bValid
+                } else {
+                    put(params, 0x488, 166_667); // samplingPeriodUs
+                    put(params, 0x48c, 1); // bValid
+                }
                 status::OK
             }
             // 0x20800513 `_nv058657rm` [A]: NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2 (1432 bytes).

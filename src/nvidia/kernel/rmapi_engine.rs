@@ -4876,6 +4876,8 @@ impl Engine for LiveEngine {
             1 if self.has_gp107_graphics() => {
                 self.gp107_graphics.as_ref().map(|saved| saved.graphics_runlist)
             }
+            // Maxwell: CE2 (engine 11) is GRCE and shares runlist 0 with GR0.
+            11 if matches!(self.arch_mode, EngineArchMode::Maxwell(_)) => Some(0),
             9..=17
                 if matches!(
                     self.arch_mode,

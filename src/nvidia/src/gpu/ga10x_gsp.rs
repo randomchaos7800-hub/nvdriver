@@ -251,6 +251,28 @@ pub fn find_fwsec_for_arch(rom: &[u8], want_v2: bool) -> Result<VbiosFwsec> {
     find_fwsec_inner(rom, Some(want_v2))
 }
 
+/// Selects the FWSEC descriptor for `family`, returning `(vbios_fwsec, is_v2)`:
+/// - Turing (`Tu10x` / `Tu11x`): V2 only.
+/// - `Ga100` (A100 PCIe 40 GB `#584`): V3 if present, otherwise falls back to V2
+///   (matching stock `kern_vbios.c:1067-1082` + `kgspExecuteHsFalcon_TU102` for `GA100`).
+/// - GA10x / AD10x+: V3 only (never selects V2 when a dual-descriptor VBIOS carries both).
+pub fn find_fwsec_for_family(
+    rom: &[u8],
+    family: GspFirmwareChipFamily,
+) -> Result<(VbiosFwsec, bool)> {
+    if is_turing(family) {
+        return find_fwsec_for_arch(rom, true).map(|v| (v, true));
+    }
+    if family == GspFirmwareChipFamily::Ga100 {
+        return match find_fwsec_for_arch(rom, false) {
+            Ok(v) => Ok((v, false)),
+            Err(Error::NotFound) => find_fwsec_for_arch(rom, true).map(|v| (v, true)),
+            Err(e) => Err(e),
+        };
+    }
+    find_fwsec_for_arch(rom, false).map(|v| (v, false))
+}
+
 fn find_fwsec_inner(rom: &[u8], want_v2: Option<bool>) -> Result<VbiosFwsec> {
     if rd16(rom, 0)? != ROM_SIG {
         return Err(Error::BadMagic);
@@ -1514,9 +1536,28 @@ pub const fn pci_config_mirror_for_family(
     }
 }
 
-/// What `GSP_SET_SYSTEM_INFO` carries from the PCI device (nouveau `r535_gsp_rpc_set_system_info`
-/// & stock 580.178.04 `kgspPopulateGspRmInitMessage` / `GspSystemInfo`).
+/// `HYPERVISOR_TYPE` enum values from 580.178.04 `nv-hypervisor.h:31-38`.
+/// Note that `0` is `OS_HYPERVISOR_XEN` — bare metal MUST send `HYPERVISOR_UNKNOWN` (`4`).
+pub const HYPERVISOR_XEN: u32 = 0;
+pub const HYPERVISOR_VMWARE: u32 = 1;
+pub const HYPERVISOR_HYPERV: u32 = 2;
+pub const HYPERVISOR_KVM: u32 = 3;
+pub const HYPERVISOR_UNKNOWN: u32 = 4;
+
+/// `BUSINFO` (`g_chipset_nvoc.h:220-227`, 10 bytes with trailing alignment pad): PCI IDs of the
+/// first host bridge (`FHBBusInfo` at `+0x8a`) and chipset (`chipsetIDInfo` at `+0x94`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BusInfo {
+    pub device_id: u16,
+    pub vendor_id: u16,
+    pub subdevice_id: u16,
+    pub subvendor_id: u16,
+    pub revision_id: u8,
+}
+
+/// What `GSP_SET_SYSTEM_INFO` carries from the PCI device (nouveau `r535_gsp_rpc_set_system_info`
+/// & stock 580.178.04 `rpcGspSetSystemInfo_v17_00` / `clSyncWithGsp` / `GspSystemInfo`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SystemInfo {
     pub bar0: u64,
     pub bar1: u64,
@@ -1532,12 +1573,62 @@ pub struct SystemInfo {
     pub subsystem_vendor: u16,
     pub subsystem_device: u16,
     pub revision: u8,
+    /// `OOR_ARCH` (`g_gpu_nvoc.h:362-366`): 0 = X86_64, 3 = AARCH64, 4 = NONE.
+    pub oor_arch: u8,
     pub behind_bridge: bool,
     pub flr_supported: bool,
     pub bar0_64b: bool,
+    pub upstream_l0s_unsupported: bool,
+    pub upstream_l1_unsupported: bool,
+    pub upstream_address_valid: bool,
+    pub fhb_bus_info: BusInfo,
+    pub chipset_id_info: BusInfo,
+    /// `HYPERVISOR_TYPE` (`nv-hypervisor.h:31-38`): 4 (`HYPERVISOR_UNKNOWN`) on bare metal.
+    pub hypervisor_type: u32,
     pub is_passthru: bool,
     pub link_cap: u32,
     pub host_page_size: u64,
+}
+
+impl Default for SystemInfo {
+    fn default() -> Self {
+        Self {
+            bar0: 0,
+            bar1: 0,
+            bar3: 0,
+            io: 0,
+            bdf: 0,
+            max_user_va: 0,
+            pci_config_mirror_base: 0,
+            pci_config_mirror_size: 0,
+            vendor: 0,
+            device: 0,
+            subsystem_vendor: 0,
+            subsystem_device: 0,
+            revision: 0,
+            oor_arch: 0,
+            behind_bridge: false,
+            flr_supported: false,
+            bar0_64b: false,
+            upstream_l0s_unsupported: false,
+            upstream_l1_unsupported: false,
+            upstream_address_valid: false,
+            fhb_bus_info: BusInfo::default(),
+            chipset_id_info: BusInfo::default(),
+            hypervisor_type: HYPERVISOR_UNKNOWN,
+            is_passthru: false,
+            link_cap: 0,
+            host_page_size: 0,
+        }
+    }
+}
+
+fn write_bus_info(out: &mut [u8], off: usize, b: &BusInfo) -> Result<()> {
+    wr16(out, off, b.device_id)?;
+    wr16(out, off + 2, b.vendor_id)?;
+    wr16(out, off + 4, b.subdevice_id)?;
+    wr16(out, off + 6, b.subvendor_id)?;
+    wr8(out, off + 8, b.revision_id)
 }
 
 pub fn write_system_info(out: &mut [u8], s: &SystemInfo) -> Result<()> {
@@ -1557,10 +1648,17 @@ pub fn write_system_info(out: &mut [u8], s: &SystemInfo) -> Result<()> {
         u32::from(s.subsystem_device) << 16 | u32::from(s.subsystem_vendor),
     )?;
     wr32(out, 0x60, u32::from(s.revision))?;
-    wr64(out, 0x70, 1)?; // clPdbProperties bit 0 (PCIe root port / sysmem access)
+    wr8(out, 0x68, s.oor_arch)?; // oorArch
+    wr64(out, 0x70, 1)?; // clPdbProperties bit 0 (PDB_PROP_CL_PCIE_CONFIG_ACCESSIBLE)
     wr8(out, 0x7c, u8::from(s.behind_bridge))?; // bGpuBehindBridge
     wr8(out, 0x7d, u8::from(s.flr_supported))?; // bFlrSupported
     wr8(out, 0x7e, u8::from(s.bar0_64b))?; // b64bBar0Supported
+    wr8(out, 0x84, u8::from(s.upstream_l0s_unsupported))?; // bUpstreamL0sUnsupported
+    wr8(out, 0x85, u8::from(s.upstream_l1_unsupported))?; // bUpstreamL1Unsupported
+    wr8(out, 0x89, u8::from(s.upstream_address_valid))?; // upstreamAddressValid
+    write_bus_info(out, 0x8a, &s.fhb_bus_info)?; // FHBBusInfo
+    write_bus_info(out, 0x94, &s.chipset_id_info)?; // chipsetIDInfo
+    wr32(out, 0x344, s.hypervisor_type)?; // hypervisorType (4 = OS_HYPERVISOR_UNKNOWN)
     wr8(out, 0x34a, u8::from(s.is_passthru))?; // bIsPassthru
     wr32(out, 0x384, s.link_cap)?; // PCI_EXP_LNKCAP
     wr64(out, 0x398, s.host_page_size)
@@ -1712,6 +1810,12 @@ pub struct StaticInfo {
     /// The client heap: the largest region that is not protected, less its reserved part.
     pub heap_base: u64,
     pub heap_limit: u64,
+    /// GSP-RM 615: the heap size the stock CPU-RM reports for this region table (`fb_heap_gmc::pma_total`); 0 when
+    /// not known (580).
+    pub pma_total: u64,
+    /// GSP-RM 615: `BRANDING_IS_TESLA` of the static config (`bIsTesla`, `gpuIsTeslaBranded`); false when not
+    /// decoded (580).
+    pub is_tesla: bool,
 }
 
 fn hex_digit(c: u8) -> Option<u8> {
@@ -2028,6 +2132,27 @@ mod tests {
     }
 
     #[test]
+    fn find_fwsec_for_family_falls_back_to_v2_on_ga100_only() {
+        let mut rom = rom_with_fwsec();
+        rom[0x304] = 0x05;
+        for (i, v) in V2.iter().enumerate() {
+            wr32(&mut rom, 0x400 + 4 * i, *v).unwrap();
+        }
+        // V2-only PROM (A100 PCIe 40 GB, #584): Turing and GA100 accept V2; GA10x refuses it.
+        let (v_tu, is_v2_tu) = find_fwsec_for_family(&rom, GspFirmwareChipFamily::Tu10x).unwrap();
+        assert!(is_v2_tu);
+        assert_eq!(v_tu.desc, 0x400);
+        let (v_ga100, is_v2_ga100) =
+            find_fwsec_for_family(&rom, GspFirmwareChipFamily::Ga100).unwrap();
+        assert!(is_v2_ga100);
+        assert_eq!(v_ga100.desc, 0x400);
+        assert_eq!(
+            find_fwsec_for_family(&rom, GspFirmwareChipFamily::Ga10x),
+            Err(Error::NotFound)
+        );
+    }
+
+    #[test]
     fn vga_workspace_past_the_end_of_fb_is_refused() {
         assert!(fb_layout(8192, u32::MAX).is_err());
         assert_eq!(
@@ -2313,6 +2438,20 @@ mod tests {
         assert_eq!(ga100.frts_size, 0);
 
         let mut buf = vec![0u8; SYSTEM_INFO_BYTES];
+        let fhb = BusInfo {
+            device_id: 0x4668,
+            vendor_id: 0x8086,
+            subdevice_id: 0x7d25,
+            subvendor_id: 0x1462,
+            revision_id: 0x02,
+        };
+        let chipset = BusInfo {
+            device_id: 0x1c46,
+            vendor_id: 0x8086,
+            subdevice_id: 0x7d25,
+            subvendor_id: 0x1462,
+            revision_id: 0x05,
+        };
         let s = SystemInfo {
             bdf: (1u64 << 32) | (0xb3 << 8) | 2,
             pci_config_mirror_base: 0x09_2000,
@@ -2320,6 +2459,12 @@ mod tests {
             behind_bridge: true,
             flr_supported: true,
             bar0_64b: true,
+            upstream_l0s_unsupported: true,
+            upstream_l1_unsupported: false,
+            upstream_address_valid: true,
+            fhb_bus_info: fhb,
+            chipset_id_info: chipset,
+            hypervisor_type: HYPERVISOR_KVM,
             is_passthru: true,
             link_cap: 0x0043_f104,
             host_page_size: 4096,
@@ -2333,8 +2478,26 @@ mod tests {
         assert_eq!(buf[0x7c], 1);
         assert_eq!(buf[0x7d], 1);
         assert_eq!(buf[0x7e], 1);
+        assert_eq!(buf[0x84], 1);
+        assert_eq!(buf[0x85], 0);
+        assert_eq!(buf[0x89], 1);
+        assert_eq!(rd16(&buf, 0x8a).unwrap(), 0x4668);
+        assert_eq!(rd16(&buf, 0x8c).unwrap(), 0x8086);
+        assert_eq!(rd16(&buf, 0x8e).unwrap(), 0x7d25);
+        assert_eq!(rd16(&buf, 0x90).unwrap(), 0x1462);
+        assert_eq!(buf[0x92], 0x02);
+        assert_eq!(rd16(&buf, 0x94).unwrap(), 0x1c46);
+        assert_eq!(rd16(&buf, 0x96).unwrap(), 0x8086);
+        assert_eq!(buf[0x9c], 0x05);
+        assert_eq!(rd32(&buf, 0x344).unwrap(), HYPERVISOR_KVM);
         assert_eq!(buf[0x34a], 1);
         assert_eq!(rd32(&buf, 0x384).unwrap(), 0x0043_f104);
+
+        // Bare-metal default must encode OS_HYPERVISOR_UNKNOWN (4), never OS_HYPERVISOR_XEN (0).
+        let mut bm = vec![0u8; SYSTEM_INFO_BYTES];
+        write_system_info(&mut bm, &SystemInfo::default()).unwrap();
+        assert_eq!(rd32(&bm, 0x344).unwrap(), HYPERVISOR_UNKNOWN);
+        assert_eq!(bm[0x34a], 0);
     }
 
     #[test]

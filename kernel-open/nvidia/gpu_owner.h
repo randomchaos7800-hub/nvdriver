@@ -3,6 +3,9 @@
 #define NV_RS_GPU_OWNER_H
 #include "gpu_bridge.h"
 struct nv_rs_gpu_owner;
+/* Open/remove path tracing (bring-up diagnostics, issue #24). */
+int nv_rs_open_trace_enabled(void);
+void nv_rs_open_trace(const char *where);
 /* External GPU references pin module text; driver base refs do not. The final
  * put runs in active VFS/probe or exit-joined work context, which keeps current
  * callback code alive through the return after module_put. */
