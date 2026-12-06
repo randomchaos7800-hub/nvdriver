@@ -29,7 +29,15 @@ unsafe fn nv_rs_pci_upstream_max_gen(_: *mut c_void) -> u32 { 3 }
 static TLS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(3);
 unsafe fn nv_rs_pci_upstream_get_target_gen(_: *mut c_void) -> u32 { TLS.load(core::sync::atomic::Ordering::Relaxed) }
 unsafe fn nv_rs_pci_upstream_set_target_gen(_: *mut c_void, value: u32) -> i32 { TLS.store(value, core::sync::atomic::Ordering::Relaxed); 0 }
-unsafe fn nv_rs_bringup_note(_: *mut c_void, _: u32, _: u32) {}
+static LAST_SWITCH_NOTE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static LAST_RESTORE_NOTE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+unsafe fn nv_rs_bringup_note(_: *mut c_void, code: u32, value: u32) {
+    if code == NOTE_LEGACY_PCIE_SWITCH {
+        LAST_SWITCH_NOTE.store(value, core::sync::atomic::Ordering::Relaxed);
+    } else if code == NOTE_LEGACY_PCIE_RESTORE {
+        LAST_RESTORE_NOTE.store(value, core::sync::atomic::Ordering::Relaxed);
+    }
+}
 unsafe fn nv_rs_os_busy_us(_: u32) {}
 fn status_errno(_: NvStatus) -> i32 { -5 }
 const NOTE_LEGACY_PCIE_SWITCH: u32 = 0;
@@ -48,7 +56,7 @@ fn no_touch_blocks_new_retraining_but_allows_cleanup() {
     let slot = xp_link_slot(9010).unwrap();
     save_xp_link(slot, Some(XpLinkSwitchOutcome { before: PcieSpeed::Gen1,
         target: PcieSpeed::Gen3, after: PcieSpeed::Gen2, width: 16, before_width: 16, changed: true,
-        saved_upstream_tls: Some(1), saved_registers: Some([0; 3]) }));
+        saved_upstream_tls: Some(1), saved_registers: Some([0; 3]), pending_controls: None }));
     REQUEST.store(PCIE_GEN_NO_TOUCH, core::sync::atomic::Ordering::Relaxed);
     let pci = core::ptr::null_mut();
     assert_eq!(apply_xp_pcie_gen_override(pci, &mut ForbiddenIo, PcieSpeed::Gen3, true, slot), Ok(()));
@@ -174,12 +182,16 @@ fn volta_prepare_restores_pending_baseline_before_stages_even_with_no_touch() {
         changed: true,
         saved_upstream_tls: Some(1),
         saved_registers: Some([regs.link_cfg0, regs.xv0, regs.b8c0]),
+        pending_controls: None,
     };
     save_xp_link(slot, Some(saved));
     regs.lcs = (regs.lcs & !(0xf << 16)) | (3 << 16);
     regs.stuck_directive = true;
     assert_eq!(prepare_volta_xp_link(pci, &mut regs, 9, slot), Err(-5));
-    assert_eq!(saved_xp_link(slot), Some(saved));
+    assert_eq!(
+        saved_xp_link(slot).unwrap().pending_controls,
+        Some([0xe000_0015, 0x0064_0003])
+    );
 
     regs.stuck_directive = false;
     regs.link_cfg0 &= !XP_LINK_CONFIG_DIRECTIVE_MASK;
@@ -208,6 +220,7 @@ fn orderly_unbind_retry_restores_pending_xp_and_bridge_tls() {
         changed: true,
         saved_upstream_tls: Some(1),
         saved_registers: Some([regs.link_cfg0, regs.xv0, regs.b8c0]),
+        pending_controls: None,
     };
     save_xp_link(slot, Some(saved));
     regs.lcs = (regs.lcs & !(0xf << 16)) | (3 << 16);
@@ -238,6 +251,7 @@ fn auto_skips_unavailable_xp_capability_after_settling_recovery_but_aborts_dead_
         changed: true,
         saved_upstream_tls: None,
         saved_registers: Some([regs.link_cfg0, regs.xv0, regs.b8c0]),
+        pending_controls: None,
     };
     save_xp_link(slot, Some(saved));
     regs.lcs = (regs.lcs & !(0xf << 16)) | (3 << 16);
@@ -251,6 +265,66 @@ fn auto_skips_unavailable_xp_capability_after_settling_recovery_but_aborts_dead_
     assert_eq!(apply_xp_pcie_gen_override(pci, &mut regs, PcieSpeed::Gen3, true, slot), Err(-5));
     assert_eq!(regs.writes, writes_before);
     unsafe { nv_rs_retire_link_recovery(9033); }
+}
+
+#[test]
+fn busy_cleanup_wait_tracks_pending_controls_and_restores_after_settle() {
+    let _guard = xp_recovery_tests::RECOVERY_TEST_LOCK.lock().unwrap();
+    use core::sync::atomic::Ordering::Relaxed;
+    let pci = core::ptr::null_mut();
+    REQUEST.store(0, Relaxed);
+    TLS.store(3, Relaxed);
+
+    // 1. Apply-side stuck directive: retained baseline records pending_controls and notes
+    //    flag NOTE_LEGACY_PCIE_PENDING_RECOVERY instead of reporting controls unwound.
+    let slot = xp_link_slot(9034).unwrap();
+    let mut regs = MockXpRegs::gp102_gen1_x16();
+    let (orig_cfg, orig_xv0, orig_b8c0) = (regs.link_cfg0, regs.xv0, regs.b8c0);
+    regs.stuck_directive = true;
+    assert_eq!(apply_xp_pcie_gen_override(pci, &mut regs, PcieSpeed::Gen3, true, slot), Err(-5));
+    assert_eq!(
+        LAST_SWITCH_NOTE.load(Relaxed),
+        0x8000_0000 | NOTE_LEGACY_PCIE_PENDING_RECOVERY | NvStatus::STATE_IN_USE.0
+    );
+    assert_eq!(
+        LAST_RESTORE_NOTE.load(Relaxed),
+        0x8000_0000 | NOTE_LEGACY_PCIE_PENDING_RECOVERY | NvStatus::STATE_IN_USE.0
+    );
+    let retained = saved_xp_link(slot).unwrap();
+    assert_eq!(retained.pending_controls, Some([orig_xv0, orig_b8c0]));
+    assert_eq!(regs.xv0, orig_xv0 | XVE_PRIV_XV_0_CYA_ASPM_MASK);
+    assert_eq!(regs.b8c0, orig_b8c0 | XP_DL_CYA_1_SPEED_CHANGE_BIT);
+
+    // Once directive settles, existing retry restores both temporary controls and clears slot.
+    regs.stuck_directive = false;
+    regs.link_cfg0 &= !XP_LINK_CONFIG_DIRECTIVE_MASK;
+    assert_eq!(retry_xp_link_recovery_with_io(9034, pci, &mut regs), Ok(()));
+    assert!(saved_xp_link(slot).is_none());
+    assert_eq!((regs.link_cfg0, regs.xv0, regs.b8c0), (orig_cfg, orig_xv0, orig_b8c0));
+    unsafe { nv_rs_retire_link_recovery(9034); }
+
+    // 2. Teardown-side stuck directive: retained baseline is updated with pending_controls
+    //    and restored once settled.
+    let slot2 = xp_link_slot(9035).unwrap();
+    let mut regs2 = MockXpRegs::gp102_gen1_x16();
+    assert_eq!(apply_xp_pcie_gen_override(pci, &mut regs2, PcieSpeed::Gen3, true, slot2), Ok(()));
+    assert_eq!(saved_xp_link(slot2).unwrap().pending_controls, None);
+    regs2.stuck_directive = true;
+    assert_eq!(restore_xp_pcie_link(pci, &mut regs2, PcieSpeed::Gen3, slot2), Err(-5));
+    assert_eq!(
+        LAST_RESTORE_NOTE.load(Relaxed),
+        0x8000_0000 | NOTE_LEGACY_PCIE_PENDING_RECOVERY | NvStatus::STATE_IN_USE.0
+    );
+    assert_eq!(
+        saved_xp_link(slot2).unwrap().pending_controls,
+        Some([orig_xv0, orig_b8c0])
+    );
+    regs2.stuck_directive = false;
+    regs2.link_cfg0 &= !XP_LINK_CONFIG_DIRECTIVE_MASK;
+    assert_eq!(retry_xp_link_recovery_with_io(9035, pci, &mut regs2), Ok(()));
+    assert!(saved_xp_link(slot2).is_none());
+    assert_eq!((regs2.link_cfg0, regs2.xv0, regs2.b8c0), (orig_cfg, orig_xv0, orig_b8c0));
+    unsafe { nv_rs_retire_link_recovery(9035); }
 }
 '''
 imports = 'use nv_rs_core::gpu::{pcie_bif::*, registers::RegisterIo};\n'

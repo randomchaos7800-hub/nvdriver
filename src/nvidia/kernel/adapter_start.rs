@@ -1656,6 +1656,8 @@ struct RetainedXpLinks(
     >,
 );
 
+const NOTE_LEGACY_PCIE_PENDING_RECOVERY: u32 = 0x4000_0000;
+
 // The registry lock serializes table access; the adapter open owner serializes MMIO.
 unsafe impl Sync for RetainedXpLinks {}
 
@@ -1758,7 +1760,18 @@ fn apply_xp_pcie_gen_override<R: nv_rs_core::gpu::registers::RegisterIo>(
         }
         Ok(None) => Ok(()),
         Err(status) => {
-            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_SWITCH, 0x8000_0000 | status.0) };
+            let pending_flag = if recovery.is_some_and(|saved| saved.pending_controls.is_some()) {
+                NOTE_LEGACY_PCIE_PENDING_RECOVERY
+            } else {
+                0
+            };
+            unsafe {
+                nv_rs_bringup_note(
+                    pci,
+                    NOTE_LEGACY_PCIE_SWITCH,
+                    0x8000_0000 | pending_flag | status.0,
+                )
+            };
             if recovery.is_none() {
                 return Err(status_errno(status));
             }
@@ -1849,11 +1862,11 @@ fn restore_xp_pcie_link<R: nv_rs_core::gpu::registers::RegisterIo>(
     device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
     slot: XpLinkSlot,
 ) -> Result<(), i32> {
-    let Some(saved) = saved_xp_link(slot) else {
+    let Some(mut saved) = saved_xp_link(slot) else {
         return Ok(());
     };
     let result = nv_rs_core::gpu::pcie_bif::restore_xp_pcie_link_with_upstream(
-        saved,
+        &mut saved,
         device_max,
         |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
         io,
@@ -1864,7 +1877,15 @@ fn restore_xp_pcie_link<R: nv_rs_core::gpu::registers::RegisterIo>(
             save_xp_link(slot, None);
             ((out.before as u32) << 16) | ((out.after as u32) << 8) | u32::from(out.width)
         }
-        Err(status) => 0x8000_0000 | status.0,
+        Err(status) => {
+            save_xp_link(slot, Some(saved));
+            let pending_flag = if saved.pending_controls.is_some() {
+                NOTE_LEGACY_PCIE_PENDING_RECOVERY
+            } else {
+                0
+            };
+            0x8000_0000 | pending_flag | status.0
+        }
     };
     unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_RESTORE, note) };
     result.map(|_| ()).map_err(status_errno)
@@ -1946,6 +1967,7 @@ mod xp_recovery_tests {
             changed: true,
             saved_upstream_tls: Some(1),
             saved_registers: Some([0x480000, 0x1234, 0x5678]),
+            pending_controls: None,
         }
     }
 

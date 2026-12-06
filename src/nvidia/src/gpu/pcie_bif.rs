@@ -174,6 +174,7 @@ pub struct XpLinkSwitchOutcome {
     pub changed: bool,
     pub saved_upstream_tls: Option<u32>,
     pub saved_registers: Option<[u32; 3]>,
+    pub pending_controls: Option<[u32; 2]>,
 }
 
 /// Encodes `NV_XP_PL_LINK_CONFIG_0[19:18]` (`MAX_LINK_RATE`) for Gen1–Gen3
@@ -334,6 +335,7 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
             changed: false,
             saved_upstream_tls: None,
             saved_registers: None,
+            pending_controls: None,
         }));
     }
 
@@ -353,6 +355,7 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
         changed: true,
         saved_upstream_tls: None,
         saved_registers: Some(registers),
+        pending_controls: None,
     };
     *recovery = Some(saved);
     if req_gen != 0
@@ -369,7 +372,13 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
             return Err(NvStatus(0x5b));
         }
     }
-    match bif.switch_xp_link_speed(io, target, delay_us) {
+    match bif.switch_xp_link_with_pending(
+        io,
+        target,
+        None,
+        &mut delay_us,
+        Some(&mut saved.pending_controls),
+    ) {
         Ok(mut out) => {
             out.before = saved.before;
             out.before_width = saved.before_width;
@@ -378,10 +387,12 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
                 || saved.saved_upstream_tls.is_some();
             out.saved_upstream_tls = saved.saved_upstream_tls;
             out.saved_registers = saved.saved_registers;
+            out.pending_controls = None;
             *recovery = Some(out);
             Ok(Some(out))
         }
         Err(status) => {
+            *recovery = Some(saved);
             if let Some(prev) = saved.saved_upstream_tls {
                 if set_upstream_tls(prev) != 0 {
                     return Err(NvStatus(0x5b));
@@ -394,23 +405,53 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
 
 /// Restores a previously changed XP PCIe link speed and any saved upstream bridge `LNKCTL2.TLS`.
 pub fn restore_xp_pcie_link_with_upstream<R: RegisterIo>(
-    saved: XpLinkSwitchOutcome,
+    saved: &mut XpLinkSwitchOutcome,
     device_max: PcieSpeed,
     mut set_upstream_tls: impl FnMut(u32) -> i32,
     io: &mut R,
     mut delay_us: impl FnMut(u32),
 ) -> Result<XpLinkSwitchOutcome, NvStatus> {
     let bif = PcieBifState::new(device_max.min(PcieSpeed::Gen3));
-    let res = bif.switch_xp_link(io, saved.before, Some(saved.before_width), &mut delay_us);
+    let mut res_pending = saved.pending_controls;
+    let res = bif.switch_xp_link_with_pending(
+        io,
+        saved.before,
+        Some(saved.before_width),
+        &mut delay_us,
+        Some(&mut res_pending),
+    );
     let mut cleanup = Ok(());
     if let Some([cfg, xv0, b8c0]) = saved.saved_registers {
+        let [ctrl_xv0, ctrl_b8c0] = res_pending.unwrap_or([xv0, b8c0]);
         cleanup = wait_xp_idle(io, &mut delay_us).and_then(|_| {
             let cfg_restore = write_xp_verified(io, NV_XP_PL_LINK_CONFIG_0, cfg);
-            let dl = write_xp_verified(io, NV_XP_DL_CYA_1, b8c0);
-            let aspm = write_xp_verified(io, NV_XVE_PRIV_XV_0, xv0);
+            let dl = write_xp_verified(io, NV_XP_DL_CYA_1, ctrl_b8c0);
+            let aspm = write_xp_verified(io, NV_XVE_PRIV_XV_0, ctrl_xv0);
+            if dl.is_err() || aspm.is_err() {
+                res_pending.get_or_insert([ctrl_xv0, ctrl_b8c0]);
+            } else {
+                res_pending = None;
+            }
             cfg_restore.and(dl).and(aspm)
         });
+    } else if let Some([ctrl_xv0, ctrl_b8c0]) = res_pending {
+        cleanup = wait_xp_idle(io, &mut delay_us).and_then(|_| {
+            let dl = write_xp_verified(io, NV_XP_DL_CYA_1, ctrl_b8c0);
+            let aspm = write_xp_verified(io, NV_XVE_PRIV_XV_0, ctrl_xv0);
+            if dl.is_ok() && aspm.is_ok() {
+                res_pending = None;
+            }
+            dl.and(aspm)
+        });
     }
+    saved.pending_controls = res_pending;
+    let cleanup = cleanup.map_err(|err| {
+        if err == NvStatus(0x65) && saved.pending_controls.is_some() {
+            NvStatus::STATE_IN_USE
+        } else {
+            err
+        }
+    });
     if let Some(prev_tls) = saved.saved_upstream_tls {
         if set_upstream_tls(prev_tls) != 0 {
             return Err(NvStatus(0x5b));
@@ -428,6 +469,7 @@ pub fn restore_xp_pcie_link_with_upstream<R: RegisterIo>(
     }
     Ok(XpLinkSwitchOutcome {
         width: saved.before_width,
+        pending_controls: None,
         ..out
     })
 }
@@ -592,29 +634,31 @@ impl PcieBifState {
     /// (`NV_XP_PL_LINK_CONFIG_0` `0x8c040` LTSSM `CHANGE_SPEED` directive), masking ASPM
     /// CYAs (`0x88150`) and setting `0x8b8c0` bit 2 for the duration of the transition.
     /// Restores temporary controls and the original rate/width on failure once XP is idle.
-    /// Pending directives fail closed; callers retain recovery state (`gv100_link.rs:46-148`,
-    /// Nouveau `nvkm/subdev/pci/gk104.c:127-147`).
+    /// If a directive stays busy through the cleanup wait, returns `NvStatus::STATE_IN_USE`
+    /// without unwinding the temporary controls so callers retain pending hardware recovery
+    /// (`gv100_link.rs:46-148`, Nouveau `nvkm/subdev/pci/gk104.c:127-147`).
     pub fn switch_xp_link_speed(
         &self,
         io: &mut impl RegisterIo,
         target: PcieSpeed,
-        delay_us: impl FnMut(u32),
+        mut delay_us: impl FnMut(u32),
     ) -> Result<XpLinkSwitchOutcome, NvStatus> {
-        self.switch_xp_link(io, target, None, delay_us)
+        self.switch_xp_link_with_pending(io, target, None, &mut delay_us, None)
     }
 
-    fn switch_xp_link(
+    fn switch_xp_link_with_pending(
         &self,
         io: &mut impl RegisterIo,
         target: PcieSpeed,
         target_width: Option<u8>,
-        mut delay_us: impl FnMut(u32),
+        delay_us: &mut impl FnMut(u32),
+        pending_controls: Option<&mut Option<[u32; 2]>>,
     ) -> Result<XpLinkSwitchOutcome, NvStatus> {
         if target > self.max_speed {
             return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
         }
         let rate_bits = xp_rate_bits(target).ok_or(NvStatus(0x1f))?;
-        let initial_cfg = wait_xp_idle(io, &mut delay_us)?;
+        let initial_cfg = wait_xp_idle(io, delay_us)?;
         let lcs = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
         if lcs == u32::MAX {
             return Err(NvStatus(0x5b)); // NV_ERR_OPERATING_SYSTEM
@@ -633,6 +677,7 @@ impl PcieBifState {
                 changed: false,
                 saved_upstream_tls: None,
                 saved_registers: None,
+                pending_controls: None,
             });
         }
 
@@ -681,7 +726,7 @@ impl PcieBifState {
             let mut reached = false;
             let mut final_width = width;
             for _ in 0..11 {
-                wait_xp_idle(io, &mut delay_us)?;
+                wait_xp_idle(io, delay_us)?;
                 io.write32(NV_XP_PL_LINK_CONFIG_0, trigger)?;
                 let mut settled = false;
                 for _ in 0..1000 {
@@ -714,11 +759,25 @@ impl PcieBifState {
             Ok((observed, final_width))
         })();
 
-        wait_xp_idle(io, &mut delay_us)?;
+        if let Err(err) = wait_xp_idle(io, delay_us) {
+            if let Some(pending) = pending_controls {
+                pending.get_or_insert([saved_xv0, saved_b8c0]);
+            }
+            return Err(if err == NvStatus(0x65) {
+                NvStatus::STATE_IN_USE
+            } else {
+                err
+            });
+        }
         let dl_restore = write_xp_verified(io, NV_XP_DL_CYA_1, saved_b8c0);
         let aspm_restore = write_xp_verified(io, NV_XVE_PRIV_XV_0, saved_xv0);
+        if dl_restore.is_err() || aspm_restore.is_err() {
+            if let Some(pending) = pending_controls {
+                pending.get_or_insert([saved_xv0, saved_b8c0]);
+            }
+        }
         let rollback = if switch_res.is_err() || dl_restore.is_err() || aspm_restore.is_err() {
-            wait_xp_idle(io, &mut delay_us)
+            wait_xp_idle(io, delay_us)
                 .and_then(|_| write_xp_verified(io, NV_XP_PL_LINK_CONFIG_0, initial_cfg))
         } else {
             Ok(())
@@ -734,6 +793,7 @@ impl PcieBifState {
             changed: after != before || final_width != width,
             saved_upstream_tls: None,
             saved_registers: None,
+            pending_controls: None,
         })
     }
 
@@ -1257,7 +1317,7 @@ mod tests {
     fn xp_auto_switches_gp102_gen1_to_gen3_and_restores_controls_and_link() {
         let mut regs = MockXpRegs::gp102_gen1_x16();
         let mut up_writes = 0u32;
-        let out = apply_xp_pcie_gen_override_with_upstream(
+        let mut out = apply_xp_pcie_gen_override_with_upstream(
             0,
             true,
             PcieSpeed::Gen3,
@@ -1284,6 +1344,7 @@ mod tests {
                 changed: true,
                 saved_upstream_tls: None,
                 saved_registers: Some([0x8008_5800, 0xe000_0015, 0x0064_0003]),
+                pending_controls: None,
             }
         );
         assert_eq!(up_writes, 0);
@@ -1297,7 +1358,7 @@ mod tests {
 
         // Teardown downshift Gen3 -> Gen1 restores original link speed and controls.
         let down =
-            restore_xp_pcie_link_with_upstream(out, PcieSpeed::Gen3, |_| 0, &mut regs, |_| {})
+            restore_xp_pcie_link_with_upstream(&mut out, PcieSpeed::Gen3, |_| 0, &mut regs, |_| {})
                 .unwrap();
         assert_eq!(down.before, PcieSpeed::Gen3);
         assert_eq!(down.after, PcieSpeed::Gen1);
@@ -1448,7 +1509,7 @@ mod tests {
         let mut regs = MockXpRegs::gp102_gen1_x16();
         let mut bridge_tls = 1u32;
         let init_tls = bridge_tls;
-        let out = apply_xp_pcie_gen_override_with_upstream(
+        let mut out = apply_xp_pcie_gen_override_with_upstream(
             3,
             false,
             PcieSpeed::Gen3,
@@ -1468,7 +1529,7 @@ mod tests {
         assert_eq!(out.saved_upstream_tls, Some(1));
         assert_eq!(bridge_tls, 3);
         let restored = restore_xp_pcie_link_with_upstream(
-            out,
+            &mut out,
             PcieSpeed::Gen3,
             |v| {
                 bridge_tls = v;
@@ -1613,28 +1674,40 @@ mod tests {
                 |_| {},
                 &mut recovery
             ),
-            Err(NvStatus(0x65))
+            Err(NvStatus::STATE_IN_USE)
         );
         assert_eq!(regs.triggers, 1);
-        let saved = recovery.unwrap();
+        let mut saved = recovery.unwrap();
         assert_eq!(saved.before, PcieSpeed::Gen1);
         assert_eq!(saved.saved_upstream_tls, Some(1));
         assert_eq!(saved.saved_registers.unwrap()[0], 0x8008_5800);
+        assert_eq!(saved.pending_controls, Some([0xe000_0015, 0x0064_0003]));
         let controls = (regs.xv0, regs.b8c0);
         assert_ne!(controls, (0xe000_0015, 0x0064_0003));
-        assert!(restore_xp_pcie_link_with_upstream(
-            saved,
-            PcieSpeed::Gen3,
-            |_| 0,
-            &mut regs,
-            |_| {}
-        )
-        .is_err());
+        assert_eq!(
+            restore_xp_pcie_link_with_upstream(
+                &mut saved,
+                PcieSpeed::Gen3,
+                |_| 0,
+                &mut regs,
+                |_| {}
+            ),
+            Err(NvStatus::STATE_IN_USE)
+        );
+        assert_eq!(saved.pending_controls, Some([0xe000_0015, 0x0064_0003]));
         assert_eq!((regs.xv0, regs.b8c0), controls);
         regs.stuck_directive = false;
         regs.link_cfg0 &= !XP_LINK_CONFIG_DIRECTIVE_MASK;
-        restore_xp_pcie_link_with_upstream(saved, PcieSpeed::Gen3, |_| 0, &mut regs, |_| {})
-            .unwrap();
+        let restored = restore_xp_pcie_link_with_upstream(
+            &mut saved,
+            PcieSpeed::Gen3,
+            |_| 0,
+            &mut regs,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(saved.pending_controls, None);
+        assert_eq!(restored.pending_controls, None);
         assert_eq!((regs.lcs >> 16) & 0xf, 1);
         assert_eq!(regs.link_cfg0, 0x8008_5800);
         assert_eq!((regs.xv0, regs.b8c0), (0xe000_0015, 0x0064_0003));
@@ -1645,24 +1718,27 @@ mod tests {
         let mut regs = MockXpRegs::gp102_gen1_x16();
         regs.train_to = Some(2);
         let mut recovery = None;
-        assert!(apply_xp_pcie_gen_override_with_upstream(
-            3,
-            false,
-            PcieSpeed::Gen3,
-            3,
-            || 1,
-            |_| 0,
-            &mut regs,
-            |_| {},
-            &mut recovery
-        )
-        .is_err());
+        assert_eq!(
+            apply_xp_pcie_gen_override_with_upstream(
+                3,
+                false,
+                PcieSpeed::Gen3,
+                3,
+                || 1,
+                |_| 0,
+                &mut regs,
+                |_| {},
+                &mut recovery
+            ),
+            Err(NvStatus(0x65))
+        );
         assert_eq!((regs.lcs >> 16) & 0xf, 2);
         assert_eq!(regs.link_cfg0, 0x8008_5800);
-        let saved = recovery.unwrap();
+        let mut saved = recovery.unwrap();
         assert_eq!(saved.before, PcieSpeed::Gen1);
+        assert_eq!(saved.pending_controls, None);
         regs.train_to = None;
-        restore_xp_pcie_link_with_upstream(saved, PcieSpeed::Gen3, |_| 0, &mut regs, |_| {})
+        restore_xp_pcie_link_with_upstream(&mut saved, PcieSpeed::Gen3, |_| 0, &mut regs, |_| {})
             .unwrap();
         assert_eq!((regs.lcs >> 16) & 0xf, 1);
     }
@@ -1687,12 +1763,12 @@ mod tests {
                 ),
                 Err(NvStatus(0x5b))
             );
-            let saved = recovery.unwrap();
+            let mut saved = recovery.unwrap();
             assert_eq!(saved.saved_upstream_tls, Some(1));
             regs.train_to = None;
             assert_eq!(
                 restore_xp_pcie_link_with_upstream(
-                    saved,
+                    &mut saved,
                     PcieSpeed::Gen3,
                     |_| -1,
                     &mut regs,
@@ -1700,8 +1776,14 @@ mod tests {
                 ),
                 Err(NvStatus(0x5b))
             );
-            restore_xp_pcie_link_with_upstream(saved, PcieSpeed::Gen3, |_| 0, &mut regs, |_| {})
-                .unwrap();
+            restore_xp_pcie_link_with_upstream(
+                &mut saved,
+                PcieSpeed::Gen3,
+                |_| 0,
+                &mut regs,
+                |_| {},
+            )
+            .unwrap();
             assert_eq!((regs.lcs >> 16) & 0xf, 1);
         }
     }
@@ -1864,7 +1946,7 @@ mod tests {
     fn xp_restore_waits_for_pending_upgrade_before_restoring_baseline() {
         for completes in [false, true] {
             let mut regs = MockXpRegs::gp102_gen1_x16();
-            let saved = XpLinkSwitchOutcome {
+            let mut saved = XpLinkSwitchOutcome {
                 before: PcieSpeed::Gen1,
                 target: PcieSpeed::Gen3,
                 after: PcieSpeed::Gen1,
@@ -1873,6 +1955,7 @@ mod tests {
                 changed: true,
                 saved_upstream_tls: Some(1),
                 saved_registers: Some([regs.link_cfg0, regs.xv0, regs.b8c0]),
+                pending_controls: None,
             };
             regs.link_cfg0 |= XP_LINK_CONFIG_DIRECTIVE_CHANGE_SPEED;
             if completes {
@@ -1880,7 +1963,7 @@ mod tests {
             }
             let mut bridge_tls = 3;
             let result = restore_xp_pcie_link_with_upstream(
-                saved,
+                &mut saved,
                 PcieSpeed::Gen3,
                 |v| {
                     bridge_tls = v;
@@ -1939,7 +2022,7 @@ mod tests {
             let mut regs = MockXpRegs::gp102_gen1_x16();
             regs.train_width = Some(8);
             let mut recovery = None;
-            let saved = apply_xp_pcie_gen_override_with_upstream(
+            let mut saved = apply_xp_pcie_gen_override_with_upstream(
                 0,
                 true,
                 PcieSpeed::Gen3,
@@ -1961,7 +2044,7 @@ mod tests {
             let triggers = regs.triggers;
             assert_eq!(
                 restore_xp_pcie_link_with_upstream(
-                    saved,
+                    &mut saved,
                     PcieSpeed::Gen3,
                     |_| 0,
                     &mut regs,
@@ -1978,7 +2061,7 @@ mod tests {
             );
             regs.train_width = None;
             assert!(restore_xp_pcie_link_with_upstream(
-                saved,
+                &mut saved,
                 PcieSpeed::Gen3,
                 |_| 0,
                 &mut regs,
@@ -1991,7 +2074,7 @@ mod tests {
     #[test]
     fn xp_restore_propagates_final_speed_read_failure() {
         let mut regs = MockXpRegs::gp102_gen1_x16();
-        let saved = XpLinkSwitchOutcome {
+        let mut saved = XpLinkSwitchOutcome {
             before: PcieSpeed::Gen1,
             target: PcieSpeed::Gen3,
             after: PcieSpeed::Gen1,
@@ -2000,10 +2083,17 @@ mod tests {
             changed: true,
             saved_upstream_tls: None,
             saved_registers: Some([regs.link_cfg0, regs.xv0, regs.b8c0]),
+            pending_controls: None,
         };
         regs.fail_read_at = Some((NV_XVE_LINK_CONTROL_STATUS, 3));
         assert_eq!(
-            restore_xp_pcie_link_with_upstream(saved, PcieSpeed::Gen3, |_| 0, &mut regs, |_| {},),
+            restore_xp_pcie_link_with_upstream(
+                &mut saved,
+                PcieSpeed::Gen3,
+                |_| 0,
+                &mut regs,
+                |_| {},
+            ),
             Err(NvStatus(0x5b))
         );
     }
@@ -2135,7 +2225,7 @@ mod tests {
     #[test]
     fn xp_restore_retries_until_saved_width_is_reached_and_reports_verified_width() {
         let mut regs = MockXpRegs::gp102_gen1_x16();
-        let saved = apply_xp_pcie_gen_override_with_upstream(
+        let mut saved = apply_xp_pcie_gen_override_with_upstream(
             0,
             true,
             PcieSpeed::Gen3,
@@ -2154,9 +2244,14 @@ mod tests {
         // First restore directive settles at Gen1 x8; second reaches Gen1 x16.
         regs.first_trigger_width = Some(8);
         let before_triggers = regs.triggers;
-        let restored =
-            restore_xp_pcie_link_with_upstream(saved, PcieSpeed::Gen3, |_| 0, &mut regs, |_| {})
-                .unwrap();
+        let restored = restore_xp_pcie_link_with_upstream(
+            &mut saved,
+            PcieSpeed::Gen3,
+            |_| 0,
+            &mut regs,
+            |_| {},
+        )
+        .unwrap();
         assert_eq!(regs.triggers - before_triggers, 2);
         assert_eq!(restored.after, PcieSpeed::Gen1);
         assert_eq!(restored.width, 16);
@@ -2310,5 +2405,122 @@ mod tests {
             Err(NvStatus(0x5b))
         );
         assert_eq!(drop_io.inner.writes, 0);
+    }
+
+    #[test]
+    fn xp_busy_cleanup_wait_marks_pending_controls_until_settled_recovery() {
+        // 1. Busy cleanup wait during apply: records pending temporary controls and returns
+        //    STATE_IN_USE (distinct from ordinary retrain timeout where controls are unwound).
+        for settled_speed in [1u32, 3u32] {
+            let mut regs = MockXpRegs::gp102_gen1_x16();
+            let orig_cfg = regs.link_cfg0;
+            let orig_xv0 = regs.xv0;
+            let orig_b8c0 = regs.b8c0;
+            regs.stuck_directive = true;
+            let mut recovery = None;
+            assert_eq!(
+                apply_xp_pcie_gen_override_with_upstream(
+                    0,
+                    true,
+                    PcieSpeed::Gen3,
+                    3,
+                    || 3,
+                    |_| 0,
+                    &mut regs,
+                    |_| {},
+                    &mut recovery,
+                ),
+                Err(NvStatus::STATE_IN_USE)
+            );
+            let mut saved = recovery.unwrap();
+            assert_eq!(saved.pending_controls, Some([orig_xv0, orig_b8c0]));
+            assert_eq!(regs.xv0, orig_xv0 | XVE_PRIV_XV_0_CYA_ASPM_MASK);
+            assert_eq!(regs.b8c0, orig_b8c0 | XP_DL_CYA_1_SPEED_CHANGE_BIT);
+
+            // Retry while directive is still busy keeps pending_controls and avoids touching them.
+            assert_eq!(
+                restore_xp_pcie_link_with_upstream(
+                    &mut saved,
+                    PcieSpeed::Gen3,
+                    |_| 0,
+                    &mut regs,
+                    |_| {},
+                ),
+                Err(NvStatus::STATE_IN_USE)
+            );
+            assert_eq!(saved.pending_controls, Some([orig_xv0, orig_b8c0]));
+            assert_eq!(regs.xv0, orig_xv0 | XVE_PRIV_XV_0_CYA_ASPM_MASK);
+            assert_eq!(regs.b8c0, orig_b8c0 | XP_DL_CYA_1_SPEED_CHANGE_BIT);
+
+            // Once directive settles (at Gen1 or Gen3), retry restores link + both temporary controls.
+            regs.stuck_directive = false;
+            regs.link_cfg0 &= !XP_LINK_CONFIG_DIRECTIVE_MASK;
+            regs.lcs = (regs.lcs & !(0xf << 16)) | (settled_speed << 16);
+            let restored = restore_xp_pcie_link_with_upstream(
+                &mut saved,
+                PcieSpeed::Gen3,
+                |_| 0,
+                &mut regs,
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(saved.pending_controls, None);
+            assert_eq!(restored.pending_controls, None);
+            assert_eq!((regs.lcs >> 16) & 0xf, 1);
+            assert_eq!(regs.link_cfg0, orig_cfg);
+            assert_eq!(regs.xv0, orig_xv0);
+            assert_eq!(regs.b8c0, orig_b8c0);
+        }
+
+        // 2. Busy cleanup wait during teardown restore: updates retained baseline with pending
+        //    temporary controls even if saved_registers was absent, and restores them once settled.
+        let mut regs = MockXpRegs::gp102_gen1_x16();
+        let orig_xv0 = regs.xv0;
+        let orig_b8c0 = regs.b8c0;
+        let mut saved = apply_xp_pcie_gen_override_with_upstream(
+            0,
+            true,
+            PcieSpeed::Gen3,
+            3,
+            || 3,
+            |_| 0,
+            &mut regs,
+            |_| {},
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(saved.pending_controls, None);
+        saved.saved_registers = None;
+        regs.stuck_directive = true;
+        assert_eq!(
+            restore_xp_pcie_link_with_upstream(
+                &mut saved,
+                PcieSpeed::Gen3,
+                |_| 0,
+                &mut regs,
+                |_| {},
+            ),
+            Err(NvStatus::STATE_IN_USE)
+        );
+        assert_eq!(saved.pending_controls, Some([orig_xv0, orig_b8c0]));
+        assert_eq!(regs.xv0, orig_xv0 | XVE_PRIV_XV_0_CYA_ASPM_MASK);
+        assert_eq!(regs.b8c0, orig_b8c0 | XP_DL_CYA_1_SPEED_CHANGE_BIT);
+
+        regs.stuck_directive = false;
+        regs.link_cfg0 &= !XP_LINK_CONFIG_DIRECTIVE_MASK;
+        let restored = restore_xp_pcie_link_with_upstream(
+            &mut saved,
+            PcieSpeed::Gen3,
+            |_| 0,
+            &mut regs,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(saved.pending_controls, None);
+        assert_eq!(restored.pending_controls, None);
+        assert_eq!((regs.lcs >> 16) & 0xf, 1);
+        assert_eq!(regs.xv0, orig_xv0);
+        assert_eq!(regs.b8c0, orig_b8c0);
     }
 }
