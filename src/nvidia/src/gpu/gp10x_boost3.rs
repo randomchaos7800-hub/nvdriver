@@ -1017,18 +1017,19 @@ pub fn init_pmgr_channel_status_request(
 }
 
 /// Parse total board power in milliwatts from a completed `PMGR` class `0x28` `GET_STATUS` buffer.
-/// Verifies at least one INA3221 channel reports a sane 12 V bus voltage (`9..=15 V`) so an
-/// uninitialized or dead I2C sensor cannot pass as 0 W.
+/// Verifies every configured INA3221 channel reports a sane 12 V bus voltage (`9..=15 V`) so an
+/// uninitialized or dead I2C channel cannot produce a partial total.
 pub fn parse_pmgr_channel_status_mw(cfg: Ina3221Config, status: &[u8]) -> Option<u32> {
     if status.len() != PMGR_PWR_CHANNEL_STATUS_BYTES {
         return None;
     }
     let mut total_mw = 0u32;
-    let mut valid_bus = false;
+    let mut configured = 0u32;
     for (ch, &mohm) in cfg.shunt_mohm.iter().enumerate() {
         if mohm == 0 {
             continue;
         }
+        configured += 1;
         let base = 0x10 + ch * 0x60;
         let pwrmw = u32::from_le_bytes([
             status[base + 0x0c],
@@ -1042,12 +1043,12 @@ pub fn parse_pmgr_channel_status_mw(cfg: Ina3221Config, status: &[u8]) -> Option
             status[base + 0x16],
             status[base + 0x17],
         ]);
-        if (9_000_000..=15_000_000).contains(&volt_uv) {
-            valid_bus = true;
+        if !(9_000_000..=15_000_000).contains(&volt_uv) {
+            return None;
         }
         total_mw = total_mw.saturating_add(pwrmw);
     }
-    if valid_bus && (5_000..=500_000).contains(&total_mw) {
+    if configured > 0 && (5_000..=500_000).contains(&total_mw) {
         Some(total_mw)
     } else {
         None
@@ -1093,6 +1094,19 @@ impl Boost3Ladder {
         } else {
             None
         }
+    }
+
+    /// Highest ladder index whose `gpc_khz` is `<= current_gpc_khz` (0 if below entry 1).
+    pub fn index_for_gpc_khz(&self, current_gpc_khz: u32) -> usize {
+        let mut best = 0usize;
+        for (idx, pt) in self.points.iter().enumerate().take(self.len).skip(1) {
+            if pt.clocks.gpc_khz <= current_gpc_khz {
+                best = idx;
+            } else {
+                break;
+            }
+        }
+        best
     }
 
     /// Highest ladder index whose target voltage is `<= min(vrel_uv, MAX_BOOST3_VOLTAGE_UV)`.
@@ -1261,6 +1275,15 @@ impl Boost3Governor {
         self.latched_rated = false;
     }
 
+    /// Re-anchor `current_idx` after a ladder rebuild from the live running clock.
+    pub fn sync_current_idx(&mut self, idx: usize) {
+        self.current_idx = if self.latched_rated || self.in_recovery {
+            0
+        } else {
+            idx
+        };
+    }
+
     /// Record a clock/voltage transition RPC error and latch the current context at rated.
     pub fn record_transition_failure(&mut self) {
         self.current_idx = 0;
@@ -1286,6 +1309,7 @@ impl Boost3Governor {
     ) -> Boost3StepOutcome {
         if ladder_len <= 1 || thermal_denied {
             self.current_idx = 0;
+            self.good_since_failure = 0;
             return Boost3StepOutcome {
                 target_idx: 0,
                 fail_closed: thermal_denied,
@@ -1920,9 +1944,111 @@ mod tests {
         status[0x10 + 0x14..0x10 + 0x18].copy_from_slice(&3_000_000u32.to_le_bytes());
         assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), None);
 
-        // Valid bus voltage + plausible power -> Some(150_000).
+        // Valid bus voltage on only ch0 while ch1/ch2 report 0 V -> None (partial total rejected).
         status[0x10 + 0x14..0x10 + 0x18].copy_from_slice(&12_000_000u32.to_le_bytes());
+        assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), None);
+
+        // Valid 12 V bus on all configured channels + plausible total -> Some(150_000).
+        for ch in 0..3 {
+            let base = 0x10 + ch * 0x60;
+            status[base + 0x14..base + 0x18].copy_from_slice(&12_000_000u32.to_le_bytes());
+        }
         assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), Some(150_000));
+
+        // One dead channel (0 V) alongside two live channels -> None.
+        status[0x10 + 2 * 0x60 + 0x14..0x10 + 2 * 0x60 + 0x18]
+            .copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), None);
+    }
+
+    #[test]
+    fn thermal_denied_resets_recovery_streak_and_ladder_sync_follows_clock() {
+        let mut gov = Boost3Governor::new();
+        // Enter recovery via one power RPC fault.
+        let out = gov.step_checked(
+            Some(65),
+            None,
+            Boost3FaultKind::PowerRpcError,
+            8,
+            7,
+            250_000,
+            84,
+            false,
+        );
+        assert!(out.fail_closed);
+        // One healthy tick puts good_since_failure at 1 (needs 2 consecutive).
+        let out = gov.step_checked(
+            Some(65),
+            Some(120_000),
+            Boost3FaultKind::None,
+            8,
+            7,
+            250_000,
+            84,
+            false,
+        );
+        assert!(!out.recovered && out.target_idx == 0);
+        // Thermal-denied tick with no power sample must break the consecutive recovery streak.
+        let out = gov.step_checked(
+            Some(86),
+            None,
+            Boost3FaultKind::None,
+            8,
+            7,
+            250_000,
+            84,
+            true,
+        );
+        assert!(out.fail_closed);
+        // Next healthy tick is sample 1/2, not 2/2.
+        let out = gov.step_checked(
+            Some(65),
+            Some(120_000),
+            Boost3FaultKind::None,
+            8,
+            7,
+            250_000,
+            84,
+            false,
+        );
+        assert!(!out.recovered && out.target_idx == 0);
+        // Second consecutive healthy tick recovers and raises clocks.
+        let out = gov.step_checked(
+            Some(65),
+            Some(120_000),
+            Boost3FaultKind::None,
+            8,
+            7,
+            250_000,
+            84,
+            false,
+        );
+        assert!(out.recovered && out.target_idx > 0);
+
+        // Ladder index sync follows running gpc_khz rather than carrying a stale index.
+        let mut ladder = Boost3Ladder::empty();
+        ladder.len = 3;
+        for (idx, khz) in [(0, 3_164_000u32), (1, 3_600_000), (2, 3_800_000)] {
+            ladder.points[idx].clocks.gpc_khz = khz;
+            ladder.points[idx].rail.target_uv = 850_000 + idx as u32 * 50_000;
+        }
+        assert_eq!(ladder.index_for_gpc_khz(3_164_000), 0);
+        assert_eq!(ladder.index_for_gpc_khz(3_550_000), 0);
+        assert_eq!(ladder.index_for_gpc_khz(3_600_000), 1);
+        assert_eq!(ladder.index_for_gpc_khz(3_900_000), 2);
+        gov.sync_current_idx(ladder.index_for_gpc_khz(3_550_000));
+        // Over power from synced idx 0 stays at 0 instead of stepping to faster idx 1.
+        let out = gov.step_checked(
+            Some(65),
+            Some(260_000),
+            Boost3FaultKind::None,
+            3,
+            2,
+            250_000,
+            84,
+            false,
+        );
+        assert_eq!(out.target_idx, 0);
     }
 
     #[test]
