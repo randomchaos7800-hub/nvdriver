@@ -263,17 +263,18 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
             return Ok(None);
         }
         if !(2..=6).contains(&upstream_raw) {
-            return if req_gen == 0 {
-                Ok(None)
-            } else {
-                Err(NvStatus(0x5b))
-            };
+            if req_gen == 0 {
+                read_live_link_status(io)?;
+                return Ok(None);
+            }
+            return Err(NvStatus(0x5b));
         }
     }
     let mut get_upstream_tls = Some(get_upstream_tls);
     let auto_upstream_tls = if req_gen == 0 {
         let tls = get_upstream_tls.take().unwrap()();
         if tls != 0 && !(1..=6).contains(&tls) {
+            read_live_link_status(io)?;
             return Ok(None);
         }
         Some(tls)
@@ -474,6 +475,17 @@ pub fn restore_xp_pcie_link_with_upstream<R: RegisterIo>(
     })
 }
 
+fn read_live_link_status(io: &mut impl RegisterIo) -> Result<(PcieSpeed, u8), NvStatus> {
+    let lcs = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+    if lcs == u32::MAX {
+        return Err(NvStatus(0x5b)); // NV_ERR_OPERATING_SYSTEM
+    }
+    let speed = PcieSpeed::from_raw(((lcs >> 16) & 0xf) as u8).ok_or(NvStatus(0x40))?;
+    let width = ((lcs >> 20) & 0x3f) as u8;
+    xp_width_bits(width).ok_or(NvStatus(0x40))?;
+    Ok((speed, width))
+}
+
 fn read_xp_probe_reg<R: RegisterIo>(
     io: &mut R,
     reg: u32,
@@ -487,13 +499,7 @@ fn read_xp_probe_reg<R: RegisterIo>(
     if !allow_skip {
         return Err(err);
     }
-    let lcs = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
-    if lcs == u32::MAX
-        || PcieSpeed::from_raw(((lcs >> 16) & 0xf) as u8).is_none()
-        || xp_width_bits(((lcs >> 20) & 0x3f) as u8).is_none()
-    {
-        return Err(NvStatus(0x5b));
-    }
+    read_live_link_status(io)?;
     Ok(None)
 }
 
@@ -2159,6 +2165,47 @@ mod tests {
         );
         assert_eq!(delays, 0);
         assert_eq!(regs.writes, 0);
+
+        // Both unavailable bridge exits must reject a dead or invalid endpoint link.
+        for (cap, tls) in [(u32::MAX, 3), (3, u32::MAX)] {
+            let mut dead = MockXpRegs::gp102_gen1_x16();
+            dead.lcs = u32::MAX;
+            let mut dead_delays = 0usize;
+            assert_eq!(
+                apply_xp_pcie_gen_override_with_upstream(
+                    0,
+                    true,
+                    PcieSpeed::Gen3,
+                    cap,
+                    || tls,
+                    |_| panic!("bridge write"),
+                    &mut dead,
+                    |_| dead_delays += 1,
+                    &mut None,
+                ),
+                Err(NvStatus(0x5b))
+            );
+            assert_eq!(dead_delays, 0);
+            assert_eq!(dead.writes, 0);
+
+            let mut zero_width = MockXpRegs::gp102_gen1_x16();
+            zero_width.lcs &= !(0x3f << 20);
+            assert_eq!(
+                apply_xp_pcie_gen_override_with_upstream(
+                    0,
+                    true,
+                    PcieSpeed::Gen3,
+                    cap,
+                    || tls,
+                    |_| panic!("bridge write"),
+                    &mut zero_width,
+                    |_| {},
+                    &mut None,
+                ),
+                Err(NvStatus(0x40))
+            );
+            assert_eq!(zero_width.writes, 0);
+        }
     }
 
     #[test]
