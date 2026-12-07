@@ -648,14 +648,14 @@ impl PcieBifState {
         result
     }
 
-    /// Switches PCIe Gen1–Gen3 link speed through the GPU's XP physical layer
-    /// (`NV_XP_PL_LINK_CONFIG_0` `0x8c040` LTSSM `CHANGE_SPEED` directive), masking ASPM
-    /// CYAs (`0x88150`) and setting `0x8b8c0` bit 2 for the duration of the transition.
-    /// Restores temporary controls and the original rate/width on failure once XP is idle.
-    /// If a directive stays busy through the cleanup wait, returns `NvStatus::STATE_IN_USE`
-    /// without unwinding the temporary controls so callers retain pending hardware recovery
+    /// Test-only direct wrapper around the XP physical-layer link switch
+    /// (`NV_XP_PL_LINK_CONFIG_0` `0x8c040` LTSSM `CHANGE_SPEED` directive) without
+    /// caller-owned recovery storage. Production callers must use
+    /// `apply_xp_pcie_gen_override_with_upstream` and `restore_xp_pcie_link_with_upstream`
+    /// so pending temporary controls and upstream bridge state remain recoverable
     /// (`gv100_link.rs:46-148`, Nouveau `nvkm/subdev/pci/gk104.c:127-147`).
-    pub fn switch_xp_link_speed(
+    #[cfg(test)]
+    fn switch_xp_link_speed(
         &self,
         io: &mut impl RegisterIo,
         target: PcieSpeed,
