@@ -388,14 +388,13 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
             return Err(NvStatus(0x5b));
         }
     }
-    let mut xp_written = false;
     match bif.switch_xp_link_with_pending(
         io,
         target,
         None,
         req_gen == 0,
         &mut delay_us,
-        Some((&mut saved.pending_controls, &mut xp_written)),
+        Some(&mut saved.pending_controls),
     ) {
         Ok(mut out) => {
             if !out.changed && saved.saved_upstream_tls.is_none() {
@@ -415,14 +414,23 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
             *recovery = Some(out);
             Ok(Some(out))
         }
-        Err(status) => {
-            if !xp_written && saved.saved_upstream_tls.is_none() {
-                *recovery = None;
-                if allow_skip && status != NvStatus(0x40) {
-                    read_live_link_status(io)?;
-                    return Ok(None);
+        Err(err) => {
+            if saved.saved_upstream_tls.is_none() {
+                match err {
+                    XpSwitchErr::PreflightRefusal(status) => {
+                        *recovery = None;
+                        if allow_skip {
+                            read_live_link_status(io)?;
+                            return Ok(None);
+                        }
+                        return Err(status);
+                    }
+                    XpSwitchErr::PreWrite(status) => {
+                        *recovery = None;
+                        return Err(status);
+                    }
+                    XpSwitchErr::PostWrite(_) => {}
                 }
-                return Err(status);
             }
             *recovery = Some(saved);
             if let Some(prev) = saved.saved_upstream_tls {
@@ -430,7 +438,7 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
                     return Err(NvStatus(0x5b));
                 }
             }
-            Err(status)
+            Err(err.status())
         }
     }
 }
@@ -445,15 +453,16 @@ pub fn restore_xp_pcie_link_with_upstream<R: RegisterIo>(
 ) -> Result<XpLinkSwitchOutcome, NvStatus> {
     let bif = PcieBifState::new(device_max.min(PcieSpeed::Gen3));
     let mut res_pending = saved.pending_controls;
-    let mut res_written = false;
-    let res = bif.switch_xp_link_with_pending(
-        io,
-        saved.before,
-        Some(saved.before_width),
-        false,
-        &mut delay_us,
-        Some((&mut res_pending, &mut res_written)),
-    );
+    let res = bif
+        .switch_xp_link_with_pending(
+            io,
+            saved.before,
+            Some(saved.before_width),
+            false,
+            &mut delay_us,
+            Some(&mut res_pending),
+        )
+        .map_err(XpSwitchErr::status);
     let mut cleanup = Ok(());
     if let Some([cfg, xv0, b8c0]) = saved.saved_registers {
         let [ctrl_xv0, ctrl_b8c0] = res_pending.unwrap_or([xv0, b8c0]);
@@ -506,6 +515,21 @@ pub fn restore_xp_pcie_link_with_upstream<R: RegisterIo>(
         pending_controls: None,
         ..out
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum XpSwitchErr {
+    PreflightRefusal(NvStatus),
+    PreWrite(NvStatus),
+    PostWrite(NvStatus),
+}
+
+impl XpSwitchErr {
+    fn status(self) -> NvStatus {
+        match self {
+            Self::PreflightRefusal(s) | Self::PreWrite(s) | Self::PostWrite(s) => s,
+        }
+    }
 }
 
 fn read_live_link_status(io: &mut impl RegisterIo) -> Result<(PcieSpeed, u8), NvStatus> {
@@ -683,6 +707,7 @@ impl PcieBifState {
         mut delay_us: impl FnMut(u32),
     ) -> Result<XpLinkSwitchOutcome, NvStatus> {
         self.switch_xp_link_with_pending(io, target, None, false, &mut delay_us, None)
+            .map_err(XpSwitchErr::status)
     }
 
     fn switch_xp_link_with_pending(
@@ -692,21 +717,25 @@ impl PcieBifState {
         target_width: Option<u8>,
         no_downshift: bool,
         delay_us: &mut impl FnMut(u32),
-        mut track: Option<(&mut Option<[u32; 2]>, &mut bool)>,
-    ) -> Result<XpLinkSwitchOutcome, NvStatus> {
+        pending_controls: Option<&mut Option<[u32; 2]>>,
+    ) -> Result<XpLinkSwitchOutcome, XpSwitchErr> {
         if target > self.max_speed {
-            return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
+            return Err(XpSwitchErr::PreWrite(NvStatus(0x1f))); // NV_ERR_INVALID_ARGUMENT
         }
-        let rate_bits = xp_rate_bits(target).ok_or(NvStatus(0x1f))?;
-        let initial_cfg = wait_xp_idle(io, delay_us)?;
-        let lcs = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+        let rate_bits = xp_rate_bits(target).ok_or(XpSwitchErr::PreWrite(NvStatus(0x1f)))?;
+        let initial_cfg = wait_xp_idle(io, delay_us).map_err(XpSwitchErr::PreflightRefusal)?;
+        let lcs = io
+            .read32(NV_XVE_LINK_CONTROL_STATUS)
+            .map_err(XpSwitchErr::PreWrite)?;
         if lcs == u32::MAX {
-            return Err(NvStatus(0x5b)); // NV_ERR_OPERATING_SYSTEM
+            return Err(XpSwitchErr::PreWrite(NvStatus(0x5b))); // NV_ERR_OPERATING_SYSTEM
         }
-        let before = PcieSpeed::from_raw(((lcs >> 16) & 0xf) as u8).ok_or(NvStatus(0x40))?;
+        let before = PcieSpeed::from_raw(((lcs >> 16) & 0xf) as u8)
+            .ok_or(XpSwitchErr::PreWrite(NvStatus(0x40)))?;
         let width = ((lcs >> 20) & 0x3f) as u8;
         let requested_width = target_width.unwrap_or(width);
-        let width_bits = xp_width_bits(requested_width).ok_or(NvStatus(0x40))?;
+        let width_bits =
+            xp_width_bits(requested_width).ok_or(XpSwitchErr::PreWrite(NvStatus(0x40)))?;
         if (before == target || (no_downshift && before > target)) && width == requested_width {
             return Ok(XpLinkSwitchOutcome {
                 before,
@@ -725,14 +754,14 @@ impl PcieBifState {
             });
         }
 
-        let saved_xv0 = io.read32(NV_XVE_PRIV_XV_0)?;
-        let saved_b8c0 = io.read32(NV_XP_DL_CYA_1)?;
+        let saved_xv0 = io
+            .read32(NV_XVE_PRIV_XV_0)
+            .map_err(XpSwitchErr::PreflightRefusal)?;
+        let saved_b8c0 = io
+            .read32(NV_XP_DL_CYA_1)
+            .map_err(XpSwitchErr::PreflightRefusal)?;
         if saved_xv0 == u32::MAX || saved_b8c0 == u32::MAX {
-            return Err(NvStatus(0x5b));
-        }
-
-        if let Some((_, written)) = track.as_mut() {
-            **written = true;
+            return Err(XpSwitchErr::PreflightRefusal(NvStatus(0x5b)));
         }
         let switch_res: Result<(PcieSpeed, u8), NvStatus> = (|| {
             io.write32(NV_XVE_PRIV_XV_0, saved_xv0 | XVE_PRIV_XV_0_CYA_ASPM_MASK)?;
@@ -810,19 +839,19 @@ impl PcieBifState {
         })();
 
         if let Err(err) = wait_xp_idle(io, delay_us) {
-            if let Some((pending, _)) = track {
+            if let Some(pending) = pending_controls {
                 pending.get_or_insert([saved_xv0, saved_b8c0]);
             }
-            return Err(if err == NvStatus(0x65) {
+            return Err(XpSwitchErr::PostWrite(if err == NvStatus(0x65) {
                 NvStatus::STATE_IN_USE
             } else {
                 err
-            });
+            }));
         }
         let dl_restore = write_xp_verified(io, NV_XP_DL_CYA_1, saved_b8c0);
         let aspm_restore = write_xp_verified(io, NV_XVE_PRIV_XV_0, saved_xv0);
         if dl_restore.is_err() || aspm_restore.is_err() {
-            if let Some((pending, _)) = track {
+            if let Some(pending) = pending_controls {
                 pending.get_or_insert([saved_xv0, saved_b8c0]);
             }
         }
@@ -832,8 +861,11 @@ impl PcieBifState {
         } else {
             Ok(())
         };
-        rollback.and(dl_restore).and(aspm_restore)?;
-        let (after, final_width) = switch_res?;
+        rollback
+            .and(dl_restore)
+            .and(aspm_restore)
+            .map_err(XpSwitchErr::PostWrite)?;
+        let (after, final_width) = switch_res.map_err(XpSwitchErr::PostWrite)?;
         Ok(XpLinkSwitchOutcome {
             before,
             target,
@@ -3011,5 +3043,100 @@ mod tests {
         );
         assert!(late_recovery.is_none());
         assert_eq!(late_busy.inner.writes, 0);
+    }
+
+    #[test]
+    fn xp_auto_does_not_skip_observed_lost_or_invalid_live_link_after_later_healthy_read() {
+        struct TransientFaultOnSecondRead {
+            inner: MockXpRegs,
+            reg: u32,
+            reads: usize,
+            lcs_reads: usize,
+            fault: Result<u32, NvStatus>,
+        }
+        impl RegisterIo for TransientFaultOnSecondRead {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == NV_XVE_LINK_CONTROL_STATUS {
+                    self.lcs_reads += 1;
+                }
+                if offset == self.reg {
+                    self.reads += 1;
+                    if self.reads == 2 {
+                        return self.fault;
+                    }
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+
+        // An observed lost/invalid live link inside switch_xp_link_with_pending must fail
+        // rather than re-reading LCS and skipping as Ok(None).
+        for (fault, expected) in [
+            (Ok(u32::MAX), NvStatus(0x5b)),
+            (Err(NvStatus(0x5b)), NvStatus(0x5b)),
+            (Ok(0), NvStatus(0x40)),
+        ] {
+            let mut io = TransientFaultOnSecondRead {
+                inner: MockXpRegs::gp102_gen1_x16(),
+                reg: NV_XVE_LINK_CONTROL_STATUS,
+                reads: 0,
+                lcs_reads: 0,
+                fault,
+            };
+            let mut recovery = None;
+            assert_eq!(
+                apply_xp_pcie_gen_override_with_upstream(
+                    0,
+                    true,
+                    PcieSpeed::Gen3,
+                    3,
+                    || 3,
+                    |_| panic!("bridge write"),
+                    &mut io,
+                    |_| {},
+                    &mut recovery,
+                ),
+                Err(expected)
+            );
+            assert!(recovery.is_none());
+            assert_eq!(io.inner.writes, 0);
+            assert_eq!(io.inner.triggers, 0);
+            assert_eq!(io.lcs_reads, 2);
+        }
+
+        // Unreadable pre-write control registers inside switch_xp_link_with_pending still
+        // keep the healthy-link auto skip.
+        for reg in [NV_XVE_PRIV_XV_0, NV_XP_DL_CYA_1] {
+            for fault in [Ok(u32::MAX), Err(NvStatus(0x5b))] {
+                let mut io = TransientFaultOnSecondRead {
+                    inner: MockXpRegs::gp102_gen1_x16(),
+                    reg,
+                    reads: 0,
+                    lcs_reads: 0,
+                    fault,
+                };
+                let mut recovery = None;
+                assert_eq!(
+                    apply_xp_pcie_gen_override_with_upstream(
+                        0,
+                        true,
+                        PcieSpeed::Gen3,
+                        3,
+                        || 3,
+                        |_| panic!("bridge write"),
+                        &mut io,
+                        |_| {},
+                        &mut recovery,
+                    ),
+                    Ok(None)
+                );
+                assert!(recovery.is_none());
+                assert_eq!(io.inner.writes, 0);
+                assert_eq!(io.lcs_reads, 3);
+            }
+        }
     }
 }
