@@ -359,6 +359,14 @@ pub struct TsgGrCtx {
     pub vram: u64,
 }
 
+/// Per-TSG method buffer VRAM pages (`method_buffers_alloc`/`method_buffers_free`).
+#[derive(Clone, Copy)]
+pub struct TsgMethodBuf {
+    pub active: bool,
+    pub group_id: u32,
+    pub addrs: [u64; RUNQUEUES],
+}
+
 /// Internal GV100 Copy Engine (`0xC3B5`) channel state for physical-VRAM zero-scrubbing
 /// (`NV01_MEMORY_LOCAL_USER` `0x40`) and fast golden GR context cloning.
 /// Outcome of an internal GV100 CE scrub/copy request.
@@ -645,6 +653,11 @@ pub struct LiveEngine {
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
     pub tsg_gr_ctxs: KernelVec<TsgGrCtx>,
+    /// Per-TSG method buffer slots recycled across TSG teardown so sequential contexts
+    /// do not leak 8 KiB per group from the downward internal VRAM allocator.
+    pub tsg_method_bufs: KernelVec<TsgMethodBuf>,
+    /// Recycled 4 KiB VRAM instance-block pages returned by `instance_free` after unbind.
+    pub free_instance_pages: KernelVec<u64>,
     /// Backing VRAM physical addresses of the global GR circular buffers
     /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) mapped into every GR channel VA space.
     pub bundle_cb_phys: u64,
@@ -733,6 +746,8 @@ impl LiveEngine {
             golden_shadow: GoldenShadow::empty(),
             gp107_graphics: None,
             tsg_gr_ctxs: KernelVec::new(),
+            tsg_method_bufs: KernelVec::new(),
+            free_instance_pages: KernelVec::new(),
             bundle_cb_phys: 0,
             pagepool_phys: 0,
             attrib_cb_phys: 0,
@@ -799,6 +814,8 @@ impl LiveEngine {
     pub fn clear_and_free(&mut self) {
         self.golden_shadow.clear_and_free();
         self.tsg_gr_ctxs.clear_and_free();
+        self.tsg_method_bufs.clear_and_free();
+        self.free_instance_pages.clear_and_free();
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         for rl in self.uvm_rl_entries.iter_mut() {
@@ -1048,7 +1065,7 @@ impl LiveEngine {
             return;
         }
         let used_kib = (self.vram_initial_cursor.saturating_sub(self.vram_hwm_cursor) >> 10) as u32;
-        if force || used_kib >= self.vram_hwm_reported_kib.saturating_add(256) {
+        if force || (self.active && used_kib >= self.vram_hwm_reported_kib.saturating_add(1024)) {
             self.vram_hwm_reported_kib = used_kib;
             let top_kib = (self.vram_top.saturating_sub(self.vram_hwm_cursor) >> 10) as u32;
             unsafe {
@@ -2074,6 +2091,9 @@ impl LiveEngine {
         self.disarm_pgraph_irq();
         self.used_runlists = 0;
         self.golden_shadow.clear_and_free();
+        self.tsg_gr_ctxs.clear_and_free();
+        self.tsg_method_bufs.clear_and_free();
+        self.free_instance_pages.clear_and_free();
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         for slot in self.p2p_peers.iter_mut() {
@@ -4260,6 +4280,9 @@ impl LiveEngine {
         }
         self.reset_mig_and_pmu_defaults(true);
         self.used_runlists = 0;
+        self.tsg_gr_ctxs.clear_and_free();
+        self.tsg_method_bufs.clear_and_free();
+        self.free_instance_pages.clear_and_free();
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
@@ -5091,13 +5114,29 @@ impl Engine for LiveEngine {
     fn method_buffers_alloc(
         &mut self,
         _gpu: u32,
-        _group: u32,
+        group: u32,
     ) -> Result<[u64; RUNQUEUES], NvStatus> {
+        for slot in self.tsg_method_bufs.iter_mut() {
+            if !slot.active && slot.addrs[0] != 0 && slot.addrs[1] != 0 {
+                slot.active = true;
+                slot.group_id = group;
+                let addrs = slot.addrs;
+                self.pramin_zero(addrs[0], 0x1000);
+                self.pramin_zero(addrs[1], 0x1000);
+                return Ok(addrs);
+            }
+        }
         let b0 = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
         let b1 = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
         self.pramin_zero(b0, 0x1000);
         self.pramin_zero(b1, 0x1000);
-        Ok([b0, b1])
+        let addrs = [b0, b1];
+        let _ = self.tsg_method_bufs.push(TsgMethodBuf {
+            active: true,
+            group_id: group,
+            addrs,
+        });
+        Ok(addrs)
     }
 
     fn method_buffers_free(&mut self, _gpu: u32, group: u32) {
@@ -5106,10 +5145,18 @@ impl Engine for LiveEngine {
                 slot.active = false;
             }
         }
+        for slot in self.tsg_method_bufs.iter_mut() {
+            if slot.active && slot.group_id == group {
+                slot.active = false;
+            }
+        }
     }
 
     fn instance_alloc(&mut self, _gpu: u32, _channel: u32) -> Result<Instance, NvStatus> {
-        let addr = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
+        let addr = match self.free_instance_pages.pop() {
+            Some(reused) => reused,
+            None => self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?,
+        };
         self.pramin_zero(addr, 0x1000);
         self.flush_bus();
         Ok(Instance {
@@ -5118,7 +5165,17 @@ impl Engine for LiveEngine {
         })
     }
 
-    fn instance_free(&mut self, _gpu: u32, _channel: u32, _instance: Instance) {}
+    fn instance_free(&mut self, _gpu: u32, _channel: u32, instance: Instance) {
+        let addr = instance.address;
+        if instance.aperture == Aperture::Video
+            && addr >= self.vram_floor
+            && addr < self.vram_initial_cursor
+            && (addr & 0xfff) == 0
+            && !self.free_instance_pages.as_slice().contains(&addr)
+        {
+            let _ = self.free_instance_pages.push(addr);
+        }
+    }
 
     fn instance_begin(&mut self, _gpu: u32, _instance: Instance, _phase: Phase) -> NvStatus {
         self.pramin_depth += 1;

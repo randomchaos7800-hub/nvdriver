@@ -145,6 +145,20 @@ impl<T> KernelVec<T> {
         Some(idx)
     }
 
+    /// Removes and returns the last element, or `None` if empty.
+    #[inline]
+    pub fn pop(&mut self) -> Option<T>
+    where
+        T: Copy,
+    {
+        if self.ptr.is_null() || self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        // SAFETY: `self.len` was in bounds of initialized elements.
+        Some(unsafe { ptr::read_volatile(self.ptr.add(self.len)) })
+    }
+
     /// Frees the backing kernel allocation and resets length/capacity to 0.
     /// Caller is responsible for releasing any resources owned by elements first.
     pub fn clear_and_free(&mut self) {
