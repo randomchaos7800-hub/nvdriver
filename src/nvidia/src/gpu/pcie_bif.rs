@@ -348,11 +348,10 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
             pending_controls: None,
         }));
     }
-    if req_gen != 0
-        && before < target
+    let bridge_tls_unreadable = req_gen != 0
         && (upstream_raw != 0 || prev_upstream != 0)
-        && !(1..=6).contains(&prev_upstream)
-    {
+        && !(1..=6).contains(&prev_upstream);
+    if before < target && bridge_tls_unreadable {
         return Err(XP_ERR_BRIDGE_TLS_READ);
     }
 
@@ -388,11 +387,18 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
             return Err(NvStatus(0x5b));
         }
     }
+    let direction_policy = if req_gen == 0 {
+        XpDirectionPolicy::NoDownshift
+    } else if bridge_tls_unreadable {
+        XpDirectionPolicy::RefuseUpshift(XP_ERR_BRIDGE_TLS_READ)
+    } else {
+        XpDirectionPolicy::Any
+    };
     match bif.switch_xp_link_with_pending(
         io,
         target,
         None,
-        req_gen == 0,
+        direction_policy,
         &mut delay_us,
         Some(&mut saved.pending_controls),
     ) {
@@ -458,7 +464,7 @@ pub fn restore_xp_pcie_link_with_upstream<R: RegisterIo>(
             io,
             saved.before,
             Some(saved.before_width),
-            false,
+            XpDirectionPolicy::Any,
             &mut delay_us,
             Some(&mut res_pending),
         )
@@ -515,6 +521,13 @@ pub fn restore_xp_pcie_link_with_upstream<R: RegisterIo>(
         pending_controls: None,
         ..out
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum XpDirectionPolicy {
+    Any,
+    NoDownshift,
+    RefuseUpshift(NvStatus),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -706,8 +719,15 @@ impl PcieBifState {
         target: PcieSpeed,
         mut delay_us: impl FnMut(u32),
     ) -> Result<XpLinkSwitchOutcome, NvStatus> {
-        self.switch_xp_link_with_pending(io, target, None, false, &mut delay_us, None)
-            .map_err(XpSwitchErr::status)
+        self.switch_xp_link_with_pending(
+            io,
+            target,
+            None,
+            XpDirectionPolicy::Any,
+            &mut delay_us,
+            None,
+        )
+        .map_err(XpSwitchErr::status)
     }
 
     fn switch_xp_link_with_pending(
@@ -715,7 +735,7 @@ impl PcieBifState {
         io: &mut impl RegisterIo,
         target: PcieSpeed,
         target_width: Option<u8>,
-        no_downshift: bool,
+        direction_policy: XpDirectionPolicy,
         delay_us: &mut impl FnMut(u32),
         pending_controls: Option<&mut Option<[u32; 2]>>,
     ) -> Result<XpLinkSwitchOutcome, XpSwitchErr> {
@@ -736,6 +756,7 @@ impl PcieBifState {
         let requested_width = target_width.unwrap_or(width);
         let width_bits =
             xp_width_bits(requested_width).ok_or(XpSwitchErr::PreWrite(NvStatus(0x40)))?;
+        let no_downshift = direction_policy == XpDirectionPolicy::NoDownshift;
         if (before == target || (no_downshift && before > target)) && width == requested_width {
             return Ok(XpLinkSwitchOutcome {
                 before,
@@ -752,6 +773,11 @@ impl PcieBifState {
                 saved_registers: None,
                 pending_controls: None,
             });
+        }
+        if let XpDirectionPolicy::RefuseUpshift(err) = direction_policy {
+            if before < target {
+                return Err(XpSwitchErr::PreWrite(err));
+            }
         }
 
         let saved_xv0 = io
@@ -3138,5 +3164,108 @@ mod tests {
                 assert_eq!(io.lcs_reads, 3);
             }
         }
+    }
+
+    #[test]
+    fn xp_explicit_upshift_refuses_unreadable_bridge_tls_when_link_drops_before_switch() {
+        struct DropSpeedOnSecondLcs {
+            inner: MockXpRegs,
+            lcs_reads: usize,
+            next_gen: u32,
+        }
+        impl RegisterIo for DropSpeedOnSecondLcs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == NV_XVE_LINK_CONTROL_STATUS {
+                    self.lcs_reads += 1;
+                    if self.lcs_reads == 2 {
+                        self.inner.lcs = (self.inner.lcs & !(0xf << 16)) | (self.next_gen << 16);
+                    }
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+
+        // Outer sample is Gen3 (looks like Gen3->Gen2 downshift), inner sample drops to Gen1:
+        // with a present bridge and unreadable TLS, the inner upshift must be refused with zero writes.
+        for bad_tls in [u32::MAX, 0] {
+            let mut regs = MockXpRegs::gp102_gen1_x16();
+            regs.lcs = (regs.lcs & !(0xf << 16)) | (3 << 16);
+            let mut io = DropSpeedOnSecondLcs {
+                inner: regs,
+                lcs_reads: 0,
+                next_gen: 1,
+            };
+            let mut recovery = None;
+            assert_eq!(
+                apply_xp_pcie_gen_override_with_upstream(
+                    2,
+                    false,
+                    PcieSpeed::Gen3,
+                    3,
+                    || bad_tls,
+                    |_| panic!("bridge write"),
+                    &mut io,
+                    |_| {},
+                    &mut recovery,
+                ),
+                Err(XP_ERR_BRIDGE_TLS_READ)
+            );
+            assert!(recovery.is_none());
+            assert_eq!(io.inner.writes, 0);
+            assert_eq!(io.inner.triggers, 0);
+        }
+
+        // Without an upstream bridge, the same Gen3 -> Gen1 drop still upshifts to Gen2.
+        let mut no_bridge = MockXpRegs::gp102_gen1_x16();
+        no_bridge.lcs = (no_bridge.lcs & !(0xf << 16)) | (3 << 16);
+        let mut io_no_bridge = DropSpeedOnSecondLcs {
+            inner: no_bridge,
+            lcs_reads: 0,
+            next_gen: 1,
+        };
+        let out = apply_xp_pcie_gen_override_with_upstream(
+            2,
+            false,
+            PcieSpeed::Gen3,
+            0,
+            || 0,
+            |_| panic!("bridge write"),
+            &mut io_no_bridge,
+            |_| {},
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.before, PcieSpeed::Gen1);
+        assert_eq!(out.after, PcieSpeed::Gen2);
+        assert!(out.changed);
+
+        // Explicit Gen1 downshift with unreadable bridge TLS remains unchanged even if speed drops Gen3 -> Gen2.
+        let mut gen1_regs = MockXpRegs::gp102_gen1_x16();
+        gen1_regs.lcs = (gen1_regs.lcs & !(0xf << 16)) | (3 << 16);
+        let mut io_gen1 = DropSpeedOnSecondLcs {
+            inner: gen1_regs,
+            lcs_reads: 0,
+            next_gen: 2,
+        };
+        let down = apply_xp_pcie_gen_override_with_upstream(
+            1,
+            false,
+            PcieSpeed::Gen3,
+            3,
+            || u32::MAX,
+            |_| panic!("bridge write"),
+            &mut io_gen1,
+            |_| {},
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(down.before, PcieSpeed::Gen2);
+        assert_eq!(down.after, PcieSpeed::Gen1);
+        assert!(down.changed);
     }
 }
