@@ -356,12 +356,16 @@ pub const fn gv100_vram_window(vram_usable: u64) -> (u64, u64, u64) {
     (cursor, floor, floor.saturating_sub(1))
 }
 
-/// Computes `(vram_cursor, vram_floor, video_last)` for Maxwell/Pascal legacy pre-GSP GPUs:
+/// Computes `(vram_cursor, vram_floor, video_last)` for Maxwell and unsigned-runtime legacy
+/// pre-GSP GPUs (`GM107`–`GM206`, `GP100`, `GP108`):
 /// - `vram_bytes == 0` (unprobed fallback): assumes 16 GiB (`0x4_0000_0000`).
 /// - `vram_bytes >= 512 MiB`: reserves `min(total / 8, 512 MiB)` at top with a 48 MiB top guard.
 /// - `0 < vram_bytes < 512 MiB` (small `vram_limit_mb` / `vram_limit_map` clamp): scales the
 ///   reserved region (`total / 8`) and top guard (`reserved / 4`) strictly inside `[0, vram_bytes)`
 ///   so `video_last < vram_floor <= vram_cursor <= vram_bytes` always holds.
+///
+/// Signed-runtime Pascal GPUs (`GP102`/`GP104`/`GP106`/`GP107`) use
+/// [`legacy_vram_window_for_chip`] -> [`pascal_signed_vram_window`].
 #[inline]
 pub const fn legacy_vram_window(vram_bytes: u64) -> (u64, u64, u64) {
     if vram_bytes == 0 {
@@ -386,6 +390,77 @@ pub const fn legacy_vram_window(vram_bytes: u64) -> (u64, u64, u64) {
     let top_guard = (reserved / 4) & !0xfff;
     let cursor = top.saturating_sub(top_guard);
     (cursor, floor, floor.saturating_sub(1))
+}
+
+/// Total top-of-VRAM reservation (96 MiB) for signed-runtime Pascal GPUs
+/// (`GP102`/`GP104`/`GP106`/`GP107`) with `vram_bytes >= 768 MiB`:
+/// - `[top - 24 MiB .. top)`: ACR WPR shadow/protected regions, PMU instance + super surface,
+///   and GR scratch/golden context + globals (`0x14e_2000` = 20.88 MiB with PMU clock control,
+///   leaving 3.12 MiB untouched at top of VRAM).
+/// - `[top - 96 MiB .. top - 24 MiB)`: 72 MiB downward `LiveEngine` allocator (6.07 MiB fixed
+///   at boot + ~1.45 MiB per peak concurrent CUDA context, recycled on teardown).
+/// - `[0 .. top - 96 MiB)`: client VRAM heap (`HEAP_SIZE` = 11,436,032 KiB on 11 GiB GP102).
+pub const PASCAL_SIGNED_RESERVE_BYTES: u64 = 96 * 1024 * 1024;
+
+/// Distance below `fb_bytes` where signed-runtime Pascal places the ACR WPR shadow base
+/// (24 MiB, 256 KiB aligned for `gp107_acr::AcrFirmware::prepare_load`).
+pub const PASCAL_SIGNED_SHADOW_FROM_TOP: u64 = 24 * 1024 * 1024;
+
+/// Computes the 256 KiB-aligned ACR WPR shadow base for signed-runtime Pascal (`fb_bytes > 512 MiB`).
+#[inline]
+pub const fn pascal_signed_shadow_base(fb_bytes: u64) -> Option<u64> {
+    if fb_bytes <= 512 * 1024 * 1024 {
+        return None;
+    }
+    match fb_bytes.checked_sub(PASCAL_SIGNED_SHADOW_FROM_TOP) {
+        Some(base) => Some(base & !0x3_ffff),
+        None => None,
+    }
+}
+
+/// Computes `(vram_cursor, vram_floor, video_last)` for signed-runtime Pascal GPUs
+/// (`GP102`/`GP104`/`GP106`/`GP107`):
+/// - `vram_bytes == 0`: unprobed 16 GiB fallback with 96 MiB reserve and 24 MiB top window.
+/// - `vram_bytes >= 512 MiB`: reserves `min(total / 8, 96 MiB)` at top, placing `vram_cursor`
+///   at `vram_bytes - 24 MiB` (matching [`pascal_signed_shadow_base`]).
+/// - `0 < vram_bytes < 512 MiB`: scales proportionally inside `[0, vram_bytes)` like
+///   [`legacy_vram_window`].
+#[inline]
+pub const fn pascal_signed_vram_window(vram_bytes: u64) -> (u64, u64, u64) {
+    if vram_bytes == 0 {
+        let top = 16 * 1024 * 1024 * 1024u64;
+        let floor = top - PASCAL_SIGNED_RESERVE_BYTES;
+        let cursor = top - PASCAL_SIGNED_SHADOW_FROM_TOP;
+        return (cursor, floor, floor - 1);
+    }
+    if vram_bytes >= 512 * 1024 * 1024 {
+        let reserved = if vram_bytes / 8 < PASCAL_SIGNED_RESERVE_BYTES {
+            (vram_bytes / 8) & !0xfff
+        } else {
+            PASCAL_SIGNED_RESERVE_BYTES
+        };
+        let floor = vram_bytes.saturating_sub(reserved);
+        let cursor = vram_bytes.saturating_sub(PASCAL_SIGNED_SHADOW_FROM_TOP) & !0x3_ffff;
+        return (cursor, floor, floor.saturating_sub(1));
+    }
+    legacy_vram_window(vram_bytes)
+}
+
+/// Selects the pre-GSP `(vram_cursor, vram_floor, video_last)` window for a Maxwell/Pascal chip:
+/// signed-runtime Pascal (`GP102`/`GP104`/`GP106`/`GP107`) uses [`pascal_signed_vram_window`]
+/// (96 MiB reserve), while Maxwell and `GP100`/`GP108` retain [`legacy_vram_window`].
+#[inline]
+pub const fn legacy_vram_window_for_chip(
+    chip: crate::gpu::legacy_hal::chip::ChipId,
+    vram_bytes: u64,
+) -> (u64, u64, u64) {
+    use crate::gpu::legacy_hal::chip::ChipId;
+    match chip {
+        ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107 => {
+            pascal_signed_vram_window(vram_bytes)
+        }
+        _ => legacy_vram_window(vram_bytes),
+    }
 }
 
 #[test]
@@ -1010,6 +1085,76 @@ mod tests {
             assert!(video_last < floor, "legacy mb={mb}");
             assert!(floor < cursor, "legacy mb={mb}");
             assert!(cursor < limit, "legacy mb={mb}");
+        }
+    }
+
+    #[test]
+    fn gp102_and_signed_pascal_vram_window_reclaims_416_mib_and_keeps_bounds() {
+        use crate::gpu::legacy_hal::chip::ChipId::*;
+
+        // GTX 1080 Ti (11 GiB GP102): 96 MiB reserve -> 11,168 MiB (11,436,032 KiB) client heap.
+        let g11 = 11u64 << 30;
+        let (cursor, floor, video_last) = legacy_vram_window_for_chip(Gp102, g11);
+        let shadow = pascal_signed_shadow_base(g11).unwrap();
+        assert_eq!(floor, g11 - (96 << 20));
+        assert_eq!(video_last, floor - 1);
+        assert_eq!((video_last + 1) >> 10, 11_436_032);
+        assert_eq!(cursor, shadow);
+        assert_eq!(g11 - shadow, 24 << 20);
+        assert_eq!(cursor - floor, 72 << 20);
+        assert_eq!(shadow & 0x3_ffff, 0);
+
+        // Other GP102/GP104/GP106/GP107 capacities (2..24 GiB) share the same 96 MiB reserve.
+        for (chip, gib) in [
+            (Gp102, 12u64),
+            (Gp102, 24),
+            (Gp104, 8),
+            (Gp106, 3),
+            (Gp106, 6),
+            (Gp107, 2),
+            (Gp107, 4),
+        ] {
+            let total = gib << 30;
+            let (c, f, last) = legacy_vram_window_for_chip(chip, total);
+            let s = pascal_signed_shadow_base(total).unwrap();
+            assert_eq!(total - f, 96 << 20);
+            assert_eq!(last, f - 1);
+            assert_eq!(c, s);
+            assert_eq!(s & 0x3_ffff, 0);
+            assert_eq!(c - f, 72 << 20);
+        }
+
+        // Unprobed fallback (0 -> 16 GiB) and small vram_limit_mb clamps keep strict ordering.
+        assert_eq!(
+            pascal_signed_vram_window(0),
+            (
+                (16u64 << 30) - (24 << 20),
+                (16u64 << 30) - (96 << 20),
+                (16u64 << 30) - (96 << 20) - 1,
+            )
+        );
+        assert_eq!(pascal_signed_shadow_base(512 << 20), None);
+        assert_eq!(pascal_signed_shadow_base(256 << 20), None);
+        for mb in [16u64, 64, 128, 256, 512, 768, 1024] {
+            let limit = mb << 20;
+            let (c, f, last) = legacy_vram_window_for_chip(Gp102, limit);
+            assert!(last < f, "gp102 mb={mb}");
+            assert!(f < c, "gp102 mb={mb}");
+            assert!(c < limit, "gp102 mb={mb}");
+            if mb > 512 {
+                let s = pascal_signed_shadow_base(limit).unwrap();
+                assert_eq!(s, c, "gp102 mb={mb}");
+                assert!(s > f, "gp102 mb={mb}");
+                assert_eq!(s & 0x3_ffff, 0, "gp102 mb={mb}");
+            }
+        }
+
+        // Maxwell and GP100/GP108 retain the legacy 512 MiB window unchanged.
+        for chip in [Gm107, Gm200, Gm204, Gp100, Gp108] {
+            assert_eq!(
+                legacy_vram_window_for_chip(chip, 16u64 << 30),
+                legacy_vram_window(16u64 << 30)
+            );
         }
     }
 

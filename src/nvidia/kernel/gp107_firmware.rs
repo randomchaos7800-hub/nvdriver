@@ -478,6 +478,18 @@ const SCRATCH_BYTES: usize = GRAPHICS_INSTANCE_BYTES
     + USERD_INSTANCE_BYTES
     + 2 * MMU_BUFFER_BYTES
     + USERD_POOL_BYTES;
+const MAX_ACR_PMU_TRANSACTION_BYTES: u64 = 2 * PMU_REGION_BYTES as u64
+    + ACR_CODE_BYTES as u64
+    + INSTANCE_BYTES as u64
+    + nv_rs_core::gpu::gp107_pmu_init::INSTANCE_BYTES
+    + (nv_rs_core::gpu::gp107_pmu_init::SURFACE_BYTES as u64).div_ceil(PAGE) * PAGE
+    + SCRATCH_BYTES as u64;
+const _: () = assert!(
+    nv_rs_core::mmu::vram::PASCAL_SIGNED_SHADOW_FROM_TOP & (REGION_BYTES as u64 - 1) == 0
+);
+const _: () = assert!(
+    MAX_ACR_PMU_TRANSACTION_BYTES < nv_rs_core::mmu::vram::PASCAL_SIGNED_SHADOW_FROM_TOP
+);
 const BAR1_BLOCK: u32 = 0x1704;
 const BAR_BIND_STATUS: u32 = 0x1710;
 const FIFO_USERD_BAR: u32 = 0x2254;

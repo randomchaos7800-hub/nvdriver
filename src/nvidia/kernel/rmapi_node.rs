@@ -2354,7 +2354,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
             .init_pascal_scrub_ce(gpu_id, &node.classes.channels);
         let (_legacy_cursor, _legacy_floor, legacy_video_last) =
-            nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
+            nv_rs_core::mmu::vram::legacy_vram_window_for_chip(profile.id, total_vram);
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
