@@ -71,15 +71,55 @@ core = Path('src/nvidia/src/gpu/pcie_bif.rs').read_text()
 mock = core[core.index('    struct MockXpRegs {'):core.index('    #[test]\n    fn xp_auto_switches_gp102_gen1_to_gen3_and_restores_controls_and_link')]
 extra += r'''
 #[test]
-fn auto_pending_directive_without_baseline_fails_closed() {
+fn auto_preflight_busy_directive_skips_unless_hardware_lost_or_recovery_pending() {
     let _guard = xp_recovery_tests::RECOVERY_TEST_LOCK.lock().unwrap();
-    REQUEST.store(0, core::sync::atomic::Ordering::Relaxed);
+    use core::sync::atomic::Ordering::Relaxed;
+    let pci = core::ptr::null_mut();
+    TLS.store(3, Relaxed);
+
+    // 1. Unrequested Pascal auto with a pre-existing busy directive on a healthy link skips.
+    REQUEST.store(0, Relaxed);
     let mut regs = MockXpRegs::gp102_gen1_x16();
     regs.link_cfg0 |= XP_LINK_CONFIG_DIRECTIVE_CHANGE_SPEED;
     let slot = xp_link_slot(9022).unwrap();
-    assert_eq!(apply_xp_pcie_gen_override(core::ptr::null_mut(), &mut regs, PcieSpeed::Gen3, true, slot), Err(-5));
+    assert_eq!(apply_xp_pcie_gen_override(pci, &mut regs, PcieSpeed::Gen3, true, slot), Ok(()));
     assert!(saved_xp_link(slot).is_none());
     assert_eq!(regs.writes, 0);
+
+    // 2. Explicit request with the same pre-existing busy directive still fails closed.
+    REQUEST.store(3, Relaxed);
+    assert_eq!(apply_xp_pcie_gen_override(pci, &mut regs, PcieSpeed::Gen3, false, slot), Err(-5));
+    assert!(saved_xp_link(slot).is_none());
+    assert_eq!(regs.writes, 0);
+
+    // 3. Hardware loss with a pre-existing busy directive still blocks Pascal auto admission.
+    REQUEST.store(0, Relaxed);
+    regs.lcs = u32::MAX;
+    assert_eq!(apply_xp_pcie_gen_override(pci, &mut regs, PcieSpeed::Gen3, true, slot), Err(-5));
+    assert!(saved_xp_link(slot).is_none());
+    assert_eq!(regs.writes, 0);
+
+    // 4. Known pending recovery with a busy directive still blocks Pascal auto admission.
+    let mut pending_regs = MockXpRegs::gp102_gen1_x16();
+    let saved = XpLinkSwitchOutcome {
+        before: PcieSpeed::Gen1,
+        target: PcieSpeed::Gen3,
+        after: PcieSpeed::Gen3,
+        width: 16,
+        before_width: 16,
+        changed: true,
+        saved_upstream_tls: None,
+        saved_registers: Some([pending_regs.link_cfg0, pending_regs.xv0, pending_regs.b8c0]),
+        pending_controls: None,
+    };
+    save_xp_link(slot, Some(saved));
+    pending_regs.link_cfg0 |= XP_LINK_CONFIG_DIRECTIVE_CHANGE_SPEED;
+    assert_eq!(
+        apply_xp_pcie_gen_override(pci, &mut pending_regs, PcieSpeed::Gen3, true, slot),
+        Err(-5)
+    );
+    assert_eq!(saved_xp_link(slot), Some(saved));
+    assert_eq!(pending_regs.writes, 0);
     unsafe { nv_rs_retire_link_recovery(9022); }
 }
 
