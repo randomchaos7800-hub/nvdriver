@@ -300,6 +300,11 @@ const NOTE_IRQ_SERVICED: u32 = 0x4952_0001;
 const NOTE_IRQ_STORM: u32 = 0x4952_0002;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
+const NOTE_VRAM_WINDOW_KIB: u32 = 0x4c47_0280;
+const NOTE_VRAM_HWM_USED_KIB: u32 = 0x4c47_0281;
+const NOTE_VRAM_HWM_TOP_KIB: u32 = 0x4c47_0282;
+const NOTE_VRAM_HWM_SUMMARY: u32 = 0x4c47_0283;
+const NOTE_VRAM_ALLOC_FAIL_KIB: u32 = 0x4c47_0285;
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
 /// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
@@ -611,6 +616,11 @@ pub struct LiveEngine {
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
     pub vram_floor: u64,
+    pub vram_top: u64,
+    pub vram_initial_cursor: u64,
+    pub vram_hwm_cursor: u64,
+    vram_hwm_reported_kib: u32,
+    vram_alloc_fail_count: u32,
     pub dummy_page: u64,
     /// Lazily-allocated GV100 MMU v2 root page directory (`PDE3`) for the RM-managed
     /// default VA space (used by `libnvcuvid.so.1` / `libnvidia-encode.so.1` channels).
@@ -700,6 +710,11 @@ impl LiveEngine {
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
             vram_floor: 0x7_e000_0000,
+            vram_top: 0x8_0000_0000,
+            vram_initial_cursor: 0x7_fd00_0000,
+            vram_hwm_cursor: 0x7_fd00_0000,
+            vram_hwm_reported_kib: 0,
+            vram_alloc_fail_count: 0,
             dummy_page: 0,
             rm_default_pdb: 0,
             runlist_bufs: [[0; 2]; MAX_RUNLISTS],
@@ -1028,13 +1043,38 @@ impl LiveEngine {
         }
     }
 
+    fn emit_vram_hwm(&mut self, force: bool) {
+        if self.pci.is_null() {
+            return;
+        }
+        let used_kib = (self.vram_initial_cursor.saturating_sub(self.vram_hwm_cursor) >> 10) as u32;
+        if force || used_kib >= self.vram_hwm_reported_kib.saturating_add(256) {
+            self.vram_hwm_reported_kib = used_kib;
+            let top_kib = (self.vram_top.saturating_sub(self.vram_hwm_cursor) >> 10) as u32;
+            unsafe {
+                nv_rs_bringup_note(self.pci, NOTE_VRAM_HWM_USED_KIB, used_kib);
+                nv_rs_bringup_note(self.pci, NOTE_VRAM_HWM_TOP_KIB, top_kib);
+            }
+        }
+    }
+
     fn alloc_vram(&mut self, bytes: u64, align: u64) -> Option<u64> {
         let align = align.max(0x1000);
-        let next = self.vram_cursor.checked_sub(bytes)? & !(align - 1);
+        let Some(next) = self.vram_cursor.checked_sub(bytes).map(|v| v & !(align - 1)) else {
+            self.vram_alloc_fail_count = self.vram_alloc_fail_count.saturating_add(1);
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_VRAM_ALLOC_FAIL_KIB, (bytes >> 10) as u32) };
+            return None;
+        };
         if next < self.vram_floor {
+            self.vram_alloc_fail_count = self.vram_alloc_fail_count.saturating_add(1);
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_VRAM_ALLOC_FAIL_KIB, (bytes >> 10) as u32) };
             return None;
         }
         self.vram_cursor = next;
+        if next < self.vram_hwm_cursor {
+            self.vram_hwm_cursor = next;
+            self.emit_vram_hwm(false);
+        }
         Some(next)
     }
 
@@ -2022,6 +2062,15 @@ impl LiveEngine {
         let (vram_cursor, vram_floor, _) = gv100_vram_window(vram_usable);
         self.vram_cursor = vram_cursor;
         self.vram_floor = vram_floor;
+        self.vram_top = if vram_usable != 0 {
+            vram_usable
+        } else {
+            0x8_0000_0000
+        };
+        self.vram_initial_cursor = vram_cursor;
+        self.vram_hwm_cursor = vram_cursor;
+        self.vram_hwm_reported_kib = 0;
+        self.vram_alloc_fail_count = 0;
         self.disarm_pgraph_irq();
         self.used_runlists = 0;
         self.golden_shadow.clear_and_free();
@@ -3393,6 +3442,10 @@ impl LiveEngine {
                 return Err(error);
             }
         }
+        self.emit_vram_hwm(true);
+        let hwm_summary = (self.vram_alloc_fail_count.min(0xffff) << 16)
+            | ((self.tsg_gr_ctxs.len() as u32) & 0xffff);
+        unsafe { nv_rs_bringup_note(self.pci, NOTE_VRAM_HWM_SUMMARY, hwm_summary) };
         self.used_runlists = 0;
         self.clear_and_free();
         self.clear_pfifo_pbdma_intrs();
@@ -3445,8 +3498,7 @@ impl LiveEngine {
         if !self.active || pdb_phys == 0 {
             return false;
         }
-        let pdb_in_vram = pdb_phys >= self.vram_floor
-            && pdb_phys < self.vram_floor.saturating_add(512 * 1024 * 1024);
+        let pdb_in_vram = pdb_phys >= self.vram_floor && pdb_phys < self.vram_top;
         let pdb_is_sysmem = !pdb_in_vram;
         match self.arch_mode {
             EngineArchMode::Maxwell(_) => {
@@ -4164,6 +4216,15 @@ impl LiveEngine {
         let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
         self.vram_floor = floor;
         self.vram_cursor = graphics.map_or(cursor, |saved| cursor.min(saved.vram_limit));
+        self.vram_top = if vram_bytes != 0 {
+            vram_bytes
+        } else {
+            16 * 1024 * 1024 * 1024
+        };
+        self.vram_initial_cursor = self.vram_cursor;
+        self.vram_hwm_cursor = self.vram_cursor;
+        self.vram_hwm_reported_kib = 0;
+        self.vram_alloc_fail_count = 0;
         if graphics.is_some() && self.vram_cursor <= floor {
             self.pci = core::ptr::null_mut();
             self.gpu_id = 0;
@@ -4253,6 +4314,14 @@ impl LiveEngine {
             self.gr_ctx_vram = ctx_vram;
         }
         self.active = true;
+        unsafe {
+            nv_rs_bringup_note(
+                pci,
+                NOTE_VRAM_WINDOW_KIB,
+                (self.vram_initial_cursor.saturating_sub(self.vram_floor) >> 10) as u32,
+            );
+        }
+        self.emit_vram_hwm(true);
         Ok(())
     }
 

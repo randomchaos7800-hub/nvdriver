@@ -2425,6 +2425,13 @@ impl ActiveAcrCycle {
         if shadow & u64::from(REGION_BYTES - 1) != 0 || end > fb_bytes {
             return Err(Gp107ClockRunError::Fatal(-22));
         }
+        unsafe {
+            nv_rs_bringup_note(
+                aperture.guard.pci_token(),
+                0x4c47_0284,
+                ((end - shadow) >> 10) as u32,
+            );
+        }
 
         let before = wpr_bounds(aperture.guard)?;
         if before
