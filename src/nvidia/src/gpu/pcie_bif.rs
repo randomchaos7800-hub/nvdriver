@@ -282,12 +282,7 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
         None
     };
     let initial_cfg = wait_xp_idle(io, &mut delay_us)?;
-    let lcs = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
-    if lcs == u32::MAX {
-        return Err(NvStatus(0x5b)); // NV_ERR_OPERATING_SYSTEM
-    }
-    let before = PcieSpeed::from_raw(((lcs >> 16) & 0xf) as u8).ok_or(NvStatus(0x40))?;
-    let width = ((lcs >> 20) & 0x3f) as u8;
+    let (before, width) = read_live_link_status(io)?;
     let allow_skip = req_gen == 0;
     let Some(xve_lnkcap) = read_xp_probe_reg(io, NV_XVE_LINK_CAPABILITIES, allow_skip)? else {
         return Ok(None);
@@ -2569,5 +2564,53 @@ mod tests {
         assert_eq!((regs.lcs >> 16) & 0xf, 1);
         assert_eq!(regs.xv0, orig_xv0);
         assert_eq!(regs.b8c0, orig_b8c0);
+    }
+
+    #[test]
+    fn xp_rejects_invalid_live_width_before_noop_return() {
+        for bad_width in [0u32, 12] {
+            for (req_gen, auto_max) in [(0, true), (1, false)] {
+                let mut regs = MockXpRegs::gp102_gen1_x16();
+                regs.lcs = (bad_width << 20) | (1 << 16);
+                regs.lcs2 = 0x001f_0001;
+                assert_eq!(
+                    apply_xp_pcie_gen_override_with_upstream(
+                        req_gen,
+                        auto_max,
+                        PcieSpeed::Gen3,
+                        3,
+                        || 1,
+                        |_| panic!("bridge write"),
+                        &mut regs,
+                        |_| {},
+                        &mut None,
+                    ),
+                    Err(NvStatus(0x40))
+                );
+                assert_eq!(regs.writes, 0);
+            }
+        }
+
+        // Valid Gen1 x16 with Gen1 BIOS cap still takes the zero-write no-op path.
+        let mut healthy = MockXpRegs::gp102_gen1_x16();
+        healthy.lcs2 = 0x001f_0001;
+        let out = apply_xp_pcie_gen_override_with_upstream(
+            0,
+            true,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |_| panic!("bridge write"),
+            &mut healthy,
+            |_| {},
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!out.changed);
+        assert_eq!(out.before, PcieSpeed::Gen1);
+        assert_eq!(out.after, PcieSpeed::Gen1);
+        assert_eq!(out.width, 16);
+        assert_eq!(healthy.writes, 0);
     }
 }
