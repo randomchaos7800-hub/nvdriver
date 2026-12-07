@@ -366,6 +366,57 @@ fn busy_cleanup_wait_tracks_pending_controls_and_restores_after_settle() {
     assert_eq!((regs2.link_cfg0, regs2.xv0, regs2.b8c0), (orig_cfg, orig_xv0, orig_b8c0));
     unsafe { nv_rs_retire_link_recovery(9035); }
 }
+
+#[test]
+fn pascal_auto_continues_when_recovery_settles_while_explicit_stays_fatal() {
+    let _guard = xp_recovery_tests::RECOVERY_TEST_LOCK.lock().unwrap();
+    use core::sync::atomic::Ordering::Relaxed;
+    struct SettleDuringRecovery {
+        inner: MockXpRegs,
+        busy_cfg_reads_after_trigger: usize,
+    }
+    impl RegisterIo for SettleDuringRecovery {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if offset == NV_XP_PL_LINK_CONFIG_0 && self.inner.triggers > 0 && self.inner.stuck_directive {
+                self.busy_cfg_reads_after_trigger += 1;
+                // Stay busy through the 1000-poll trigger wait + 200-poll cleanup wait,
+                // then settle on the first recovery wait_xp_idle read.
+                if self.busy_cfg_reads_after_trigger > 1200 {
+                    self.inner.stuck_directive = false;
+                    self.inner.link_cfg0 &= !XP_LINK_CONFIG_DIRECTIVE_MASK;
+                }
+            }
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.inner.write32(offset, value)
+        }
+    }
+
+    let pci = core::ptr::null_mut();
+    for (req, auto_max, expected, key) in [(0, true, Ok(()), 9036), (3, false, Err(-5), 9037)] {
+        REQUEST.store(req, Relaxed);
+        TLS.store(if req == 0 { 3 } else { 1 }, Relaxed);
+        let mut base = MockXpRegs::gp102_gen1_x16();
+        let orig = (base.link_cfg0, base.xv0, base.b8c0);
+        base.stuck_directive = true;
+        let mut io = SettleDuringRecovery {
+            inner: base,
+            busy_cfg_reads_after_trigger: 0,
+        };
+        let slot = xp_link_slot(key).unwrap();
+        assert_eq!(
+            apply_xp_pcie_gen_override(pci, &mut io, PcieSpeed::Gen3, auto_max, slot),
+            expected
+        );
+        assert!(saved_xp_link(slot).is_none());
+        assert_eq!((io.inner.link_cfg0, io.inner.xv0, io.inner.b8c0), orig);
+        assert_eq!((io.inner.lcs >> 16) & 0xf, 1);
+        assert_eq!(TLS.load(Relaxed), if req == 0 { 3 } else { 1 });
+        unsafe { nv_rs_retire_link_recovery(key); }
+    }
+    REQUEST.store(0, Relaxed);
+}
 '''
 imports = 'use nv_rs_core::gpu::{pcie_bif::*, registers::RegisterIo};\n'
 Path(sys.argv[1]).write_text(stubs + imports + recovery + tables + mock + extra)

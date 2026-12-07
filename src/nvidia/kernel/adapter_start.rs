@@ -3132,19 +3132,34 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     }
 
+    let restore_memory_baselines = |guard: &mut LockedGpuRegisters| {
+        if let Some(base) = lease.gp100_hbm_baseline() {
+            if restore_gp100_hbm_baseline(pci, guard, base) {
+                lease.clear_gp100_hbm_baseline();
+            }
+        }
+        if let Some(snap) = load_retained_gddr5x_baseline(recovery_key) {
+            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(guard, &snap).is_ok() {
+                clear_retained_gddr5x_baseline(recovery_key);
+            }
+        }
+    };
+
     // PCIe XP link-speed negotiation (auto max cap on Pascal; opt-in via force_pcie_gen /
-    // force_pcie_gen_map on Maxwell, #168). Placed after HBM/GDDR5X early-return guards so
-    // any transition is restored on every exit path.
-    let pcie_result = apply_xp_pcie_gen_override(
+    // force_pcie_gen_map on Maxwell, #168). Resolve before entering initialization stages so
+    // a recovered Pascal auto switch continues startup while explicit and init errors stay fatal.
+    if let Err(err) = apply_xp_pcie_gen_override(
         pci,
         &mut guard,
         nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
         profile.id.is_pascal(),
         pcie_slot,
-    );
+    ) {
+        restore_memory_baselines(&mut guard);
+        return Err(err);
+    }
 
     let init_res: Result<u64, i32> = (|| {
-        pcie_result?;
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
         // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
@@ -3216,23 +3231,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let main_ctx_size = match init_res {
         Ok(sz) => sz,
         Err(err) => {
-            let pcie_restore = restore_xp_pcie_link(
+            let _ = restore_xp_pcie_link(
                 pci,
                 &mut guard,
                 nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
                 pcie_slot,
             );
-            if let Some(base) = lease.gp100_hbm_baseline() {
-                if restore_gp100_hbm_baseline(pci, &mut guard, base) {
-                    lease.clear_gp100_hbm_baseline();
-                }
-            }
-            if let Some(snap) = load_retained_gddr5x_baseline(recovery_key) {
-                if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &snap).is_ok() {
-                    clear_retained_gddr5x_baseline(recovery_key);
-                }
-            }
-            let _ = pcie_restore;
+            restore_memory_baselines(&mut guard);
             return Err(err);
         }
     };
