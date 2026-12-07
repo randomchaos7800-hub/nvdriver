@@ -746,7 +746,10 @@ impl PcieBifState {
                     if let Some(spd) = PcieSpeed::from_raw(((st >> 16) & 0xf) as u8) {
                         observed = spd;
                         let cur_width = ((st >> 20) & 0x3f) as u8;
-                        if spd == target && target_width.is_none_or(|w| cur_width == w) {
+                        if spd == target
+                            && xp_width_bits(cur_width).is_some()
+                            && target_width.is_none_or(|w| cur_width == w)
+                        {
                             final_width = cur_width;
                             reached = true;
                             break;
@@ -2612,5 +2615,64 @@ mod tests {
         assert_eq!(out.after, PcieSpeed::Gen1);
         assert_eq!(out.width, 16);
         assert_eq!(healthy.writes, 0);
+    }
+
+    #[test]
+    fn xp_switch_rejects_invalid_negotiated_width_after_retrain() {
+        for bad_width in [0u8, 12] {
+            let mut regs = MockXpRegs::gp102_gen1_x16();
+            let orig = (regs.link_cfg0, regs.xv0, regs.b8c0);
+            regs.train_width = Some(bad_width);
+            let mut recovery = None;
+            assert_eq!(
+                apply_xp_pcie_gen_override_with_upstream(
+                    0,
+                    true,
+                    PcieSpeed::Gen3,
+                    3,
+                    || 3,
+                    |_| 0,
+                    &mut regs,
+                    |_| {},
+                    &mut recovery,
+                ),
+                Err(NvStatus(0x65))
+            );
+            assert_eq!(regs.triggers, 11);
+            assert_eq!((regs.link_cfg0, regs.xv0, regs.b8c0), orig);
+            let mut saved = recovery.unwrap();
+            assert_eq!(saved.before, PcieSpeed::Gen1);
+            assert_eq!(saved.before_width, 16);
+            regs.train_width = None;
+            let restored = restore_xp_pcie_link_with_upstream(
+                &mut saved,
+                PcieSpeed::Gen3,
+                |_| 0,
+                &mut regs,
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(restored.after, PcieSpeed::Gen1);
+            assert_eq!(restored.width, 16);
+        }
+
+        // Valid narrower width (x8) is still accepted for an ordinary switch.
+        let mut narrower = MockXpRegs::gp102_gen1_x16();
+        narrower.train_width = Some(8);
+        let out = apply_xp_pcie_gen_override_with_upstream(
+            0,
+            true,
+            PcieSpeed::Gen3,
+            3,
+            || 3,
+            |_| 0,
+            &mut narrower,
+            |_| {},
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.after, PcieSpeed::Gen3);
+        assert_eq!(out.width, 8);
     }
 }
