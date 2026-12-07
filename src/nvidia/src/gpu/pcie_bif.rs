@@ -99,6 +99,8 @@ pub const fn resolve_upstream_max_speed(upstream_raw: u32, fallback: PcieSpeed) 
 }
 
 pub const PCIE_GEN_NO_TOUCH: u32 = u32::MAX;
+/// Upstream bridge `PCI_EXP_LNKCTL2.TLS` could not be read before an explicit upshift (`NV_ERR_INVALID_READ`).
+pub const XP_ERR_BRIDGE_TLS_READ: NvStatus = NvStatus(0x42);
 
 /// Resolves the effective `force_pcie_gen` setting for `(domain, bus, dev, func)`:
 /// returns a matching entry from `force_pcie_gen_map` (including explicit `0` to disable on
@@ -333,6 +335,13 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
             saved_registers: None,
             pending_controls: None,
         }));
+    }
+    if req_gen != 0
+        && before < target
+        && (upstream_raw != 0 || prev_upstream != 0)
+        && !(1..=6).contains(&prev_upstream)
+    {
+        return Err(XP_ERR_BRIDGE_TLS_READ);
     }
 
     let Some(saved_xv0) = read_xp_probe_reg(io, NV_XVE_PRIV_XV_0, allow_skip)? else {
@@ -2792,5 +2801,87 @@ mod tests {
         assert_eq!(out3.after, PcieSpeed::Gen1);
         assert!(out3.changed);
         assert_eq!(io3.inner.triggers, 1);
+    }
+
+    #[test]
+    fn xp_explicit_upshift_refuses_unreadable_bridge_tls_keeping_no_bridge_and_gen1() {
+        for req_gen in [2u32, 3] {
+            for bad_tls in [u32::MAX, 0] {
+                let mut regs = MockXpRegs::gp102_gen1_x16();
+                let mut recovery = None;
+                assert_eq!(
+                    apply_xp_pcie_gen_override_with_upstream(
+                        req_gen,
+                        false,
+                        PcieSpeed::Gen3,
+                        3,
+                        || bad_tls,
+                        |_| panic!("bridge write"),
+                        &mut regs,
+                        |_| {},
+                        &mut recovery,
+                    ),
+                    Err(XP_ERR_BRIDGE_TLS_READ)
+                );
+                assert_eq!(regs.writes, 0);
+                assert_eq!(regs.triggers, 0);
+                assert!(recovery.is_none());
+            }
+        }
+
+        // No-bridge case still allows explicit upshift without bridge writes.
+        let mut no_bridge = MockXpRegs::gp102_gen1_x16();
+        let out = apply_xp_pcie_gen_override_with_upstream(
+            3,
+            false,
+            PcieSpeed::Gen3,
+            0,
+            || 0,
+            |_| panic!("bridge write"),
+            &mut no_bridge,
+            |_| {},
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.after, PcieSpeed::Gen3);
+        assert!(out.changed);
+
+        // Explicit Gen1 pin stays unchanged even with unreadable bridge TLS.
+        let mut gen1 = MockXpRegs::gp102_gen1_x16();
+        let noop = apply_xp_pcie_gen_override_with_upstream(
+            1,
+            false,
+            PcieSpeed::Gen3,
+            3,
+            || u32::MAX,
+            |_| panic!("bridge write"),
+            &mut gen1,
+            |_| {},
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(noop.after, PcieSpeed::Gen1);
+        assert!(!noop.changed);
+        assert_eq!(gen1.writes, 0);
+
+        let mut gen3 = MockXpRegs::gp102_gen1_x16();
+        gen3.lcs = (gen3.lcs & !(0xf << 16)) | (3 << 16);
+        let down = apply_xp_pcie_gen_override_with_upstream(
+            1,
+            false,
+            PcieSpeed::Gen3,
+            3,
+            || u32::MAX,
+            |_| panic!("bridge write"),
+            &mut gen3,
+            |_| {},
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(down.after, PcieSpeed::Gen1);
+        assert!(down.changed);
     }
 }
