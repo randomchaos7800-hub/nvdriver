@@ -372,14 +372,21 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
         io,
         target,
         None,
+        req_gen == 0,
         &mut delay_us,
         Some(&mut saved.pending_controls),
     ) {
         Ok(mut out) => {
-            out.before = saved.before;
-            out.before_width = saved.before_width;
-            out.changed = out.after != saved.before
-                || out.width != saved.before_width
+            if !out.changed && saved.saved_upstream_tls.is_none() {
+                *recovery = None;
+                return Ok(Some(out));
+            }
+            if saved.saved_upstream_tls.is_some() {
+                out.before = saved.before;
+                out.before_width = saved.before_width;
+            }
+            out.changed = out.after != out.before
+                || out.width != out.before_width
                 || saved.saved_upstream_tls.is_some();
             out.saved_upstream_tls = saved.saved_upstream_tls;
             out.saved_registers = saved.saved_registers;
@@ -413,6 +420,7 @@ pub fn restore_xp_pcie_link_with_upstream<R: RegisterIo>(
         io,
         saved.before,
         Some(saved.before_width),
+        false,
         &mut delay_us,
         Some(&mut res_pending),
     );
@@ -644,7 +652,7 @@ impl PcieBifState {
         target: PcieSpeed,
         mut delay_us: impl FnMut(u32),
     ) -> Result<XpLinkSwitchOutcome, NvStatus> {
-        self.switch_xp_link_with_pending(io, target, None, &mut delay_us, None)
+        self.switch_xp_link_with_pending(io, target, None, false, &mut delay_us, None)
     }
 
     fn switch_xp_link_with_pending(
@@ -652,6 +660,7 @@ impl PcieBifState {
         io: &mut impl RegisterIo,
         target: PcieSpeed,
         target_width: Option<u8>,
+        no_downshift: bool,
         delay_us: &mut impl FnMut(u32),
         pending_controls: Option<&mut Option<[u32; 2]>>,
     ) -> Result<XpLinkSwitchOutcome, NvStatus> {
@@ -668,10 +677,14 @@ impl PcieBifState {
         let width = ((lcs >> 20) & 0x3f) as u8;
         let requested_width = target_width.unwrap_or(width);
         let width_bits = xp_width_bits(requested_width).ok_or(NvStatus(0x40))?;
-        if before == target && width == requested_width {
+        if (before == target || (no_downshift && before > target)) && width == requested_width {
             return Ok(XpLinkSwitchOutcome {
                 before,
-                target,
+                target: if no_downshift {
+                    target.max(before)
+                } else {
+                    target
+                },
                 after: before,
                 width,
                 before_width: width,
@@ -2674,5 +2687,110 @@ mod tests {
         .unwrap();
         assert_eq!(out.after, PcieSpeed::Gen3);
         assert_eq!(out.width, 8);
+    }
+
+    #[test]
+    fn xp_auto_does_not_downshift_link_trained_above_target_before_directive() {
+        struct TrainUpAfterFirstLcs {
+            inner: MockXpRegs,
+            lcs_reads: usize,
+            next_gen: u32,
+        }
+        impl RegisterIo for TrainUpAfterFirstLcs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == NV_XVE_LINK_CONTROL_STATUS {
+                    self.lcs_reads += 1;
+                    if self.lcs_reads == 2 {
+                        self.inner.lcs = (self.inner.lcs & !(0xf << 16)) | (self.next_gen << 16);
+                    }
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+
+        // Auto target is Gen2 (BIOS cap), link trains Gen1 -> Gen3 before directive: must skip.
+        let mut regs = MockXpRegs::gp102_gen1_x16();
+        regs.lcs2 = 0x001f_0002;
+        let mut io = TrainUpAfterFirstLcs {
+            inner: regs,
+            lcs_reads: 0,
+            next_gen: 3,
+        };
+        let mut recovery = None;
+        let out = apply_xp_pcie_gen_override_with_upstream(
+            0,
+            true,
+            PcieSpeed::Gen3,
+            3,
+            || 2,
+            |_| panic!("bridge write"),
+            &mut io,
+            |_| {},
+            &mut recovery,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.before, PcieSpeed::Gen3);
+        assert_eq!(out.target, PcieSpeed::Gen3);
+        assert_eq!(out.after, PcieSpeed::Gen3);
+        assert!(!out.changed);
+        assert!(recovery.is_none());
+        assert_eq!(io.inner.writes, 0);
+        assert_eq!(io.inner.triggers, 0);
+        assert_eq!((io.inner.lcs >> 16) & 0xf, 3);
+
+        // Auto target is Gen3, link trains Gen1 -> Gen2 before directive: upgrades and records Gen2.
+        let mut io2 = TrainUpAfterFirstLcs {
+            inner: MockXpRegs::gp102_gen1_x16(),
+            lcs_reads: 0,
+            next_gen: 2,
+        };
+        let mut recovery2 = None;
+        let out2 = apply_xp_pcie_gen_override_with_upstream(
+            0,
+            true,
+            PcieSpeed::Gen3,
+            3,
+            || 3,
+            |_| panic!("bridge write"),
+            &mut io2,
+            |_| {},
+            &mut recovery2,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out2.before, PcieSpeed::Gen2);
+        assert_eq!(out2.after, PcieSpeed::Gen3);
+        assert!(out2.changed);
+        assert_eq!(recovery2.unwrap().before, PcieSpeed::Gen2);
+
+        // Explicit Gen1 pin still lowers a link that trained up to Gen3 before the directive.
+        let mut pin_regs = MockXpRegs::gp102_gen1_x16();
+        pin_regs.lcs = (pin_regs.lcs & !(0xf << 16)) | (2 << 16);
+        let mut io3 = TrainUpAfterFirstLcs {
+            inner: pin_regs,
+            lcs_reads: 0,
+            next_gen: 3,
+        };
+        let out3 = apply_xp_pcie_gen_override_with_upstream(
+            1,
+            false,
+            PcieSpeed::Gen3,
+            3,
+            || 3,
+            |_| panic!("bridge write"),
+            &mut io3,
+            |_| {},
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out3.before, PcieSpeed::Gen3);
+        assert_eq!(out3.after, PcieSpeed::Gen1);
+        assert!(out3.changed);
+        assert_eq!(io3.inner.triggers, 1);
     }
 }
