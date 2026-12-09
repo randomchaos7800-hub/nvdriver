@@ -1103,6 +1103,8 @@ fn note_sec2_error(guard: &mut LockedGpuRegisters, error: gp107_sec2::Error) -> 
     note(0x4c47_0042, guard.read(SEC2 + 0x100)?);
     note(0x4c47_0043, guard.read(SEC2 + 0xa30)?);
     note(0x4c47_0044, guard.read(SEC2 + 0xa34)?);
+    note(0x4c47_004e, guard.read(SEC2 + 0xa00)?);
+    note(0x4c47_004f, guard.read(SEC2 + 0xa04)?);
     Ok(if stage == 3 { -110 } else { -5 })
 }
 
@@ -1112,7 +1114,7 @@ fn sec2_bootstrap_graphics(
     sec2: &mut gp107_sec2::Session,
 ) -> Result<(), i32> {
     if let Err(error) =
-        sec2.bootstrap_graphics(guard, 250, || unsafe { nv_rs_os_schedule_tick() })
+        sec2.bootstrap_graphics(guard, 500, || unsafe { nv_rs_os_schedule_tick() })
     {
         return Err(note_sec2_error(guard, error)?);
     }
