@@ -108,6 +108,10 @@ static unsigned int gp102_events = 3;
 module_param(gp102_events, uint, 0444);
 MODULE_PARM_DESC(gp102_events, "GP102 runtime interrupts on an MSI vector: bit 0 non-stall RM events, bit 1 PGRAPH stall service (default: 3; 0 = disabled)");
 unsigned int nv_rs_gp102_events(void) { return gp102_events; }
+static unsigned int gp102_cilp;
+module_param(gp102_cilp, uint, 0400);
+MODULE_PARM_DESC(gp102_cilp, "GP102 signed Pascal runtime opt-in compute CILP: 0 = CTA default everywhere (default); 1 = teardown-only CILP; 2 = full CILP (timeslicing + teardown). Non-zero zeroes MAIN save counters 0xd0..0xdc, logs the first 32 teardowns (43490010/43490011), and clears FECS CTXSW_INTR1 (43490014)");
+unsigned int nv_rs_gp102_cilp(void) { return gp102_cilp; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");

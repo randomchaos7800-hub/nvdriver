@@ -2635,6 +2635,17 @@ pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(
     nv_rs_core::rmapi::status::OK
 }
 
+/// Returns whether `gpu_id` is served by the signed Pascal graphics runtime (`gp107_graphics`).
+/// Caller must hold `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_uses_gp107_graphics(gpu_id: u32) -> bool {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .is_some_and(|e| e.has_gp107_graphics())
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_set_page_directory(
     gpu_id: u32,

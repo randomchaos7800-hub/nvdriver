@@ -1229,6 +1229,11 @@ impl Backend for KernelUvmBackend {
             resource.descriptor & !(1u64 << 63),
             resource.descriptor >> 63 == 0,
         );
+        let cached = nv_rs_core::gpu::pascal_cilp::main_buffer_cached(
+            unsafe { rmapi_node::gpu_uses_gp107_graphics(tree.gpu_id) },
+            resource.id,
+            video,
+        );
         let pages = resource.size / PAGE_4K;
         for i in 0..pages {
             if !tree.map_page_4k(
@@ -1236,7 +1241,7 @@ impl Backend for KernelUvmBackend {
                 descriptor + i * PAGE_4K,
                 video,
                 Protection::ReadWriteAtomic,
-                true,
+                cached,
             ) {
                 if i > 0 {
                     for j in 0..i {

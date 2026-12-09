@@ -55,6 +55,7 @@ unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_schedule_tick();
     fn nv_rs_live_pci_irq() -> bool;
+    fn nv_rs_gp102_cilp() -> u32;
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, context: *mut c_void) -> i32;
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
     fn nv_rs_irq_quiesce(irq: *mut c_void) -> i32;
@@ -637,6 +638,10 @@ pub struct LiveEngine {
     pub fan_policy: FanPolicyState,
     pub last_pmu_rpc: [u8; 16],
     pub last_throttle: ThermalThrottleLevel,
+    /// `gp102_cilp`: contexts whose save counters were noted at teardown in this activation.
+    cilp_teardown_notes: u32,
+    /// `gp102_cilp`: FECS CTXSW_INTR1 (CILP save done) interrupts cleared in this activation.
+    cilp_fecs_intr1: u32,
 }
 
 impl LiveEngine {
@@ -711,6 +716,8 @@ impl LiveEngine {
             fan_policy: FanPolicyState::passive_board(),
             last_pmu_rpc: [0; 16],
             last_throttle: ThermalThrottleLevel::Nominal,
+            cilp_teardown_notes: 0,
+            cilp_fecs_intr1: 0,
         }
     }
 
@@ -2989,6 +2996,9 @@ impl LiveEngine {
             if self.pramin_zero_pascal_checked(address + image_bytes, mapping_bytes - image_bytes).is_err() {
                 return false;
             }
+            if self.gp102_cilp_policy().is_enabled() {
+                self.zero_gp102_save_counters(address);
+            }
             return self.gp107_program_main_compute_preemption(address, mode);
         }
         match self.scrub_ce_copy(address, self.gr_ctx_vram, image_bytes, runlists) {
@@ -3165,10 +3175,27 @@ impl LiveEngine {
             }
             // 2. Preempt all TSGs ever scheduled (`_nv040364rm` + `_nv028338rm`:
             //    write `0x2634 = 0x0100_0000 | tsg`, poll `0x2634 & (1 << 20) == 0`).
-            for &entry in self.tracked_tsgs.as_slice() {
+            let teardown_cilp =
+                self.gp102_cilp_policy() == nv_rs_core::gpu::pascal_cilp::CilpPolicy::TeardownOnly;
+            let tracked_len = self.tracked_tsgs.len();
+            for i in 0..tracked_len {
+                let entry = self.tracked_tsgs.as_slice()[i];
                 let Some(command) = entry.preempt_command else { continue };
                 if !self.arch_mode.is_pascal() && matches!(entry.runlist, 1..=5) {
                     continue;
+                }
+                if teardown_cilp {
+                    if let Some(main) = self
+                        .tsg_gr_ctxs
+                        .iter()
+                        .find(|ctx| ctx.active && ctx.group_id == entry.tsg_id)
+                        .map(|ctx| ctx.vram)
+                    {
+                        let _ = self.gp107_program_main_compute_preemption(
+                            main,
+                            ComputePreemptMode::Cilp,
+                        );
+                    }
                 }
                 drained &= self.write_pascal_register(
                     TSG_PREEMPT_REG,
@@ -3691,18 +3718,118 @@ impl LiveEngine {
         (self.read_pascal_register(PRAMIN_WIN_REG as u32) == Some(saved)).then_some(word).flatten()
     }
 
-    fn gp107_program_main_compute_preemption(&self, main: u64, mode: ComputePreemptMode) -> bool {
-        let effective = match mode {
-            ComputePreemptMode::Cilp => ComputePreemptMode::Cta,
-            other => other,
-        };
-        write_pramin_word_verified(
-            main + GP107_MAIN_COMPUTE_PREEMPTION_OFFSET,
-            effective as u32,
-            |reg| self.read_pci_checked(reg),
-            |reg, value| self.write_pascal_register(reg, value).is_ok(),
-            || self.flush_pascal_bar1().is_ok(),
+    #[cold]
+    #[inline(never)]
+    fn flush_pascal_l2_dirty(&self) -> Result<(), i32> {
+        const L2_FLUSH_DIRTY_REG: u64 = 0x7_0010;
+        self.write_pascal_register(L2_FLUSH_DIRTY_REG, 1)?;
+        for _ in 0..10_000 {
+            let value = self
+                .read_pascal_register(L2_FLUSH_DIRTY_REG as u32)
+                .ok_or(-5)?;
+            if value & 3 == 0 {
+                return Ok(());
+            }
+        }
+        Err(-110)
+    }
+
+    fn gp102_cilp_policy(&self) -> nv_rs_core::gpu::pascal_cilp::CilpPolicy {
+        nv_rs_core::gpu::pascal_cilp::cilp_policy(
+            unsafe { nv_rs_gp102_cilp() },
+            matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp102)),
+            self.has_gp107_graphics(),
         )
+    }
+
+    fn gp107_program_main_compute_preemption(&self, main: u64, mode: ComputePreemptMode) -> bool {
+        use nv_rs_core::gpu::pascal_cilp as cilp;
+        let effective = cilp::main_compute_mode(mode, self.gp102_cilp_policy());
+        // Drain any dirty L2 lines targeting `MAIN` before BAR0 PRAMIN bypasses L2 into DRAM.
+        let _ = self.flush_pascal_l2_dirty();
+        let write_word = |offset: u64, word: u32| {
+            write_pramin_word_verified(
+                main + offset,
+                word,
+                |reg| self.read_pci_checked(reg),
+                |reg, value| self.write_pascal_register(reg, value).is_ok(),
+                || self.flush_pascal_bar1().is_ok(),
+            )
+        };
+        // Stock 580.178.04 `_nv033715rm` explicitly writes `MAIN + 0x80 = 0` (WFI graphics)
+        // alongside `MAIN + 0x84` (`compute_preemption_options`).
+        if !write_word(cilp::MAIN_GRAPHICS_PREEMPTION_OPTIONS, 0) {
+            return false;
+        }
+        if effective != ComputePreemptMode::Cilp {
+            return write_word(GP107_MAIN_COMPUTE_PREEMPTION_OFFSET, effective as u32);
+        }
+        if write_word(GP107_MAIN_COMPUTE_PREEMPTION_OFFSET, ComputePreemptMode::Cilp as u32) {
+            let _ = self.flush_pascal_l2_dirty();
+            return true;
+        }
+        let cta_ok = write_word(GP107_MAIN_COMPUTE_PREEMPTION_OFFSET, ComputePreemptMode::Cta as u32);
+        unsafe {
+            nv_rs_bringup_note(
+                self.pci,
+                cilp::NOTE_CILP_FALLBACK,
+                if cta_ok { 1 } else { 2 },
+            );
+        }
+        cta_ok
+    }
+
+    /// `gp102_cilp`: zeroes the four save-operation counters (`0xd0..0xdc`) in a newly cloned
+    /// `MAIN` image (`gp10b_ctxsw_prog_init_ctxsw_hdr_data`).
+    #[cold]
+    #[inline(never)]
+    fn zero_gp102_save_counters(&self, main: u64) {
+        use nv_rs_core::gpu::pascal_cilp as cilp;
+        for offset in cilp::MAIN_SAVE_OP_COUNTERS {
+            if !write_pramin_word_verified(
+                main + offset,
+                0,
+                |reg| self.read_pci_checked(reg),
+                |reg, value| self.write_pascal_register(reg, value).is_ok(),
+                || self.flush_pascal_bar1().is_ok(),
+            ) {
+                unsafe { nv_rs_bringup_note(self.pci, cilp::NOTE_CILP_COUNTERS, offset as u32) };
+                return;
+            }
+        }
+    }
+
+    /// `gp102_cilp`: logs the save counters and compute preemption word of a group's `MAIN` image
+    /// at teardown (read-only, capped at `NOTE_CILP_TEARDOWN_LIMIT` contexts per activation).
+    #[cold]
+    #[inline(never)]
+    fn note_gp102_cilp_teardown(&mut self, group: u32) {
+        use nv_rs_core::gpu::pascal_cilp as cilp;
+        if !self.gp102_cilp_policy().is_enabled()
+            || self.cilp_teardown_notes >= cilp::NOTE_CILP_TEARDOWN_LIMIT
+        {
+            return;
+        }
+        let Some(main) = self
+            .tsg_gr_ctxs
+            .iter()
+            .find(|ctx| ctx.active && ctx.group_id == group)
+            .map(|ctx| ctx.vram)
+        else {
+            return;
+        };
+        self.cilp_teardown_notes += 1;
+        let read = |offset: u64| self.pramin_read32_checked(main + offset);
+        let (saves, mode_wfi) = cilp::teardown_note_values(
+            read(cilp::MAIN_COMPUTE_PREEMPTION_OPTIONS),
+            read(cilp::MAIN_NUM_WFI_SAVE_OPS),
+            read(cilp::MAIN_NUM_CTA_SAVE_OPS),
+            read(cilp::MAIN_NUM_CILP_SAVE_OPS),
+        );
+        unsafe {
+            nv_rs_bringup_note(self.pci, cilp::NOTE_CILP_SAVES, saves);
+            nv_rs_bringup_note(self.pci, cilp::NOTE_CILP_MODE_WFI, mode_wfi);
+        }
     }
 
     #[inline(never)]
@@ -4246,6 +4373,8 @@ impl LiveEngine {
             self.pramin_zero(ctx_vram, main_sz);
             self.gr_ctx_vram = ctx_vram;
         }
+        self.cilp_teardown_notes = 0;
+        self.cilp_fecs_intr1 = 0;
         self.active = true;
         Ok(())
     }
@@ -4762,6 +4891,28 @@ impl LiveEngine {
         }
     }
 
+    /// `gp102_cilp`: clears FECS `CTXSW_INTR1` (CILP save done, `0x409c20 = 0x2`) before
+    /// `PGRAPH_INTR` bit 19 (`FECS_ERROR`) is acknowledged, and counts it (note `0x4349_0014`,
+    /// first and every 1024th).
+    #[inline(never)]
+    fn clear_gp102_cilp_intr1(&mut self, gr_intr: u32) {
+        use nv_rs_core::gpu::pascal_cilp as cilp;
+        if gr_intr & cilp::PGRAPH_INTR_FECS_ERROR == 0 || !self.gp102_cilp_policy().is_enabled() {
+            return;
+        }
+        let host = self.rd32(u64::from(cilp::FECS_HOST_INT_STATUS));
+        let Some(clear) = cilp::fecs_intr1_clear(gr_intr, host) else {
+            return;
+        };
+        self.wr32(u64::from(cilp::FECS_HOST_INT_CLEAR), clear);
+        self.cilp_fecs_intr1 = self.cilp_fecs_intr1.wrapping_add(1);
+        if self.cilp_fecs_intr1 % 1024 == 1 {
+            unsafe {
+                nv_rs_bringup_note(self.pci, cilp::NOTE_CILP_FECS_INTR1, self.cilp_fecs_intr1);
+            }
+        }
+    }
+
     /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`) and PGRAPH
     /// interrupts/SW methods (`0x400100`, `_nv032696rm` -> `_nv031677rm`:
     /// `0x023c` `_nv033593rm`, `0x0238` `_nv033606rm`, `0x0250` `_nv033585rm`).
@@ -4788,6 +4939,7 @@ impl LiveEngine {
             if gr_intr == 0 || gr_intr == u32::MAX {
                 break;
             }
+            self.clear_gp102_cilp_intr1(gr_intr);
             if (gr_intr & 0x10) != 0 {
                 let trap_addr = self.rd32(0x40_0704);
                 let trap_data = self.rd32(0x40_0708);
@@ -5185,6 +5337,7 @@ impl Engine for LiveEngine {
     }
 
     fn method_buffers_free(&mut self, _gpu: u32, group: u32) {
+        self.note_gp102_cilp_teardown(group);
         for slot in self.tsg_gr_ctxs.iter_mut() {
             if slot.active && slot.group_id == group {
                 slot.active = false;
@@ -5808,6 +5961,14 @@ impl Engine for LiveEngine {
             .tsg_gr_ctxs
             .iter()
             .any(|ctx| ctx.active && ctx.group_id == group))
+    }
+
+    fn pascal_cilp_policy(&self, gpu: u32) -> nv_rs_core::gpu::pascal_cilp::CilpPolicy {
+        if self.present(gpu) {
+            self.gp102_cilp_policy()
+        } else {
+            nv_rs_core::gpu::pascal_cilp::CilpPolicy::Off
+        }
     }
 
     fn recover_wedged_gr(
@@ -7163,6 +7324,13 @@ impl Engine for LiveEnginePool {
         self.by_gpu(gpu)
             .ok_or(status::NOT_SUPPORTED)?
             .gp107_has_gr_main(gpu, group)
+    }
+
+    fn pascal_cilp_policy(&self, gpu: u32) -> nv_rs_core::gpu::pascal_cilp::CilpPolicy {
+        self.by_gpu(gpu).map_or(
+            nv_rs_core::gpu::pascal_cilp::CilpPolicy::Off,
+            |engine| engine.pascal_cilp_policy(gpu),
+        )
     }
 
     fn recover_wedged_gr(

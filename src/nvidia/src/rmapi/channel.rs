@@ -505,6 +505,11 @@ pub trait Engine {
         Err(status::NOT_SUPPORTED)
     }
 
+    /// Active Pascal CILP policy on this GPU (`gp102_cilp`: `Off`, `TeardownOnly`, or `Full`).
+    fn pascal_cilp_policy(&self, _gpu: u32) -> crate::gpu::pascal_cilp::CilpPolicy {
+        crate::gpu::pascal_cilp::CilpPolicy::Off
+    }
+
     /// Resets only the wedged GR engine (`runlist`), reloads FECS/GPCCS, rebuilds the golden
     /// context, and clears PFIFO pending/fault state so surviving runlists and subsequent
     /// CUDA contexts continue cleanly. Returns `NOT_SUPPORTED` when unavailable.
@@ -1142,6 +1147,7 @@ pub struct Group {
     pub context: u32,
     pub graphics_context: u32,
     compute_preemption: ComputePreemptMode,
+    compute_preemption_cilp_requested: bool,
     compute_preemption_unverified: bool,
     compute_preemption_restore_pending: bool,
     /// True once whole-TSG teardown has started (`server::destroy_listed` or UVM
@@ -1692,6 +1698,7 @@ impl<A: RmAlloc> Table<A> {
             in_use: false,
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
+            compute_preemption_cilp_requested: false,
             compute_preemption_unverified: false,
             compute_preemption_restore_pending: false,
             tearing_down: false,
@@ -3661,16 +3668,22 @@ impl<A: RmAlloc> Table<A> {
         if flags & 2 != 0 {
             return status::NOT_SUPPORTED;
         }
-        let mode = if flags & 1 == 0 {
-            group.compute_preemption
+        let (mode, cilp_requested) = if flags & 1 == 0 {
+            (
+                group.compute_preemption,
+                group.compute_preemption_cilp_requested,
+            )
         } else {
-            match word(params, 12) {
-                0 => ComputePreemptMode::Wfi,
-                // Pascal CILP requires a per-context preemption save buffer in MAIN
-                // that this runtime does not allocate or bind; fall back to CTA
-                // (RMFailOnNoCILP=0) so FECS drains CTAs instead of wedging in CILP save.
-                1 | 2 => ComputePreemptMode::Cta,
-                _ => return status::INVALID_ARGUMENT,
+            let requested_word = word(params, 12);
+            // CILP falls back to CTA (RMFailOnNoCILP=0) by default; `gp102_cilp=1` keeps CTA
+            // during normal execution and upgrades to CILP right before dying-TSG teardown;
+            // `gp102_cilp=2` passes CILP through immediately (`gpu::pascal_cilp`).
+            match crate::gpu::pascal_cilp::requested_compute_mode(
+                requested_word,
+                engine.pascal_cilp_policy(gpu),
+            ) {
+                Some(mode) => (mode, requested_word == 2),
+                None => return status::INVALID_ARGUMENT,
             }
         };
 
@@ -3768,6 +3781,7 @@ impl<A: RmAlloc> Table<A> {
         if let Some(group) = self.group_mut(client, group.handle) {
             if mode_applied {
                 group.compute_preemption = mode;
+                group.compute_preemption_cilp_requested = cilp_requested;
             }
             group.compute_preemption_unverified = mode_unverified;
             group.compute_preemption_restore_pending |= restore_failed || mode_unverified;
@@ -4178,7 +4192,9 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         let (client, group_handle, fault_chid, runlist) = found?;
-        let group_id = self.group(client, group_handle).map_or(0, |g| g.id);
+        let (group_id, cilp_requested) = self
+            .group(client, group_handle)
+            .map_or((0, false), |g| (g.id, g.compute_preemption_cilp_requested));
 
         // 1. Disable all channels in the faulting TSG and remove them from the runlist.
         for idx in 0..self.channels.len() {
@@ -4197,6 +4213,13 @@ impl<A: RmAlloc> Table<A> {
 
         // 2. Preempt the faulting TSG, unbind its channels (`_nv028131rm` -> `_nv027719rm`),
         //    and rebuild the runlist excluding it.
+        if crate::gpu::pascal_cilp::should_upgrade_teardown_to_cilp(
+            engine.pascal_cilp_policy(gpu),
+            cilp_requested,
+            false,
+        ) {
+            self.upgrade_group_teardown_to_cilp(engine, gpu, client, group_handle, group_id);
+        }
         let preempt_st = engine.preempt_group(gpu, group_id, true, None);
         if preempt_st == NvStatus(0x65) && engine.engine_runlist(gpu, ENGINE_GR0) == Some(runlist) {
             let _ = engine.recover_wedged_gr(
@@ -4477,13 +4500,36 @@ impl<A: RmAlloc> Table<A> {
             let ch = self.channels[ch_index].as_ref().unwrap();
             (ch.gpu, ch.group, ch.id, ch.instance, ch.runlist)
         };
-        let (group_id, group_tearing_down) = self
+        let (group_id, cilp_requested, group_tearing_down) = self
             .group(target_client, group_handle)
-            .map_or((0, false), |g| (g.id, g.tearing_down));
+            .map_or((0, false, false), |g| {
+                (g.id, g.compute_preemption_cilp_requested, g.tearing_down)
+            });
         let has_surviving_enabled_sibling = !group_tearing_down
             && self
                 .members(target_client, group_handle)
                 .any(|member| member.id != ch_id && member.enabled);
+        if crate::gpu::pascal_cilp::should_upgrade_teardown_to_cilp(
+            engine.pascal_cilp_policy(gpu_id),
+            cilp_requested,
+            has_surviving_enabled_sibling,
+        ) {
+            if group_tearing_down {
+                self.disable_group_members_for_teardown(
+                    engine,
+                    gpu_id,
+                    target_client,
+                    group_handle,
+                );
+            }
+            self.upgrade_group_teardown_to_cilp(
+                engine,
+                gpu_id,
+                target_client,
+                group_handle,
+                group_id,
+            );
+        }
         let mut result = engine.evict_ctx(gpu_id, group_id, ch_id, ch_inst);
         // The engine disabled the channel before it cleared the context pointer, whatever
         // came of the preempt: a sibling's `stop_channel` must not re-enable it.
@@ -4765,9 +4811,15 @@ impl<A: RmAlloc> Table<A> {
         else {
             return;
         };
-        let (group_id, group_tearing_down) = self
+        let (group_id, cilp_requested, group_tearing_down) = self
             .group(client, group_handle)
-            .map_or((None, false), |group| (Some(group.id), group.tearing_down));
+            .map_or((None, false, false), |group| {
+                (
+                    Some(group.id),
+                    group.compute_preemption_cilp_requested,
+                    group.tearing_down,
+                )
+            });
         // The members are read from the table at each visit: a local copy of the list
         // needs a zeroed buffer, which the kernel build cannot have on the stack. Nothing
         // below changes another member's record, and this channel's own enabled bit is
@@ -4782,6 +4834,18 @@ impl<A: RmAlloc> Table<A> {
             && self
                 .members(client, group_handle)
                 .any(|member| member.id != id && member.enabled);
+        let cilp_policy = engine.pascal_cilp_policy(gpu);
+        let upgrade_teardown_cilp = group_id.is_some()
+            && crate::gpu::pascal_cilp::should_upgrade_teardown_to_cilp(
+                cilp_policy,
+                cilp_requested,
+                has_surviving_enabled_sibling,
+            );
+        let mut skip_sibling_reenable = crate::gpu::pascal_cilp::should_skip_sibling_reenable(
+            cilp_policy,
+            cilp_requested,
+            group_tearing_down,
+        );
         // OBJFIFO+0x600: is the channel loaded?
         engine.channel_status(gpu, id);
         let mut removal_confirmed = true;
@@ -4798,11 +4862,25 @@ impl<A: RmAlloc> Table<A> {
         // The allocation-time skip cannot override explicit scheduling.
         let skip_hardware_stop = flag_3b0 && !needs_preempt;
         if !skip_hardware_stop {
+            let mut teardown_cilp_written = false;
             if several {
                 self.for_each_member_in_order(client, group_handle, count, |member| {
                     let _ = engine.disable(gpu, member.id);
                 });
+                if skip_sibling_reenable {
+                    self.mark_group_channels_disabled(client, group_handle);
+                }
                 if let Some(group_id) = group_id {
+                    if upgrade_teardown_cilp {
+                        self.upgrade_group_teardown_to_cilp(
+                            engine,
+                            gpu,
+                            client,
+                            group_handle,
+                            group_id,
+                        );
+                        teardown_cilp_written = true;
+                    }
                     let preempt_st = engine.preempt_group(gpu, group_id, true, None);
                     engine.bus_flush(gpu);
                     if preempt_st == NvStatus(0x65)
@@ -4820,6 +4898,7 @@ impl<A: RmAlloc> Table<A> {
                     {
                         gr_recovered = true;
                         preempt_confirmed = true;
+                        skip_sibling_reenable = true;
                     }
                 }
                 engine.channel_status(gpu, id);
@@ -4834,6 +4913,15 @@ impl<A: RmAlloc> Table<A> {
                     channel.enable_staged = false;
                 }
                 if let Some(group_id) = group_id {
+                    if upgrade_teardown_cilp && !teardown_cilp_written {
+                        self.upgrade_group_teardown_to_cilp(
+                            engine,
+                            gpu,
+                            client,
+                            group_handle,
+                            group_id,
+                        );
+                    }
                     let preempt_st = engine.preempt_group(gpu, group_id, true, None);
                     engine.bus_flush(gpu);
                     if preempt_st == status::OK {
@@ -4853,6 +4941,7 @@ impl<A: RmAlloc> Table<A> {
                     {
                         gr_recovered = true;
                         preempt_confirmed = true;
+                        skip_sibling_reenable = true;
                     }
                 }
                 if !gr_recovered {
@@ -4921,7 +5010,12 @@ impl<A: RmAlloc> Table<A> {
                 group.compute_preemption_restore_pending = true;
             }
         }
-        if several && !skip_hardware_stop && !gr_recovered && (!gp107 || removal_confirmed) {
+        if several
+            && !skip_hardware_stop
+            && !gr_recovered
+            && !skip_sibling_reenable
+            && (!gp107 || removal_confirmed)
+        {
             let mut failed_restore = false;
             self.for_each_member_in_order(client, group_handle, count, |member| {
                 engine.channel_status(gpu, member.id);
@@ -5235,6 +5329,51 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    #[inline(never)]
+    fn disable_group_members_for_teardown(
+        &mut self,
+        engine: &mut dyn Engine,
+        gpu: u32,
+        client: u32,
+        group_handle: u32,
+    ) {
+        let count = self
+            .members(client, group_handle)
+            .take(MAX_GROUP_CHANNELS)
+            .count();
+        self.for_each_member_in_order(client, group_handle, count, |member| {
+            let _ = engine.disable(gpu, member.id);
+        });
+        self.mark_group_channels_disabled(client, group_handle);
+    }
+
+    #[inline(never)]
+    fn upgrade_group_teardown_to_cilp(
+        &mut self,
+        engine: &mut dyn Engine,
+        gpu: u32,
+        client: u32,
+        group_handle: u32,
+        group_id: u32,
+    ) {
+        if self
+            .group(client, group_handle)
+            .is_some_and(|g| g.compute_preemption == ComputePreemptMode::Cilp)
+        {
+            return;
+        }
+        if engine.gp107_has_gr_main(gpu, group_id) != Ok(true) {
+            return;
+        }
+        if engine.gp107_write_compute_preemption(gpu, group_id, ComputePreemptMode::Cilp)
+            == status::OK
+        {
+            if let Some(group) = self.group_mut(client, group_handle) {
+                group.compute_preemption = ComputePreemptMode::Cilp;
+            }
+        }
+    }
+
     /// Recovers a wedged GR engine after a teardown preemption timeout by disabling and
     /// removing only the offending TSG, requesting GR-only engine reset + firmware reload,
     /// resubmitting the GR runlist for any surviving TSGs, and unbinding the killed channels.
@@ -5314,9 +5453,9 @@ impl<A: RmAlloc> Table<A> {
         else {
             return status::OK;
         };
-        let Some((group_id, group_tearing_down)) = self
+        let Some((group_id, cilp_requested, group_tearing_down)) = self
             .group(client, group_handle)
-            .map(|g| (g.id, g.tearing_down))
+            .map(|g| (g.id, g.compute_preemption_cilp_requested, g.tearing_down))
         else {
             return status::OK;
         };
@@ -5324,6 +5463,16 @@ impl<A: RmAlloc> Table<A> {
             && self
                 .members(client, group_handle)
                 .any(|member| member.id != id && member.enabled);
+        if crate::gpu::pascal_cilp::should_upgrade_teardown_to_cilp(
+            engine.pascal_cilp_policy(gpu),
+            cilp_requested,
+            has_surviving_enabled_sibling,
+        ) {
+            if group_tearing_down {
+                self.disable_group_members_for_teardown(engine, gpu, client, group_handle);
+            }
+            self.upgrade_group_teardown_to_cilp(engine, gpu, client, group_handle, group_id);
+        }
         if evict_main {
             let mut st = engine.evict_ctx(gpu, group_id, id, instance);
             if st == NvStatus(0x65)
@@ -5716,6 +5865,7 @@ mod unit_tests {
                 in_use: false,
                 schedule_pending: false,
                 compute_preemption: ComputePreemptMode::Wfi,
+                compute_preemption_cilp_requested: false,
                 compute_preemption_unverified: false,
                 compute_preemption_restore_pending: false,
                 tearing_down: false,
@@ -5867,6 +6017,7 @@ mod unit_tests {
         preemption_ops: std::vec::Vec<PreemptionOp>,
         unbound_channels: std::vec::Vec<u32>,
         emitted_channel_ids: std::vec::Vec<u32>,
+        cilp_policy: crate::gpu::pascal_cilp::CilpPolicy,
         binds: u32,
         enables: u32,
         submits: u32,
@@ -5889,6 +6040,7 @@ mod unit_tests {
                 preemption_ops: std::vec::Vec::new(),
                 unbound_channels: std::vec::Vec::new(),
                 emitted_channel_ids: std::vec::Vec::new(),
+                cilp_policy: crate::gpu::pascal_cilp::CilpPolicy::Off,
                 binds: 0,
                 enables: 0,
                 submits: 0,
@@ -6023,6 +6175,9 @@ mod unit_tests {
             }
             Ok(self.preemption_mode.is_some())
         }
+        fn pascal_cilp_policy(&self, _: u32) -> crate::gpu::pascal_cilp::CilpPolicy {
+            self.cilp_policy
+        }
         fn recover_wedged_gr(
             &mut self,
             _: u32,
@@ -6106,6 +6261,7 @@ mod unit_tests {
             in_use: false,
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
+            compute_preemption_cilp_requested: false,
             compute_preemption_unverified: false,
             compute_preemption_restore_pending: false,
             tearing_down: false,
@@ -6644,6 +6800,223 @@ mod unit_tests {
         );
         assert_eq!(engine.gr_recoveries, 0);
         assert!(table.channel(c1, ch2).unwrap().enabled);
+    }
+
+    #[test]
+    fn gp107_compute_preemption_passes_cilp_with_gp102_cilp() {
+        use PreemptionOp::{Disable, Enable, Preempt, Write};
+        let (client, group, channel) = (0xc1d0_0001, 0xa06c_0001, 0xc06f_0001);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, channel);
+        let slot = table.objects.alloc_slot().unwrap();
+        table.objects[slot] = Some(Object {
+            client,
+            handle: 0xc1c0_0001,
+            channel,
+            class: CLASS_COMPUTE_PASCAL_B,
+            engine_descriptor: ENGDESC_GR0,
+            engine: ENGINE_GR0,
+        });
+
+        let mut engine = ScheduleRetryEngine::new(None);
+        engine.preemption_owner_available = true;
+        engine.cilp_policy = crate::gpu::pascal_cilp::CilpPolicy::Full;
+        let mut params = [0; 32];
+        put(&mut params, 0, 1);
+        put(&mut params, 4, group);
+
+        put(&mut params, 12, 2);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
+        assert_eq!(
+            table.gp107_compute_preemption(0, 1),
+            Some(ComputePreemptMode::Cilp)
+        );
+        assert!(engine.preemption_ops.is_empty());
+
+        put(&mut params, 12, 0);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        engine.preemption_mode = table.gp107_compute_preemption(0, 1);
+
+        put(&mut params, 12, 2);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
+        assert_eq!(
+            engine.preemption_ops,
+            [
+                Disable(2),
+                Preempt(1),
+                Write(1, ComputePreemptMode::Cilp),
+                Enable(2),
+            ]
+        );
+        assert_eq!(engine.preemption_mode, Some(ComputePreemptMode::Cilp));
+        assert_eq!(
+            table.gp107_compute_preemption(0, 1),
+            Some(ComputePreemptMode::Cilp)
+        );
+
+        engine.preemption_ops.clear();
+        put(&mut params, 12, 1);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
+        assert_eq!(
+            table.gp107_compute_preemption(0, 1),
+            Some(ComputePreemptMode::Cta)
+        );
+        engine.preemption_ops.clear();
+        put(&mut params, 12, 3);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::INVALID_ARGUMENT
+        );
+        assert!(engine.preemption_ops.is_empty());
+    }
+
+    #[test]
+    fn gp107_teardown_only_cilp_upgrades_dying_tsg_and_non_gr_siblings() {
+        use crate::gpu::pascal_cilp::CilpPolicy;
+        use PreemptionOp::*;
+
+        let (client, group, ch1, ch2) = (
+            0xc1d0_0001u32,
+            0xa06c_0001u32,
+            0xc56f_0001u32,
+            0xc56f_0002u32,
+        );
+        let setup_two_channel_tsg = || {
+            let mut table = Table::new();
+            seed_group_and_channel(&mut table, client, group, ch1);
+            let ch2_slot = table.channels.alloc_slot().unwrap();
+            let mut ch2_rec = table.channels[0].unwrap();
+            ch2_rec.handle = ch2;
+            ch2_rec.id = 3;
+            ch2_rec.cid = 3;
+            table.channels[ch2_slot] = Some(ch2_rec);
+            let obj_slot = table.objects.alloc_slot().unwrap();
+            table.objects[obj_slot] = Some(Object {
+                client,
+                handle: 0xc1c0_0001,
+                channel: ch1,
+                class: CLASS_COMPUTE_PASCAL_B,
+                engine_descriptor: ENGDESC_GR0,
+                engine: ENGINE_GR0,
+            });
+            let mut engine = ScheduleRetryEngine::new(None);
+            engine.cilp_policy = CilpPolicy::TeardownOnly;
+            let mut params = [0u8; 32];
+            put(&mut params, 0, 1);
+            put(&mut params, 4, group);
+            put(&mut params, 12, 2);
+            assert_eq!(
+                table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+                status::OK
+            );
+            assert_eq!(
+                table.gp107_compute_preemption(0, 1),
+                Some(ComputePreemptMode::Cta)
+            );
+            assert_eq!(
+                table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+                status::OK
+            );
+            engine.preemption_mode = table.gp107_compute_preemption(0, 1);
+            engine.preemption_ops.clear();
+            (table, engine, ch2_slot)
+        };
+
+        // 1. Single-channel stop while a sibling remains enabled stays in CTA.
+        let (mut table, mut engine, ch2_slot) = setup_two_channel_tsg();
+        table.stop_channel(&mut engine, None, 0);
+        assert!(!engine
+            .preemption_ops
+            .iter()
+            .any(|op| matches!(op, Write(_, ComputePreemptMode::Cilp))));
+        assert!(engine.preemption_ops.contains(&Enable(3)));
+
+        // Stopping the last enabled sibling upgrades to CILP before preempt.
+        engine.preemption_ops.clear();
+        table.stop_channel(&mut engine, None, ch2_slot);
+        let write_pos = engine
+            .preemption_ops
+            .iter()
+            .position(|op| *op == Write(1, ComputePreemptMode::Cilp))
+            .expect("dying TSG must upgrade MAIN to CILP");
+        let preempt_pos = engine
+            .preemption_ops
+            .iter()
+            .position(|op| *op == Preempt(1))
+            .expect("dying TSG must preempt group");
+        assert!(write_pos < preempt_pos);
+
+        // 2. Whole-TSG RM teardown upgrades on channel #1 and never re-enables dying siblings.
+        let (mut table, mut engine, ch2_slot) = setup_two_channel_tsg();
+        table.mark_group_tearing_down(client, group);
+        table.stop_channel(&mut engine, None, 0);
+        let write_pos = engine
+            .preemption_ops
+            .iter()
+            .position(|op| *op == Write(1, ComputePreemptMode::Cilp))
+            .expect("first channel of dying TSG must upgrade MAIN to CILP");
+        let first_preempt = engine
+            .preemption_ops
+            .iter()
+            .position(|op| *op == Preempt(1))
+            .expect("first channel of dying TSG must preempt group");
+        assert!(write_pos < first_preempt);
+        assert!(!engine
+            .preemption_ops
+            .iter()
+            .any(|op| matches!(op, Enable(_))));
+
+        engine.preemption_ops.clear();
+        table.stop_channel(&mut engine, None, ch2_slot);
+        assert!(!engine
+            .preemption_ops
+            .iter()
+            .any(|op| matches!(op, Write(_, _))));
+
+        // 3. UVM teardown with evict_main=false (non-GR sibling first) still upgrades before preempt.
+        let (mut table, mut engine, _) = setup_two_channel_tsg();
+        table.mark_group_tearing_down_by_channel(client, ch1);
+        assert_eq!(
+            table.stop_retained_channel(&mut engine, client, ch1, false),
+            status::OK
+        );
+        assert_eq!(
+            engine.preemption_ops,
+            [
+                Disable(2),
+                Disable(3),
+                Write(1, ComputePreemptMode::Cilp),
+                Disable(2),
+                Preempt(1),
+            ]
+        );
+
+        // 4. UVM teardown timeout under TeardownOnly still falls back to GR-only recovery.
+        let (mut table, mut engine, _) = setup_two_channel_tsg();
+        engine.gr_recovery_status = status::OK;
+        engine.fail_evict = Some(NvStatus(0x65));
+        table.mark_group_tearing_down_by_channel(client, ch1);
+        assert_eq!(
+            table.stop_retained_channel(&mut engine, client, ch1, true),
+            status::OK
+        );
+        assert_eq!(engine.gr_recoveries, 1);
     }
 
     #[test]
@@ -7291,6 +7664,7 @@ mod unit_tests {
                 in_use: true,
                 schedule_pending: false,
                 compute_preemption: ComputePreemptMode::Wfi,
+                compute_preemption_cilp_requested: false,
                 compute_preemption_unverified: false,
                 compute_preemption_restore_pending: false,
                 tearing_down: false,
@@ -7549,6 +7923,7 @@ mod unit_tests {
             in_use: true,
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
+            compute_preemption_cilp_requested: false,
             compute_preemption_unverified: false,
             compute_preemption_restore_pending: false,
             tearing_down: false,
@@ -7942,6 +8317,7 @@ mod unit_tests {
             in_use: true,
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
+            compute_preemption_cilp_requested: false,
             compute_preemption_unverified: false,
             compute_preemption_restore_pending: false,
             tearing_down: false,
