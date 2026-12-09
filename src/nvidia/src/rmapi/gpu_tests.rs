@@ -17446,3 +17446,53 @@ fn gp102_recorded_engine_list_is_board_scoped() {
         assert_eq!(params, expected, "boot={boot:08x} pci={pci:08x}");
     }
 }
+
+#[test]
+fn gr_caps_v2_matches_stock_580_per_architecture() {
+    let mut gp102 = [0u8; 48];
+    assert_eq!(
+        gr_caps_v2_for_arch([0x130, 2, 0xa1], &mut gp102),
+        status::OK
+    );
+    assert_eq!(
+        (gp102[0], gp102[1], gp102[20], gp102[21], gp102[0x28]),
+        (0xb0, 0x62, 0x04, 0x83, 1)
+    );
+
+    let mut gp104 = [0u8; 48];
+    assert_eq!(
+        gr_caps_v2_for_arch([0x130, 4, 0xa1], &mut gp104),
+        status::OK
+    );
+    assert_eq!(gp104, gp102);
+
+    let mut gp100 = [0u8; 48];
+    assert_eq!(
+        gr_caps_v2_for_arch([0x130, 0, 0xa1], &mut gp100),
+        status::OK
+    );
+    assert_eq!(
+        (gp100[0], gp100[1], gp100[20], gp100[21], gp100[0x28]),
+        (0xb0, 0x62, 0xe4, 0x80, 1)
+    );
+
+    let mut gp107 = [0u8; 48];
+    assert_eq!(
+        gr_caps_v2_for_arch([0x130, 7, 0xa1], &mut gp107),
+        status::OK
+    );
+    assert_eq!(
+        (gp107[0], gp107[1], gp107[20], gp107[21], gp107[0x28]),
+        (0xb0, 0x62, 0x04, 0x80, 1)
+    );
+
+    let mut gv100 = [0u8; 48];
+    assert_eq!(
+        gr_caps_v2_for_arch([0x140, 0, 0xa1], &mut gv100),
+        status::OK
+    );
+    assert_eq!(
+        (gv100[0], gv100[1], gv100[20], gv100[21], gv100[0x28]),
+        (0xb0, 0x2e, 0x04, 0x80, 1)
+    );
+}

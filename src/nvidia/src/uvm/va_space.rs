@@ -367,6 +367,9 @@ pub trait Backend {
         channel: u64,
         bindings: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable>;
+    /// Called for every channel on a GPU whose VA space is being torn down before
+    /// `stop_channel` starts stopping them one by one.
+    fn prepare_stop_channel(&mut self, _channel: u64) {}
     /// `uvm_user_channel_stop`: `StopChannel` with `immediate` =
     /// `va_space->user_channel_stops_are_immediate` (`uvm_user_channel.c:787-788`), and
     /// whether anything confirms that the channel stopped.
@@ -1382,6 +1385,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let Some(token) = self.gpu_va_space(gpu) else {
             return Ok(());
         };
+        for slot in self.channels.iter().take(C) {
+            if let Some(channel) = slot
+                .as_ref()
+                .filter(|channel| channel.gpu == gpu)
+                .map(|channel| channel.token)
+            {
+                backend.prepare_stop_channel(channel);
+            }
+        }
         for index in 0..C {
             let Some(channel) = self.channels[index]
                 .as_ref()

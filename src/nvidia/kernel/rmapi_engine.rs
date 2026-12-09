@@ -2757,13 +2757,14 @@ impl LiveEngine {
                 return false;
             }
         }
-        // Poll CCSR until BUSY (bit 1) and PBDMA/engine loaded bits (2, 3, 6) clear.
+        // Poll CCSR until the channel is disabled, off its runlist, and neither on PBDMA nor on
+        // any engine (`STATUS <= 4`). A disabled, off-runlist channel with an unconsumed doorbell
+        // stays in `STATUS = 1 (PENDING)` with `BUSY = 1` (`0x1100_0000`) indefinitely; unbinding
+        // it once `TSG_PREEMPT` and `ENG_RUNLIST` `PENDING` have cleared is safe.
         let mut idle = false;
         for _ in 0..50_000 {
-            let ch_flags = nv_rs_core::mmu::gv100_channel::channel_status_flags(
-                self.channel_status(gpu_id, u32::from(SCRUB_CHID)),
-            );
-            if (ch_flags & (2 | 4 | 8 | 64)) == 0 {
+            let raw = self.channel_status(gpu_id, u32::from(SCRUB_CHID));
+            if nv_rs_core::mmu::gv100_channel::ccsr_channel_off_hardware(raw) {
                 idle = true;
                 break;
             }

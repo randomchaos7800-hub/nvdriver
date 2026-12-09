@@ -43,6 +43,24 @@ pub fn channel_status_flags(raw: u32) -> u32 {
     }
     flags
 }
+
+/// Returns `true` when `NV_PCCSR_CHANNEL` (`0x800004 + 8*chid`) indicates the channel is
+/// disabled (`ENABLE == 0`), off its runlist (`NEXT == 0`), and neither on a PBDMA nor on
+/// any engine (`STATUS <= 4`: `IDLE`, `PENDING`, `PENDING_CTX_RELOAD`, `PENDING_ACQUIRE`,
+/// or `PENDING_ACQ_CTX_RELOAD`; loaded states are `5..=14` on Pascal and Volta).
+///
+/// A disabled, off-runlist channel with an unconsumed doorbell remains in `STATUS = 1`
+/// (`PENDING`) with `BUSY = 1` (`0x1100_0000`) because PFIFO will never schedule it; once
+/// `TSG_PREEMPT` and `ENG_RUNLIST` `PENDING` have cleared, unbinding it is safe.
+pub const fn ccsr_channel_off_hardware(raw: u32) -> bool {
+    if raw == u32::MAX {
+        return false;
+    }
+    let enable = raw & 1;
+    let next = (raw >> 1) & 1;
+    let status = (raw >> 24) & 0xf;
+    enable == 0 && next == 0 && status <= 4
+}
 pub fn channel_matches<B: RegisterIo>(
     io: &mut B,
     variant: RuntimeVariant,
@@ -688,5 +706,33 @@ mod tests {
         io.attached = false;
         assert_eq!(op.poll(&mut io, &mut timer), Err(Error::GpuUnavailable));
         assert_eq!(op.into_owner(), (7, FlushState::Aborted));
+    }
+
+    #[test]
+    fn ccsr_channel_off_hardware_accepts_disabled_pending_and_rejects_loaded_states() {
+        // Live Pascal/Volta idle and disabled-PENDING (0x1100_0000) scrub channel states.
+        assert!(ccsr_channel_off_hardware(0x0000_0000));
+        assert!(ccsr_channel_off_hardware(0x1100_0000));
+        for status in 0u32..=4 {
+            let raw = (1 << 28) | (status << 24);
+            assert!(
+                ccsr_channel_off_hardware(raw),
+                "status {status} off hardware must be unbindable ({raw:#x})"
+            );
+        }
+        // States 5..=14 are ON_PBDMA* / ON_ENG*; 15 is invalid/N/A.
+        for status in 5u32..=15 {
+            let raw = (1 << 28) | (status << 24);
+            assert!(
+                !ccsr_channel_off_hardware(raw),
+                "status {status} loaded on hardware must NOT be unbindable ({raw:#x})"
+            );
+        }
+        // ENABLE=1, NEXT=1, and PCI disconnect (u32::MAX) must be rejected.
+        assert!(!ccsr_channel_off_hardware(0x0000_0001));
+        assert!(!ccsr_channel_off_hardware(0x0000_0002));
+        assert!(!ccsr_channel_off_hardware(0x1100_0001));
+        assert!(!ccsr_channel_off_hardware(0x1100_0002));
+        assert!(!ccsr_channel_off_hardware(u32::MAX));
     }
 }

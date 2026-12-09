@@ -1131,6 +1131,9 @@ pub struct Group {
     compute_preemption: ComputePreemptMode,
     compute_preemption_unverified: bool,
     compute_preemption_restore_pending: bool,
+    /// True once whole-TSG teardown has started (`server::destroy_listed` or UVM
+    /// `remove_gpu_va_space`) so the first channel stop knows no sibling will survive.
+    tearing_down: bool,
     /// The two context shares `kchangrpapiSetLegacyMode_IMPL` made (SYNC, ASYNC), internal
     /// 0x9067 children of the group; 0 outside legacy mode.
     pub legacy_shares: [u32; 2],
@@ -1678,6 +1681,7 @@ impl<A: RmAlloc> Table<A> {
             compute_preemption: ComputePreemptMode::Wfi,
             compute_preemption_unverified: false,
             compute_preemption_restore_pending: false,
+            tearing_down: false,
         });
         status::OK
     }
@@ -5114,6 +5118,22 @@ impl<A: RmAlloc> Table<A> {
             })
     }
 
+    /// Marks `group_handle` as tearing down before its child channels start stopping
+    /// (`server::destroy_listed`), so multi-channel TSGs know no sibling will survive.
+    pub fn mark_group_tearing_down(&mut self, client: u32, group_handle: u32) {
+        if let Some(group) = self.group_mut(client, group_handle) {
+            group.tearing_down = true;
+        }
+    }
+
+    /// Marks the parent TSG of `channel` as tearing down before UVM `remove_gpu_va_space`
+    /// stops the channels of a closing GPU VA space.
+    pub fn mark_group_tearing_down_by_channel(&mut self, client: u32, channel: u32) {
+        if let Some(group_handle) = self.channel(client, channel).map(|ch| ch.group) {
+            self.mark_group_tearing_down(client, group_handle);
+        }
+    }
+
     /// Keep an evicted GP107 channel out of preemption and sibling restore.
     pub fn mark_gp107_context_stop_pending(&mut self, client: u32, handle: u32) {
         if let Some(channel) = self.channel_mut(client, handle) {
@@ -5454,6 +5474,7 @@ mod unit_tests {
                 compute_preemption: ComputePreemptMode::Wfi,
                 compute_preemption_unverified: false,
                 compute_preemption_restore_pending: false,
+                tearing_down: false,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -5810,6 +5831,7 @@ mod unit_tests {
             compute_preemption: ComputePreemptMode::Wfi,
             compute_preemption_unverified: false,
             compute_preemption_restore_pending: false,
+            tearing_down: false,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -6879,6 +6901,7 @@ mod unit_tests {
                 compute_preemption: ComputePreemptMode::Wfi,
                 compute_preemption_unverified: false,
                 compute_preemption_restore_pending: false,
+                tearing_down: false,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -7136,6 +7159,7 @@ mod unit_tests {
             compute_preemption: ComputePreemptMode::Wfi,
             compute_preemption_unverified: false,
             compute_preemption_restore_pending: false,
+            tearing_down: false,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -7528,6 +7552,7 @@ mod unit_tests {
             compute_preemption: ComputePreemptMode::Wfi,
             compute_preemption_unverified: false,
             compute_preemption_restore_pending: false,
+            tearing_down: false,
         });
 
         // Orphaned sysmem and video USERD records retained by memory::Table (handle == 0).

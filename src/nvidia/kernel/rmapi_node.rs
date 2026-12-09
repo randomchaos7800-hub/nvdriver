@@ -1767,6 +1767,22 @@ pub(crate) unsafe fn bind_channel_context(
     }
 }
 
+/// Marks a retained channel's TSG as tearing down before UVM begins stopping all channels of
+/// a closing GPU VA space (`remove_gpu_va_space`).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn mark_channel_group_tearing_down(client: u32, handle: u32) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return;
+        }
+        (*ptr)
+            .classes
+            .channels
+            .mark_group_tearing_down_by_channel(client, handle);
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 fn stop_retained_channel(
     engine: &mut dyn nv_rs_core::rmapi::channel::Engine,

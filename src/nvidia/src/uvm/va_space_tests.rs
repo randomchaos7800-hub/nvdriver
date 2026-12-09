@@ -51,6 +51,8 @@ struct Mock {
     /// No replayable-fault servicing (the Pascal runtime): `managed_gpu_faults_serviced`
     /// answers false.
     no_gpu_fault_service: bool,
+    /// When true, records `prepare_stop_channel` calls in `log` to verify teardown ordering.
+    log_prepare_stop: bool,
 }
 
 struct MockTree {
@@ -260,6 +262,11 @@ impl Backend for Mock {
                 pairs.join(",")
             ),
         ))
+    }
+    fn prepare_stop_channel(&mut self, channel: u64) {
+        if self.log_prepare_stop {
+            self.log.push(format!("prepare_stop_channel {channel:x}"));
+        }
     }
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable> {
         // stock passes va_space->user_channel_stops_are_immediate, which is 0 outside a test
@@ -5099,4 +5106,57 @@ fn managed_gpu_ptes_stay_without_gpu_fault_servicing() {
         );
         assert_eq!(last_prefetch(&file), vec![Some(ProcessorId::Cpu)]);
     }
+}
+
+#[test]
+fn remove_gpu_va_space_prepares_all_channels_before_first_stop() {
+    let (mut file, mut mock) = ready();
+    mock.log_prepare_stop = true;
+    let buffers = vec![resource(0, 0x1000, 0x2345, 0x1000)];
+    mock.channels = vec![(0x60, Some(5), buffers.clone()), (0x66, Some(5), buffers)];
+    assert_eq!(
+        register_channel(
+            &mut file,
+            &mut mock,
+            &UUID_A,
+            0x60,
+            0x2_0560_1000,
+            0x10_0000
+        ),
+        0
+    );
+    assert_eq!(
+        register_channel(
+            &mut file,
+            &mut mock,
+            &UUID_A,
+            0x66,
+            0x2_0560_1000,
+            0x10_0000
+        ),
+        0
+    );
+    let _ = mock.taken();
+    file.release(&mut mock).unwrap();
+    let log = mock.taken();
+    let prep1 = log
+        .iter()
+        .position(|entry| entry == "prepare_stop_channel 9060")
+        .expect("first channel prepared");
+    let prep2 = log
+        .iter()
+        .position(|entry| entry == "prepare_stop_channel 9066")
+        .expect("second channel prepared");
+    let stop1 = log
+        .iter()
+        .position(|entry| entry == "stop_channel 9060")
+        .expect("first channel stopped");
+    let stop2 = log
+        .iter()
+        .position(|entry| entry == "stop_channel 9066")
+        .expect("second channel stopped");
+    assert!(
+        prep1 < stop1 && prep2 < stop1 && prep2 < stop2,
+        "every channel on the closing GPU VA space must be prepared before any stops: {log:?}"
+    );
 }

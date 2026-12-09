@@ -766,3 +766,93 @@ fn gss_legacy_controls_are_not_sized_by_an_exported_row_under_615() {
     assert_eq!(gss, ControlPlan::Copy(7));
     assert_eq!(ordinary, ControlPlan::Done(status::INVALID_ARGUMENT));
 }
+
+#[test]
+fn prepare_destruct_runs_for_parent_group_before_any_child_destruct() {
+    struct Recorder {
+        events: Vec<(&'static str, u32)>,
+    }
+    impl Objects for Recorder {
+        fn construct(
+            &mut self,
+            _: &ObjectRef,
+            _: &'static ResourceDescriptor,
+            _: &mut [u8],
+            _: &Scope,
+        ) -> NvStatus {
+            status::OK
+        }
+        fn prepare_destruct(&mut self, object: &ObjectRef) {
+            self.events.push(("prepare", object.handle));
+        }
+        fn destruct(&mut self, object: &ObjectRef) {
+            self.events.push(("destruct", object.handle));
+        }
+        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+            status::OK
+        }
+    }
+
+    const DEVICE: u32 = 0x100;
+    const GROUP: u32 = 0x200;
+    const CH1: u32 = 0x301;
+    const CH2: u32 = 0x302;
+    let mut server = std::boxed::Box::new(Server::<4, 64>::new());
+    let mut objects = Recorder { events: Vec::new() };
+    let mut request = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut request, false, &mut [], &mut objects),
+        status::OK
+    );
+    let root = request.new;
+    for (parent, handle, class) in [
+        (root, DEVICE, 0x80),
+        (DEVICE, GROUP, 0xa06c),
+        (GROUP, CH1, 0xc36f),
+        (GROUP, CH2, 0xc36f),
+    ] {
+        let size = resources::parameter_size(class, true).unwrap() as usize;
+        let mut params = std::vec![0u8; size];
+        let mut alloc = Alloc {
+            root,
+            parent,
+            new: handle,
+            class,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut alloc, true, &mut params, &mut objects),
+            status::OK
+        );
+    }
+
+    // Freeing the client (as on SIGKILL / close_owner) must invoke `prepare_destruct` on the
+    // parent group BEFORE `destruct` runs on either child channel.
+    assert_eq!(server.close_owner(CALLER.owner, &mut objects), 1);
+    let prep_group = objects
+        .events
+        .iter()
+        .position(|e| *e == ("prepare", GROUP))
+        .expect("group must be prepared for destruction");
+    let destruct_ch1 = objects
+        .events
+        .iter()
+        .position(|e| *e == ("destruct", CH1))
+        .expect("ch1 must be destructed");
+    let destruct_ch2 = objects
+        .events
+        .iter()
+        .position(|e| *e == ("destruct", CH2))
+        .expect("ch2 must be destructed");
+    assert!(
+        prep_group < destruct_ch1 && prep_group < destruct_ch2,
+        "group prepare_destruct must precede child channel destructs: {:?}",
+        objects.events
+    );
+}

@@ -111,6 +111,10 @@ pub trait Objects {
         scope: &Scope,
     ) -> NvStatus;
     fn destruct(&mut self, object: &ObjectRef);
+    /// Called for every object in a pending free list before `destruct` begins, so a parent
+    /// (such as a channel group `0xa06c`) can mark itself tearing down before its child
+    /// channels start stopping.
+    fn prepare_destruct(&mut self, _object: &ObjectRef) {}
     fn control(
         &mut self,
         object: &ObjectRef,
@@ -1661,6 +1665,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     fn destroy_listed<O: Objects>(&mut self, target: Option<usize>, objects: &mut O) {
         let mut deferred_nested: Option<(u32, u32)> = None;
         let len = self.order.len();
+        for position in 0..len {
+            let slot = self.order[position];
+            if let Some(resource) = self.resources[slot] {
+                objects.prepare_destruct(&resource.object());
+            }
+        }
         for position in 0..len {
             let slot = self.order[position];
             let Some(resource) = self.resources[slot] else {

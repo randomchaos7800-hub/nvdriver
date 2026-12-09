@@ -1302,6 +1302,12 @@ impl Backend for KernelUvmBackend {
         Ok(st)
     }
 
+    fn prepare_stop_channel(&mut self, channel: u64) {
+        let client = (channel >> 32) as u32;
+        let handle = channel as u32;
+        unsafe { rmapi_node::mark_channel_group_tearing_down(client, handle) };
+    }
+
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable> {
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
