@@ -53,6 +53,12 @@ fn write_u16(out: &mut [u8], offset: usize, value: u16) {
     out[offset + 1] = core::hint::black_box(hi);
 }
 
+fn write_u32(out: &mut [u8], offset: usize, value: [u8; 4]) {
+    for (target, byte) in out[offset..offset + 4].iter_mut().zip(value) {
+        *target = core::hint::black_box(byte);
+    }
+}
+
 fn clock_source(flags: u8) -> u8 {
     (flags >> 4) & 7
 }
@@ -243,6 +249,17 @@ impl<'a> ClockPrograms<'a> {
             // 16-bit V/F point indices. Byte 0x0f is alignment padding.
             write_u16(row, 0x10, u16::MAX);
             write_u16(row, 0x12, u16::MAX);
+            if row[6] == FLL {
+                // `ctrl_clk_clk_prog_1x_master_source_fll` (`nvgpu` `ctrl/ctrlclk.h:86-90`)
+                // at row +0x50: `base_vfsmooth_volt_uv`, `max_vf_ramprate`,
+                // `max_freq_stepsize_mhz`. VBIOS bytes 5..9 and 9..13 carry the first
+                // two (P40: 500000 and 46, as stock writes them); GP107 and 1080 Ti
+                // carry zeros there. TODO: stock P40 writes 112 for
+                // `max_freq_stepsize_mhz` at +0x58; no VBIOS byte in this record
+                // holds it, so it stays zero until a source is confirmed.
+                write_u32(row, 0x50, [record[5], record[6], record[7], record[8]]);
+                write_u32(row, 0x54, [record[9], record[10], record[11], record[12]]);
+            }
             for (slot, entry) in record[ROM_SLAVES_OFFSET..ROM_VFE_INDEX_OFFSET]
                 .as_chunks::<3>()
                 .0
@@ -452,6 +469,63 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fll_master_forwards_source_data_and_other_rows_stay_zero() {
+        let tail = [0x20u8, 0xa1, 0x07, 0x00, 0x2e, 0x00, 0x00, 0x00];
+        let mut base = [[0u8; ROM_PROGRAM_BYTES]; 6];
+        base[0][0] = 0xa0; // master-ratio FLL
+        base[0][1..3].copy_from_slice(&3822u16.to_le_bytes());
+        base[0][5..13].copy_from_slice(&tail);
+        base[0][13..16].copy_from_slice(&[1, 97, 0]);
+        base[0][16..19].copy_from_slice(&[3, 90, 0]);
+        base[0][19..25].fill(0xff);
+        base[0][25..27].copy_from_slice(&[0x07, 0x4a]);
+        for (index, flags, max) in [(1usize, 0x22u8, 3695u16), (2, 0x22, 3417)] {
+            base[index][0] = flags;
+            base[index][1..3].copy_from_slice(&max.to_le_bytes());
+            base[index][5..13].copy_from_slice(&tail);
+            base[index][13..27].fill(0xff);
+        }
+        base[3][0] = 0x81;
+        base[3][1..3].copy_from_slice(&3615u16.to_le_bytes());
+        base[3][13..25].fill(0xff);
+        base[3][25..27].copy_from_slice(&[0x33, 0xff]);
+        base[4][0] = 0x12;
+        base[4][1..3].copy_from_slice(&810u16.to_le_bytes());
+        base[4][13..27].fill(0xff);
+        base[5][0] = 0x11;
+        base[5][1..3].copy_from_slice(&405u16.to_le_bytes());
+        base[5][13..25].fill(0xff);
+        base[5][25..27].copy_from_slice(&[0x16, 0xff]);
+
+        let rom = make_clock_programs_rom(&base);
+        let domains = ClockDomains::from_rom(&rom).unwrap();
+        let programs = ClockPrograms::from_rom(&rom).unwrap();
+        let mut out = std::vec![0u8; GROUP_BYTES];
+        programs.serialize_group(&domains, 80, &mut out).unwrap();
+        let row = |index: usize| &out[HEADER_BYTES + index * PROGRAM_BYTES..][..PROGRAM_BYTES];
+        let words = |index: usize| {
+            let r = row(index);
+            [0x50, 0x54, 0x58].map(|o| u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]))
+        };
+        // 112 (max_freq_stepsize_mhz) has no VBIOS source yet and stays zero.
+        assert_eq!(words(0), [500_000, 46, 0]);
+        for index in 1..6 {
+            assert_eq!(words(index), [0, 0, 0], "program {index}");
+        }
+        // Master ratio slave entries are not disturbed.
+        assert_eq!(&row(0)[0x5d..0x61], &[1, 97, 3, 90]);
+
+        // An FLL master with zero tail (GP107 / 1080 Ti) still writes zeros.
+        let mut zero = base;
+        zero[0][5..13].fill(0);
+        let rom = make_clock_programs_rom(&zero);
+        let programs = ClockPrograms::from_rom(&rom).unwrap();
+        let mut out = std::vec![0u8; GROUP_BYTES];
+        programs.serialize_group(&domains, 80, &mut out).unwrap();
+        assert!(out[HEADER_BYTES + 0x50..][..12].iter().all(|&b| b == 0));
     }
 
     #[test]
