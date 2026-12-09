@@ -2891,6 +2891,42 @@ fn try_gp107_runtime_clock(
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
+fn try_gp107_signed_runtime_with_pcie(
+    lease: &GpuLease,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+) -> Result<bool, i32> {
+    unsafe extern "C" {
+        fn nv_rs_runtime_is_current(pci: *mut core::ffi::c_void) -> bool;
+    }
+    let pci = lease.pci_token();
+    if !unsafe { nv_rs_runtime_is_current(pci) } {
+        return Ok(false);
+    }
+    if crate::gp107_firmware::is_quarantined(pci) {
+        return Err(-16);
+    }
+    let pcie_slot = xp_link_slot(crate::gpu_registry::key_for(lease)?.generation())?;
+    let _pcie_reservation = XpLinkReservation(pcie_slot);
+    {
+        let mut guard = unsafe { lease.lock_register_io()? };
+        apply_xp_pcie_gen_override(
+            pci,
+            &mut guard,
+            nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+            true,
+            pcie_slot,
+        )?;
+    }
+    let result = try_gp107_signed_runtime(lease, profile);
+    // Lost apertures and unretired DMA retain firmware and link recovery together.
+    if crate::gp107_firmware::is_quarantined(pci) {
+        return result.and(Err(-16));
+    }
+    restore_xp_pcie_after_unlock(lease, pcie_slot).and(result)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 fn try_gp107_signed_runtime(
     lease: &GpuLease,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
@@ -2978,7 +3014,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
     #[cfg(not(nv_rs_edu_guest))]
     if runtime && matches!(profile.id, nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107)
-        && try_gp107_signed_runtime(lease, profile)?
+        && try_gp107_signed_runtime_with_pcie(lease, profile)?
     {
         return Ok(());
     }
