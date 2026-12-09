@@ -42,7 +42,10 @@ struct nv_rs_gpu_owner {
     struct completion runtime_ready;
     struct completion runtime_stop;
     struct completion runtime_stopped;
+    struct mutex runtime_gr_reset_lock;
     struct completion runtime_gr_reset_done;
+    bool runtime_gr_reset_busy;
+    bool runtime_gr_reset_abandoned;
     struct completion runtime_hshub_done;
     struct mutex runtime_clock_lock;
     struct completion runtime_clock_done;
@@ -728,10 +731,13 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
                                 READ_ONCE(owner->runtime_hshub_req) ||
                                 READ_ONCE(owner->runtime_clock_pending),
                             msecs_to_jiffies(1000));
-    if (READ_ONCE(owner->runtime_gr_reset_req) && !READ_ONCE(owner->runtime_stop_req)) {
+    mutex_lock(&owner->runtime_gr_reset_lock);
+    if (owner->runtime_gr_reset_req && !READ_ONCE(owner->runtime_stop_req)) {
         WRITE_ONCE(owner->runtime_gr_reset_req, false);
+        mutex_unlock(&owner->runtime_gr_reset_lock);
         return 1;
     }
+    mutex_unlock(&owner->runtime_gr_reset_lock);
     if (READ_ONCE(owner->runtime_hshub_req) && !READ_ONCE(owner->runtime_stop_req)) {
         WRITE_ONCE(owner->runtime_hshub_req, false);
         return 3;
@@ -917,24 +923,64 @@ void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc)
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     if (!owner)
         return;
+    mutex_lock(&owner->runtime_gr_reset_lock);
     owner->runtime_gr_reset_rc = rc;
+    if (owner->runtime_gr_reset_abandoned) {
+        owner->runtime_gr_reset_busy = false;
+        owner->runtime_gr_reset_abandoned = false;
+    }
     complete(&owner->runtime_gr_reset_done);
+    mutex_unlock(&owner->runtime_gr_reset_lock);
 }
 
 int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     unsigned long left;
-    if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
+    int rc;
+
+    if (!owner)
         return -ENODEV;
+    mutex_lock(&owner->runtime_gr_reset_lock);
+    if (!READ_ONCE(owner->runtime_parked) || READ_ONCE(owner->runtime_stop_req) ||
+        smp_load_acquire(&owner->aer_recovering)) {
+        mutex_unlock(&owner->runtime_gr_reset_lock);
+        return -ENODEV;
+    }
+    if (owner->runtime_gr_reset_busy) {
+        mutex_unlock(&owner->runtime_gr_reset_lock);
+        return -EBUSY;
+    }
     reinit_completion(&owner->runtime_gr_reset_done);
+    owner->runtime_gr_reset_busy = true;
+    owner->runtime_gr_reset_abandoned = false;
     owner->runtime_gr_reset_rc = -EIO;
     WRITE_ONCE(owner->runtime_gr_reset_req, true);
+    mutex_unlock(&owner->runtime_gr_reset_lock);
     wake_up(&owner->runtime_wq);
-    left = wait_for_completion_timeout(&owner->runtime_gr_reset_done, msecs_to_jiffies(5000));
-    if (left == 0)
-        return -ETIMEDOUT;
-    return owner->runtime_gr_reset_rc;
+
+    left = wait_for_completion_timeout(&owner->runtime_gr_reset_done, msecs_to_jiffies(10000));
+    mutex_lock(&owner->runtime_gr_reset_lock);
+    if (left == 0) {
+        if (owner->runtime_gr_reset_req) {
+            WRITE_ONCE(owner->runtime_gr_reset_req, false);
+            owner->runtime_gr_reset_busy = false;
+            rc = -ETIMEDOUT;
+        } else if (try_wait_for_completion(&owner->runtime_gr_reset_done)) {
+            rc = owner->runtime_gr_reset_rc;
+            owner->runtime_gr_reset_busy = false;
+        } else {
+            /* Worker is still running reset_graphics_engine; keep busy set so no
+             * second caller can race with its completion. */
+            owner->runtime_gr_reset_abandoned = true;
+            rc = -ETIMEDOUT;
+        }
+    } else {
+        rc = owner->runtime_gr_reset_rc;
+        owner->runtime_gr_reset_busy = false;
+    }
+    mutex_unlock(&owner->runtime_gr_reset_lock);
+    return rc;
 }
 
 /* Must be called with owner->runtime_lock held. If a previously timed-out
@@ -1025,6 +1071,8 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     owner->runtime_stop_req = false;
     WRITE_ONCE(owner->runtime_stopping, false);
     owner->runtime_gr_reset_req = false;
+    owner->runtime_gr_reset_busy = false;
+    owner->runtime_gr_reset_abandoned = false;
     owner->runtime_gr_reset_rc = 0;
     owner->runtime_hshub_req = false;
     owner->runtime_hshub_rc = 0;
@@ -1122,6 +1170,17 @@ static void request_runtime_stop(struct nv_rs_gpu_owner *owner)
         complete(&owner->runtime_clock_done);
     }
     mutex_unlock(&owner->runtime_clock_lock);
+    mutex_lock(&owner->runtime_gr_reset_lock);
+    if (owner->runtime_gr_reset_req) {
+        WRITE_ONCE(owner->runtime_gr_reset_req, false);
+        owner->runtime_gr_reset_rc = -ENODEV;
+        if (owner->runtime_gr_reset_abandoned) {
+            owner->runtime_gr_reset_busy = false;
+            owner->runtime_gr_reset_abandoned = false;
+        }
+        complete(&owner->runtime_gr_reset_done);
+    }
+    mutex_unlock(&owner->runtime_gr_reset_lock);
     wake_up(&owner->runtime_wq);
     complete(&owner->runtime_stop);
 }
@@ -1516,6 +1575,8 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     mutex_init(&owner->diagnostic_open_lock);
     mutex_init(&owner->runtime_clock_lock);
     init_completion(&owner->runtime_clock_done);
+    mutex_init(&owner->runtime_gr_reset_lock);
+    init_completion(&owner->runtime_gr_reset_done);
     atomic_set(&owner->operation_waiters,0);
     INIT_DELAYED_WORK(&owner->retry, retry_worker);
     owner->gpu = kzalloc(nv_rs_gpu_state_size(), GFP_KERNEL);

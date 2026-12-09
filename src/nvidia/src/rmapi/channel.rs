@@ -8503,4 +8503,407 @@ mod unit_tests {
             }
         ));
     }
+
+    #[test]
+    fn pascal_gr_recovery_interleaved_and_concurrent_across_two_gpus() {
+        extern crate std;
+        use std::sync::{Arc, Barrier};
+        use std::vec::Vec;
+
+        struct DualGpuRecoveryEngine {
+            inner: ScheduleRetryEngine,
+            wedged: [bool; 2],
+            recoveries: [u32; 2],
+            submits: [u32; 2],
+        }
+
+        impl DualGpuRecoveryEngine {
+            fn new(wedged: [bool; 2]) -> Self {
+                Self {
+                    inner: ScheduleRetryEngine::new(None),
+                    wedged,
+                    recoveries: [0; 2],
+                    submits: [0; 2],
+                }
+            }
+        }
+
+        impl Engine for DualGpuRecoveryEngine {
+            fn present(&self, g: u32) -> bool {
+                g < 2
+            }
+            fn kernel_ids(&mut self, g: u32) -> KernelIds {
+                self.inner.kernel_ids(g)
+            }
+            fn engine_runlist(&mut self, g: u32, e: u32) -> Option<u32> {
+                self.inner.engine_runlist(g, e)
+            }
+            fn ramfc_policy(&mut self, g: u32) -> RamfcPolicy {
+                self.inner.ramfc_policy(g)
+            }
+            fn timestamp(&mut self, g: u32) -> [u32; 2] {
+                self.inner.timestamp(g)
+            }
+            fn dummy_page(&mut self, g: u32) -> Option<u64> {
+                self.inner.dummy_page(g)
+            }
+            fn method_buffers_alloc(
+                &mut self,
+                g: u32,
+                grp: u32,
+            ) -> Result<[u64; RUNQUEUES], NvStatus> {
+                self.inner.method_buffers_alloc(g, grp)
+            }
+            fn method_buffers_free(&mut self, g: u32, grp: u32) {
+                self.inner.method_buffers_free(g, grp);
+            }
+            fn instance_alloc(&mut self, g: u32, c: u32) -> Result<Instance, NvStatus> {
+                self.inner.instance_alloc(g, c)
+            }
+            fn instance_free(&mut self, g: u32, c: u32, inst: Instance) {
+                self.inner.instance_free(g, c, inst);
+            }
+            fn instance_begin(&mut self, g: u32, inst: Instance, p: Phase) -> NvStatus {
+                self.inner.instance_begin(g, inst, p)
+            }
+            fn instance_end(&mut self, g: u32, inst: Instance, p: Phase) {
+                self.inner.instance_end(g, inst, p);
+            }
+            fn instance_zero(&mut self, g: u32, inst: Instance, o: u32, b: u32) -> NvStatus {
+                self.inner.instance_zero(g, inst, o, b)
+            }
+            fn instance_write(&mut self, g: u32, inst: Instance, w: &[(u32, u32)]) -> NvStatus {
+                self.inner.instance_write(g, inst, w)
+            }
+            fn instance_write64(&mut self, g: u32, inst: Instance, o: u32, v: u64) -> NvStatus {
+                self.inner.instance_write64(g, inst, o, v)
+            }
+            fn instance_flush(&mut self, g: u32, inst: Instance) {
+                self.inner.instance_flush(g, inst);
+            }
+            fn instance_modify(
+                &mut self,
+                g: u32,
+                inst: Instance,
+                o: u32,
+                c: u32,
+                s: u32,
+            ) -> NvStatus {
+                self.inner.instance_modify(g, inst, o, c, s)
+            }
+            fn userd_clear(&mut self, g: u32, a: u64, b: u32) -> NvStatus {
+                self.inner.userd_clear(g, a, b)
+            }
+            fn bind(&mut self, g: u32, c: u32, w: u32) -> NvStatus {
+                self.inner.bind(g, c, w)
+            }
+            fn enable(&mut self, g: u32, c: u32) -> NvStatus {
+                self.inner.enable(g, c)
+            }
+            fn disable(&mut self, g: u32, c: u32) -> NvStatus {
+                self.inner.disable(g, c)
+            }
+            fn channel_idle(&mut self, g: u32, c: u32) {
+                self.inner.channel_idle(g, c);
+            }
+            fn unbind(&mut self, g: u32, c: u32) -> NvStatus {
+                self.inner.unbind(g, c)
+            }
+            fn channel_status(&mut self, g: u32, c: u32) -> u32 {
+                self.inner.channel_status(g, c)
+            }
+            fn bus_flush(&mut self, g: u32) {
+                self.inner.bus_flush(g);
+            }
+            fn runlist_flush(&mut self, g: u32) {
+                self.inner.runlist_flush(g);
+            }
+            fn runlist_begin(&mut self, g: u32, rl: u32) -> NvStatus {
+                self.inner.runlist_begin(g, rl)
+            }
+            fn runlist_group(&mut self, g: u32, h: [u32; 4]) -> NvStatus {
+                self.inner.runlist_group(g, h)
+            }
+            fn runlist_channel(&mut self, g: u32, e: [u32; 4]) -> NvStatus {
+                self.inner.runlist_channel(g, e)
+            }
+            fn runlist_submit(&mut self, gpu: u32, rl: u32) -> NvStatus {
+                self.submits[gpu as usize] += 1;
+                self.inner.runlist_submit(gpu, rl)
+            }
+            fn timeslice_fields(&mut self, g: u32, us: u64) -> Result<(u8, u8), NvStatus> {
+                self.inner.timeslice_fields(g, us)
+            }
+            fn set_timeslice(&mut self, g: u32, rl: Option<u32>, grp: u32, us: u64) -> NvStatus {
+                self.inner.set_timeslice(g, rl, grp, us)
+            }
+            fn preempt_group(&mut self, gpu: u32, _: u32, _: bool, _: Option<u32>) -> NvStatus {
+                if self.wedged[gpu as usize] {
+                    NvStatus(0x65)
+                } else {
+                    status::OK
+                }
+            }
+            fn recover_wedged_gr(
+                &mut self,
+                gpu: u32,
+                runlist: u32,
+                _: crate::gpu::gr_golden::GrRecoveryTrigger,
+                _: u32,
+            ) -> NvStatus {
+                assert_eq!(runlist, 0);
+                self.recoveries[gpu as usize] += 1;
+                self.wedged[gpu as usize] = false;
+                status::OK
+            }
+            fn gr_object_alloc(&mut self, g: u32, o: &GrObject) -> NvStatus {
+                self.inner.gr_object_alloc(g, o)
+            }
+            fn gr_object_free(&mut self, g: u32, o: &GrObject) {
+                self.inner.gr_object_free(g, o);
+            }
+            fn gr_context_buffers(
+                &mut self,
+                g: u32,
+                grp: u32,
+                b: &mut [ContextBuffer; CONTEXT_BUFFERS],
+            ) -> Result<usize, NvStatus> {
+                self.inner.gr_context_buffers(g, grp, b)
+            }
+            fn promote_ctx(
+                &mut self,
+                g: u32,
+                grp: u32,
+                ch: u32,
+                inst: Instance,
+                entries: &[PromoteEntry],
+            ) -> NvStatus {
+                self.inner.promote_ctx(g, grp, ch, inst, entries)
+            }
+            fn evict_ctx(&mut self, gpu: u32, _: u32, _: u32, _: Instance) -> NvStatus {
+                if self.wedged[gpu as usize] {
+                    NvStatus(0x65)
+                } else {
+                    status::OK
+                }
+            }
+        }
+
+        let seed_gpu_tsg = |table: &mut Table,
+                            gpu: u32,
+                            client: u32,
+                            group: u32,
+                            group_id: u32,
+                            ch_a: u32,
+                            ch_b: u32,
+                            base_cid: u32| {
+            let g_slot = table.groups.alloc_slot().unwrap();
+            table.groups[g_slot] = Some(Group {
+                client,
+                handle: group,
+                gpu,
+                space: None,
+                error_notifier: 0,
+                engine_param: 0,
+                id: group_id,
+                unique_id: group_id,
+                runlist: 0,
+                runlist_assigned: true,
+                timeslice_us: DEFAULT_TIMESLICE_US,
+                interleave_level: 1,
+                legacy: false,
+                subcontexts: 0,
+                method_buffers: [0x2000, 0x3000],
+                context: 0,
+                graphics_context: 0,
+                legacy_shares: [0; 2],
+                in_use: true,
+                schedule_pending: false,
+                compute_preemption: ComputePreemptMode::Wfi,
+                compute_preemption_cilp_requested: false,
+                compute_preemption_unverified: false,
+                compute_preemption_restore_pending: false,
+                tearing_down: false,
+            });
+            for (idx, ch) in [ch_a, ch_b].into_iter().enumerate() {
+                let c_slot = table.channels.alloc_slot().unwrap();
+                let cid = base_cid + idx as u32;
+                table.channels[c_slot] = Some(Channel {
+                    client,
+                    handle: ch,
+                    physical: 0xc572_0000 | (gpu << 8) | cid,
+                    gpu,
+                    group,
+                    share: 0,
+                    space: 0,
+                    veid: 0,
+                    id: cid,
+                    cid,
+                    runlist: 0,
+                    runlist_set: true,
+                    runqueue: 0,
+                    flag_3b0: false,
+                    instance: Instance {
+                        address: 0x1000 * u64::from(cid + 1),
+                        aperture: Aperture::Video,
+                    },
+                    userd_memory: 0,
+                    internal_userd: false,
+                    pascal_bar1_userd: false,
+                    userd_base: 0,
+                    userd: 0,
+                    userd_aperture: Aperture::Video,
+                    userd_pages: 0,
+                    gpfifo: 0,
+                    entries: 16,
+                    notifier: None,
+                    token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
+                    disables: 0,
+                    bound: true,
+                    enabled: true,
+                    on_runlist: true,
+                    removal_pending: false,
+                    enable_staged: true,
+                    context_bound: true,
+                    va_space_identity: 0,
+                    page_directory: PageDir {
+                        address: 0,
+                        entries: 0,
+                        sysmem: false,
+                    },
+                    uvm_stop_pending: false,
+                    uvm_stopped: false,
+                    restore_enable_pending: false,
+                    rm_group: 0,
+                    retire_pending: false,
+                    retire_group: None,
+                    retire_owner: None,
+                });
+            }
+        };
+
+        // 1. Interleaved teardown of a single killed process spanning GPU 0 and GPU 1,
+        //    with an innocent surviving TSG on each GPU.
+        let mut table = Table::new();
+        let (dead_client, alive_client) = (0xc1d0_0001, 0xc1d0_0002);
+        seed_gpu_tsg(
+            &mut table,
+            0,
+            dead_client,
+            0xa000_0001,
+            1,
+            0xc000_0001,
+            0xc000_0002,
+            1,
+        );
+        seed_gpu_tsg(
+            &mut table,
+            1,
+            dead_client,
+            0xa000_0002,
+            1,
+            0xc000_0011,
+            0xc000_0012,
+            1,
+        );
+        seed_gpu_tsg(
+            &mut table,
+            0,
+            alive_client,
+            0xa000_0003,
+            2,
+            0xc000_0021,
+            0xc000_0022,
+            5,
+        );
+        seed_gpu_tsg(
+            &mut table,
+            1,
+            alive_client,
+            0xa000_0004,
+            2,
+            0xc000_0031,
+            0xc000_0032,
+            5,
+        );
+
+        let mut eng = DualGpuRecoveryEngine::new([true, true]);
+        table.mark_group_tearing_down_by_channel(dead_client, 0xc000_0001);
+        table.mark_group_tearing_down_by_channel(dead_client, 0xc000_0011);
+
+        // Interleave GPU 0 and GPU 1 teardown calls across both channels of each TSG.
+        assert_eq!(
+            table.stop_retained_channel(&mut eng, dead_client, 0xc000_0001, true),
+            status::OK
+        );
+        assert_eq!(
+            table.stop_retained_channel(&mut eng, dead_client, 0xc000_0011, true),
+            status::OK
+        );
+        assert_eq!(
+            table.stop_retained_channel(&mut eng, dead_client, 0xc000_0002, true),
+            status::OK
+        );
+        assert_eq!(
+            table.stop_retained_channel(&mut eng, dead_client, 0xc000_0012, true),
+            status::OK
+        );
+
+        assert_eq!(eng.recoveries, [1, 1]);
+        assert_eq!(eng.wedged, [false, false]);
+        assert!(!table.channel(dead_client, 0xc000_0001).unwrap().on_runlist);
+        assert!(!table.channel(dead_client, 0xc000_0002).unwrap().on_runlist);
+        assert!(!table.channel(dead_client, 0xc000_0011).unwrap().on_runlist);
+        assert!(!table.channel(dead_client, 0xc000_0012).unwrap().on_runlist);
+        assert!(table.channel(alive_client, 0xc000_0021).unwrap().enabled);
+        assert!(table.channel(alive_client, 0xc000_0031).unwrap().enabled);
+
+        // 2. Concurrent recoveries on two threads (one per GPU) synchronized at a barrier.
+        let barrier = Arc::new(Barrier::new(2));
+        let mut threads = Vec::new();
+        for gpu in 0..2u32 {
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                let mut table = Table::new();
+                seed_gpu_tsg(
+                    &mut table,
+                    gpu,
+                    dead_client,
+                    0xa000_0001,
+                    1,
+                    0xc000_0001,
+                    0xc000_0002,
+                    1,
+                );
+                seed_gpu_tsg(
+                    &mut table,
+                    gpu,
+                    alive_client,
+                    0xa000_0002,
+                    2,
+                    0xc000_0011,
+                    0xc000_0012,
+                    5,
+                );
+                let mut eng = DualGpuRecoveryEngine::new([true, true]);
+                table.mark_group_tearing_down_by_channel(dead_client, 0xc000_0001);
+                barrier.wait();
+                assert_eq!(
+                    table.stop_retained_channel(&mut eng, dead_client, 0xc000_0001, true),
+                    status::OK
+                );
+                assert_eq!(
+                    table.stop_retained_channel(&mut eng, dead_client, 0xc000_0002, true),
+                    status::OK
+                );
+                assert_eq!(eng.recoveries[gpu as usize], 1);
+                assert_eq!(eng.recoveries[1 - gpu as usize], 0);
+                assert!(!eng.wedged[gpu as usize]);
+                assert!(table.channel(alive_client, 0xc000_0011).unwrap().enabled);
+            }));
+        }
+        for t in threads {
+            t.join().expect("gpu recovery thread");
+        }
+    }
 }

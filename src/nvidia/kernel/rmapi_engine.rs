@@ -104,12 +104,55 @@ unsafe extern "C" {
     );
 }
 
-static GOLDEN_SCRATCH_INST: AtomicU64 = AtomicU64::new(0);
+/// Per-GPU scratch instance block VRAM physical addresses so multi-GPU systems
+/// never overwrite another GPU's golden context rebuild scratch block.
+static GOLDEN_SCRATCH_PCI: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_LIVE_GPUS];
+static GOLDEN_SCRATCH_INST: [AtomicU64; MAX_LIVE_GPUS] =
+    [const { AtomicU64::new(0) }; MAX_LIVE_GPUS];
 
-/// Returns the scratch instance block VRAM physical address and global CB layout
-/// used to recreate golden GR state after an RC `NV_PMC_ENABLE` GR reset.
-pub(crate) fn golden_reset_params() -> Option<(u64, nv_rs_core::gpu::gr_golden::GlobalCtxBuffers)> {
-    let inst = GOLDEN_SCRATCH_INST.load(Ordering::Acquire);
+fn store_golden_scratch_inst(pci: *mut c_void, inst: u64) {
+    if pci.is_null() {
+        return;
+    }
+    for i in 0..MAX_LIVE_GPUS {
+        let cur = GOLDEN_SCRATCH_PCI[i].load(Ordering::Acquire);
+        if cur == pci {
+            GOLDEN_SCRATCH_INST[i].store(inst, Ordering::Release);
+            return;
+        }
+    }
+    for i in 0..MAX_LIVE_GPUS {
+        if GOLDEN_SCRATCH_PCI[i]
+            .compare_exchange(
+                core::ptr::null_mut(),
+                pci,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            GOLDEN_SCRATCH_INST[i].store(inst, Ordering::Release);
+            return;
+        }
+    }
+}
+
+/// Returns the per-GPU scratch instance block VRAM physical address and global
+/// CB layout used to recreate golden GR state after an RC `NV_PMC_ENABLE` GR reset.
+pub(crate) fn golden_reset_params(
+    pci: *mut c_void,
+) -> Option<(u64, nv_rs_core::gpu::gr_golden::GlobalCtxBuffers)> {
+    if pci.is_null() {
+        return None;
+    }
+    let mut inst = 0;
+    for i in 0..MAX_LIVE_GPUS {
+        if GOLDEN_SCRATCH_PCI[i].load(Ordering::Acquire) == pci {
+            inst = GOLDEN_SCRATCH_INST[i].load(Ordering::Acquire);
+            break;
+        }
+    }
     if inst == 0 {
         return None;
     }
@@ -2321,7 +2364,7 @@ impl LiveEngine {
                 if let Some(global_cbs) =
                     self.setup_golden_instance_block(scratch_inst, ctx_vram, main_sz)
                 {
-                    GOLDEN_SCRATCH_INST.store(scratch_inst, Ordering::Release);
+                    store_golden_scratch_inst(pci, scratch_inst);
                     let out = nv_rs_core::gpu::gr_golden::create_golden_diag(
                         self,
                         scratch_inst,
