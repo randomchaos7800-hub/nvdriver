@@ -1783,28 +1783,6 @@ pub(crate) unsafe fn mark_channel_group_tearing_down(client: u32, handle: u32) {
     }
 }
 
-#[cfg(not(nv_rs_edu_guest))]
-fn stop_retained_channel(
-    engine: &mut dyn nv_rs_core::rmapi::channel::Engine,
-    info: nv_rs_core::rmapi::channel::ChannelInfo,
-    evict_main: bool,
-) -> nv_rs_abi::NvStatus {
-    use nv_rs_core::rmapi::status;
-
-    if evict_main {
-        // `evict_ctx` disables the channel before it points NV_RAMIN_ENGINE_WFI_PTR at
-        // VA 0. The caller records a signed-runtime channel as stopped (disabled) or, when
-        // the stop is unconfirmed, as stop-pending; `stop_channel` re-enables neither when
-        // a sibling leaves the group.
-        return engine.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
-    }
-    let disabled = engine.disable(info.gpu, info.id);
-    if disabled != status::OK {
-        return disabled;
-    }
-    engine.preempt_group(info.gpu, info.group_id, true, None)
-}
-
 /// Stops a channel during UVM unregister. Forward the immediate flag and
 /// confirmation result for GSP-RM channels. For GP107 copy channels, stop FIFO
 /// work without evicting a graphics context.
@@ -1842,7 +1820,10 @@ pub(crate) unsafe fn stop_channel_context(
                 let evict_main = !gp107
                     || info.has_graphics_object
                     || engine.engine_runlist(info.gpu, ENGINE_GR0) == Some(info.runlist);
-                let stop = stop_retained_channel(engine, info, evict_main);
+                let stop = node
+                    .classes
+                    .channels
+                    .stop_retained_channel(engine, client, handle, evict_main);
                 if gp107 {
                     if stop != nv_rs_core::rmapi::status::OK {
                         node.classes.channels.mark_gp107_context_stop_pending(client, handle);

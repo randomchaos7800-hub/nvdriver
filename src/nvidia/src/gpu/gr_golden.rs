@@ -80,6 +80,50 @@ pub struct GlobalCtxBuffers {
 pub const TIMEOUT: NvStatus = NvStatus(0x65);
 pub const GENERIC: NvStatus = NvStatus(0xffff);
 
+/// Bring-up note: Pascal GR-only runtime engine recovery stage & outcome
+/// (`(stage << 24) | (detail & 0x00ff_ffff)`).
+pub const NOTE_GR_RECOVERY: u32 = 0x4349_0030;
+/// `NOTE_GR_RECOVERY` stage 1: recovery triggered (`(trigger << 16) | (group & 0xffff)`).
+pub const GR_RECOVERY_STAGE_TRIGGERED: u8 = 1;
+/// `NOTE_GR_RECOVERY` stage 2: `nv_rs_runtime_request_gr_reset` return code (`0` = OK, else abs errno).
+pub const GR_RECOVERY_STAGE_RESET_RC: u8 = 2;
+/// `NOTE_GR_RECOVERY` stage 3: post-recovery GR/FECS/PFIFO idle status (`0x0300_0000` = clean/idle).
+pub const GR_RECOVERY_STAGE_POST_STATE: u8 = 3;
+/// `NOTE_GR_RECOVERY` stage 4: firmware-side `reset_graphics_engine` failure (`(step << 16) | abs_errno`).
+pub const GR_RECOVERY_STAGE_FW_ERR: u8 = 4;
+/// `NOTE_GR_RECOVERY` stage 5: firmware-side `reset_graphics_engine` succeeded (`detail = main_bytes`).
+pub const GR_RECOVERY_STAGE_FW_OK: u8 = 5;
+
+/// Identifies which teardown path triggered Pascal GR-only engine recovery.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrRecoveryTrigger {
+    UvmEvict = 1,
+    UvmPreempt = 2,
+    RmStop = 3,
+    RmEvict = 4,
+    RcRecover = 5,
+}
+
+/// Packs `NOTE_GR_RECOVERY` (`(stage << 24) | (detail & 0x00ff_ffff)`).
+pub const fn gr_recovery_stage_note(stage: u8, detail: u32) -> u32 {
+    ((stage as u32) << 24) | (detail & 0x00ff_ffff)
+}
+
+/// Packs `NOTE_GR_RECOVERY` stage 3 (post-recovery hardware status summary).
+pub const fn gr_recovery_post_note(
+    gr_status: u32,
+    fecs_ctx: u32,
+    eng_status: u32,
+    preempt_reg: u32,
+) -> u32 {
+    let flags = (((gr_status != 0) as u32) << 20)
+        | (((fecs_ctx & 0x8000_0000 != 0) as u32) << 19)
+        | (((preempt_reg & (1 << 20) != 0) as u32) << 18)
+        | (((eng_status & 0x8000_0000 != 0) as u32) << 17);
+    gr_recovery_stage_note(GR_RECOVERY_STAGE_POST_STATE, flags | (gr_status & 0xffff))
+}
+
 pub(crate) const MAX_POLLS: u32 = 200_000;
 
 /// Netlist regions and floorsweep geometry replayed by `_nv033275rm` + `_nv033195rm`.
@@ -1208,6 +1252,22 @@ mod tests {
         assert_eq!(
             halt_err.writes.as_slice(),
             &[(FE_CTXSW_USER_STATE, 0x12), (FE_CTXSW_USER_STATE, 0x10)]
+        );
+    }
+
+    #[test]
+    fn gr_recovery_notes_pack_stages_and_post_state() {
+        assert_eq!(
+            gr_recovery_stage_note(
+                GR_RECOVERY_STAGE_TRIGGERED,
+                ((GrRecoveryTrigger::UvmEvict as u32) << 16) | 0x0002
+            ),
+            0x0101_0002
+        );
+        assert_eq!(gr_recovery_post_note(0, 0, 0, 0), 0x0300_0000);
+        assert_eq!(
+            gr_recovery_post_note(0x0100_0081, 0x8000_0001, 0x8000_0000, 0x0110_0000),
+            0x031e_0081
         );
     }
 }

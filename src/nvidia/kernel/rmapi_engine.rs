@@ -3884,6 +3884,33 @@ impl LiveEngine {
         self.flush_pascal_bar1()
     }
 
+    /// Global HUB + GPC TLB invalidation on Pascal (`all_va = true, all_pdb = true`).
+    #[inline(never)]
+    fn invalidate_pascal_all_tlb(&self) -> Result<(), i32> {
+        self.wait_pascal_mmu(0x00ff_0000)?;
+        let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
+            pdb_phys: 0,
+            pdb_is_sysmem: false,
+            all_va: true,
+            all_pdb: true,
+            replay_mode: 0,
+            sys_membar: true,
+            ack_type: 1,
+            cache_level: 0,
+        });
+        for op in &ops[..3] {
+            let MmioOp::Write32 { reg, val } = *op else {
+                return Err(-22);
+            };
+            let rc = unsafe { nv_rs_pci_write32(self.pci, u64::from(reg), val) };
+            if rc != 0 {
+                return Err(rc);
+            }
+        }
+        self.wait_pascal_mmu(1 << 15)?;
+        self.flush_pascal_bar1()
+    }
+
     /// Verify the reserved pool before making a BAR1 USERD base visible to PFIFO.
     #[inline(never)]
     fn bind_pascal_userd_bar1(&mut self, data: u64, bytes: u64) -> Result<(), i32> {
@@ -4473,8 +4500,10 @@ impl LiveEngine {
         {
             let reset_rc = unsafe { nv_rs_runtime_request_gr_reset(self.pci) };
             if reset_rc == 0 {
-                self.golden_shadow.clear_and_free();
-            } else {
+                if !self.has_gp107_graphics() {
+                    self.golden_shadow.clear_and_free();
+                }
+            } else if !self.has_gp107_graphics() {
                 for clk_reg in [0x40_988cu64, 0x41_a88c, 0x40_8a14] {
                     let v = self.rd32(clk_reg);
                     self.wr32(clk_reg, v | 0x10);
@@ -4505,25 +4534,29 @@ impl LiveEngine {
         if self.rd32(0x10_0e60) != 0 {
             self.wr32(0x10_0e60, 0x8000_0000);
         }
-        self.wr32(MMU_INVALIDATE_PDB_REG, 0);
-        self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
-        // Global HUB + GPC TLB invalidate + REPLAY_START_ACK_ALL so replayable faults
-        // are un-cancelled and all TLB entries are flushed.
-        self.wr32(MMU_INVALIDATE_REG, 0x8000_00d3);
-        for _ in 0..10_000 {
-            let v = self.rd32(MMU_INVALIDATE_REG);
-            if v == u32::MAX || v & 0x8000_0000 == 0 {
-                break;
+        if self.has_gp107_graphics() {
+            let _ = self.invalidate_pascal_all_tlb();
+        } else {
+            self.wr32(MMU_INVALIDATE_PDB_REG, 0);
+            self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
+            // Global HUB + GPC TLB invalidate + REPLAY_START_ACK_ALL so replayable faults
+            // are un-cancelled and all TLB entries are flushed.
+            self.wr32(MMU_INVALIDATE_REG, 0x8000_00d3);
+            for _ in 0..10_000 {
+                let v = self.rd32(MMU_INVALIDATE_REG);
+                if v == u32::MAX || v & 0x8000_0000 == 0 {
+                    break;
+                }
             }
-        }
-        self.wr32(MMU_INVALIDATE_REG, 0x8000_00c3);
-        for _ in 0..10_000 {
-            let v = self.rd32(MMU_INVALIDATE_REG);
-            if v == u32::MAX || v & 0x8000_0000 == 0 {
-                break;
+            self.wr32(MMU_INVALIDATE_REG, 0x8000_00c3);
+            for _ in 0..10_000 {
+                let v = self.rd32(MMU_INVALIDATE_REG);
+                if v == u32::MAX || v & 0x8000_0000 == 0 {
+                    break;
+                }
             }
+            self.flush_bus();
         }
-        self.flush_bus();
         self.arm_pgraph_irq();
 
         // 6. Preempt the runlist (`0x2638`) and re-enable scheduling (`0x2630`).
@@ -4562,6 +4595,171 @@ impl LiveEngine {
             self.rd32(0x40_9b00),
             self.rd32(0x2640),
         )
+    }
+
+    /// Pascal GR-only runtime engine recovery invoked when a dying GR TSG's teardown
+    /// preemption times out (e.g. `kill -9` on a non-preemptible spinning compute kernel).
+    /// Blocks only GR runlist scheduling, isolates GR0 in PFIFO, triggers GR-only reset +
+    /// FECS/GPCCS ACR reload + golden context rebuild on the runtime thread, clears PFIFO
+    /// fault/pending state, and verifies GR0 + `TSG_PREEMPT` return idle.
+    #[inline(never)]
+    fn recover_pascal_gr(
+        &mut self,
+        runlist: u32,
+        trigger: nv_rs_core::gpu::gr_golden::GrRecoveryTrigger,
+        group: u32,
+    ) -> NvStatus {
+        use nv_rs_core::gpu::gr_golden::{
+            gr_recovery_post_note, gr_recovery_stage_note, GR_RECOVERY_STAGE_RESET_RC,
+            GR_RECOVERY_STAGE_TRIGGERED, NOTE_GR_RECOVERY,
+        };
+        if !self.active || self.pci.is_null() {
+            return status::NOT_SUPPORTED;
+        }
+        let Some(gr_rl) = self.gp107_graphics.map(|r| r.graphics_runlist) else {
+            return status::NOT_SUPPORTED;
+        };
+        if runlist != gr_rl || (runlist as usize) >= MAX_RUNLISTS {
+            return status::NOT_SUPPORTED;
+        }
+        let rl_bit = 1u32 << (runlist & 31);
+        let sched = self.rd32(SCHED_DISABLE_REG);
+        if sched == u32::MAX {
+            return NvStatus(0x65);
+        }
+        unsafe {
+            nv_rs_bringup_note(
+                self.pci,
+                NOTE_GR_RECOVERY,
+                gr_recovery_stage_note(
+                    GR_RECOVERY_STAGE_TRIGGERED,
+                    ((trigger as u32) << 16) | (group & 0xffff),
+                ),
+            );
+        }
+
+        // 1. Block scheduling on GR runlist only (`0x2630`).
+        self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
+
+        // 2. Clear any latched HUB MMU fault status and PGRAPH exceptions.
+        let fstat = self.rd32(0x10_0e60);
+        if fstat != 0 && fstat != u32::MAX {
+            self.wr32(0x10_0e60, 0x8000_0000);
+        }
+        self.rc_clear_pgraph_exceptions();
+
+        // 3. Isolate GR0 in PFIFO (`0x2a30 + rl*4 = 0x100`) to abort pending ctxsw/preempt.
+        let eng_reg = 0x2a30u64 + u64::from(runlist & 31) * 4;
+        let saved_intr_en = self.rd32(0x2140);
+        if saved_intr_en == u32::MAX {
+            let cur_sched = self.rd32(SCHED_DISABLE_REG);
+            if cur_sched != u32::MAX {
+                self.wr32(SCHED_DISABLE_REG, cur_sched & !rl_bit);
+            }
+            return NvStatus(0x65);
+        }
+        self.wr32(0x2140, saved_intr_en & 0xefff_ffff);
+        self.wr32(eng_reg, 0x100);
+        for _ in 0..10_000 {
+            let fault_id = self.rd32(0x259c);
+            if fault_id == u32::MAX {
+                break;
+            }
+            if fault_id != 0 {
+                self.wr32(0x259c, fault_id);
+                break;
+            }
+            unsafe { nv_rs_os_busy_us(1) };
+        }
+        self.wr32(0x2140, saved_intr_en);
+
+        // 4. Reset GR0 only + replay non-ctx init + ACR FECS/GPCCS reload + golden ctx.
+        let reset_rc = unsafe { nv_rs_runtime_request_gr_reset(self.pci) };
+        unsafe {
+            nv_rs_bringup_note(
+                self.pci,
+                NOTE_GR_RECOVERY,
+                gr_recovery_stage_note(
+                    GR_RECOVERY_STAGE_RESET_RC,
+                    reset_rc.unsigned_abs().min(0x00ff_ffff),
+                ),
+            );
+        }
+
+        // 5. Clear FECS current ctx valid bit, PGRAPH exceptions, and PFIFO fault state.
+        let cur_ctx = self.rd32(0x40_9b00);
+        if cur_ctx != u32::MAX {
+            self.wr32(0x40_9b00, cur_ctx & 0x7fff_ffff);
+        }
+        self.rc_clear_pgraph_exceptions();
+        self.wr32(eng_reg, 0);
+        self.wr32(0x262c, rl_bit);
+        let fstat = self.rd32(0x10_0e60);
+        if fstat != 0 && fstat != u32::MAX {
+            self.wr32(0x10_0e60, 0x8000_0000);
+        }
+        let fid = self.rd32(0x259c);
+        if fid != 0 && fid != u32::MAX {
+            self.wr32(0x259c, fid);
+        }
+        let _ = self.invalidate_pascal_all_tlb();
+        self.arm_pgraph_irq();
+
+        // 6. Wait for TSG_PREEMPT pending bit to clear, preempt GR runlist, and unblock `0x2630`.
+        let _ = self.wait_teardown_mask_clear(TSG_PREEMPT_REG, 1 << 20);
+        self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
+        let _ = self.wait_teardown_mask_clear(RUNLIST_PREEMPT_REG, rl_bit);
+        let cur_sched = self.rd32(SCHED_DISABLE_REG);
+        if cur_sched != u32::MAX {
+            self.wr32(SCHED_DISABLE_REG, cur_sched & !rl_bit);
+        }
+        if (self.rd32(TSG_PREEMPT_REG) & (1 << 20)) != 0 {
+            let _ = self.wait_teardown_mask_clear(TSG_PREEMPT_REG, 1 << 20);
+        }
+
+        // 7. Acknowledge PFIFO interrupts and check post-recovery hardware state.
+        let rl_evt = self.rd32(0x2a00);
+        if rl_evt != 0 && rl_evt != u32::MAX {
+            self.wr32(0x2a00, rl_evt);
+        }
+        let fifo = self.rd32(0x2100);
+        if fifo != u32::MAX {
+            if (fifo & 1) != 0 {
+                let _ = self.rd32(0x252c);
+            }
+            let fifo_w1c = fifo & !0x4000_0000;
+            if fifo_w1c != 0 {
+                self.wr32(0x2100, fifo_w1c);
+            }
+        }
+        self.flush_bus();
+        let _ = nv_rs_core::gpu::gr_golden::wait_gr_idle(self);
+
+        let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
+        let eng_rl = self.rd32(eng_rl_reg);
+        if eng_rl != u32::MAX && (eng_rl & (1 << 20)) == 0 {
+            self.runlist_pending[runlist as usize] = [false; 2];
+        }
+        let gr_status = self.rd32(0x40_0700);
+        let fecs_ctx = self.rd32(0x40_9b00);
+        let eng_status = self.rd32(0x2640);
+        let preempt_reg = self.rd32(TSG_PREEMPT_REG);
+        unsafe {
+            nv_rs_bringup_note(
+                self.pci,
+                NOTE_GR_RECOVERY,
+                gr_recovery_post_note(gr_status, fecs_ctx, eng_status, preempt_reg),
+            );
+        }
+        if reset_rc == -95 {
+            return status::NOT_SUPPORTED;
+        }
+        if reset_rc == 0 && gr_status == 0 && preempt_reg != u32::MAX && (preempt_reg & (1 << 20)) == 0
+        {
+            status::OK
+        } else {
+            NvStatus(0x65)
+        }
     }
 
     /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`) and PGRAPH
@@ -5610,6 +5808,19 @@ impl Engine for LiveEngine {
             .tsg_gr_ctxs
             .iter()
             .any(|ctx| ctx.active && ctx.group_id == group))
+    }
+
+    fn recover_wedged_gr(
+        &mut self,
+        gpu: u32,
+        runlist: u32,
+        trigger: nv_rs_core::gpu::gr_golden::GrRecoveryTrigger,
+        group: u32,
+    ) -> NvStatus {
+        if !self.present(gpu) {
+            return status::NOT_SUPPORTED;
+        }
+        self.recover_pascal_gr(runlist, trigger, group)
     }
 
     fn gp107_write_compute_preemption(
@@ -6952,6 +7163,19 @@ impl Engine for LiveEnginePool {
         self.by_gpu(gpu)
             .ok_or(status::NOT_SUPPORTED)?
             .gp107_has_gr_main(gpu, group)
+    }
+
+    fn recover_wedged_gr(
+        &mut self,
+        gpu: u32,
+        runlist: u32,
+        trigger: nv_rs_core::gpu::gr_golden::GrRecoveryTrigger,
+        group: u32,
+    ) -> NvStatus {
+        self.by_gpu_mut(gpu)
+            .map_or(status::NOT_SUPPORTED, |engine| {
+                engine.recover_wedged_gr(gpu, runlist, trigger, group)
+            })
     }
 
     fn gp107_write_compute_preemption(

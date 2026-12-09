@@ -2283,12 +2283,17 @@ fn park_legacy_runtime(
         fn nv_rs_runtime_complete_clock_request(pci: *mut core::ffi::c_void, status: u32);
     }
     unsafe {
-        if clock.is_some() {
+        if clock.as_deref().is_some_and(|c| c.has_clock()) {
             nv_rs_runtime_set_clock_available(pci, true);
         }
         loop {
             match nv_rs_runtime_park_wait(pci) {
-                1 => nv_rs_runtime_gr_reset_complete(pci, -95),
+                1 => {
+                    let rc = clock
+                        .as_deref_mut()
+                        .map_or(-95, crate::gp107_firmware::RuntimeClockControl::reset_graphics_engine);
+                    nv_rs_runtime_gr_reset_complete(pci, rc);
+                }
                 2 => {
                     if nv_rs_rmapi_node_trylock() != 0 {
                         crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
@@ -2299,7 +2304,10 @@ fn park_legacy_runtime(
                 4 => {
                     let mut args = [0; 5];
                     let status = match clock.as_deref_mut() {
-                        Some(clock) if nv_rs_runtime_get_clock_request(pci, args.as_mut_ptr()) => {
+                        Some(clock)
+                            if clock.has_clock()
+                                && nv_rs_runtime_get_clock_request(pci, args.as_mut_ptr()) =>
+                        {
                             let status = clock.service(Some(args));
                             // The submitting ioctl still owns the node lock
                             // until completion. A stream of requests must not
@@ -2317,14 +2325,16 @@ fn park_legacy_runtime(
                 _ => return true,
             }
             if let Some(clock) = clock.as_deref_mut() {
-                // The node mutex also protects the PRAMIN window used by RM and UVM.
-                // An ioctl can hold it while waiting for its clock request, so a
-                // periodic tick must leave the deadline pending when the node is busy.
-                if nv_rs_rmapi_node_trylock() != 0 {
-                    if nv_rs_runtime_clock_tick_due(pci) {
-                        let _ = clock.service(None);
+                if clock.has_clock() {
+                    // The node mutex also protects the PRAMIN window used by RM and UVM.
+                    // An ioctl can hold it while waiting for its clock request, so a
+                    // periodic tick must leave the deadline pending when the node is busy.
+                    if nv_rs_rmapi_node_trylock() != 0 {
+                        if nv_rs_runtime_clock_tick_due(pci) {
+                            let _ = clock.service(None);
+                        }
+                        nv_rs_rmapi_node_unlock();
                     }
-                    nv_rs_rmapi_node_unlock();
                 }
                 if clock.service_requires_retirement() {
                     // Teardown owns any saved selector or operating point
@@ -2505,9 +2515,10 @@ fn try_gp107_signed_runtime(
         Err(error) => return Err(error),
     };
     note_gp107_firmware(pci, &firmware)?;
-    let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources, golden| {
-        serve_gp107_runtime(pci, profile, fb_bytes, resources, golden, None)
-    });
+    let result =
+        firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources, golden, control| {
+            serve_gp107_runtime(pci, profile, fb_bytes, resources, golden, control)
+        });
     note_gp107_retirement(pci);
     result.map(|()| true)
 }

@@ -195,24 +195,60 @@ impl Queues {
     }
 }
 
+/// Open SEC2 command/message queue session after the one-time INIT handshake.
+/// Keeping the initialized rings allows subsequent FECS/GPCCS ACR bootstraps
+/// after a runtime GR-only reset without re-reading the one-time INIT message.
+pub struct Session {
+    queues: Queues,
+    next_sequence: u8,
+}
+
+impl Session {
+    /// Consumes SEC2's one-time INIT message and performs the initial FECS/GPCCS
+    /// ACR bootstrap.
+    pub fn start(
+        io: &mut impl RegisterIo,
+        polls: usize,
+        mut wait: impl FnMut(),
+    ) -> Result<Self, Error> {
+        let queues = Queues::initialize(io, polls, &mut wait)?;
+        let mut session = Self {
+            queues,
+            next_sequence: 0,
+        };
+        session.bootstrap_graphics(io, polls, &mut wait)?;
+        Ok(session)
+    }
+
+    /// Sends ACR `BOOTSTRAP_FALCON` (with reset) for FECS and GPCCS over the
+    /// already-initialized SEC2 queues.
+    pub fn bootstrap_graphics(
+        &mut self,
+        io: &mut impl RegisterIo,
+        polls: usize,
+        mut wait: impl FnMut(),
+    ) -> Result<(), Error> {
+        for falcon in [GraphicsFalcon::Fecs, GraphicsFalcon::Gpccs] {
+            let sequence = self.next_sequence;
+            self.next_sequence = self.next_sequence.wrapping_add(1);
+            self.queues
+                .send(io, &bootstrap_command(falcon, sequence), polls, &mut wait)?;
+            self.queues
+                .receive(io, falcon, sequence, polls, &mut wait)?;
+        }
+        Ok(())
+    }
+}
+
 /// Requires exclusive access to SEC2 after ACR has installed the GP107 WPR.
 /// `wait` is supplied by the hardware owner. After an error the owner must
 /// stop the firmware before attempting to use the queues again.
 pub fn bootstrap_graphics(
     io: &mut impl RegisterIo,
     polls: usize,
-    mut wait: impl FnMut(),
+    wait: impl FnMut(),
 ) -> Result<(), Error> {
-    let queues = Queues::initialize(io, polls, &mut wait)?;
-    for (sequence, falcon) in [GraphicsFalcon::Fecs, GraphicsFalcon::Gpccs]
-        .into_iter()
-        .enumerate()
-    {
-        let sequence = sequence as u8;
-        queues.send(io, &bootstrap_command(falcon, sequence), polls, &mut wait)?;
-        queues.receive(io, falcon, sequence, polls, &mut wait)?;
-    }
-    Ok(())
+    Session::start(io, polls, wait).map(|_| ())
 }
 
 #[cfg(test)]
@@ -275,12 +311,15 @@ mod tests {
                     self.position += 4;
                 }
                 CMD_HEAD => {
-                    let start = (self.command_head - EMEM_BASE) as usize;
-                    let id = 2 + self.started;
+                    let start = (value - 16 - EMEM_BASE) as usize;
+                    let id = 2 + (self.started & 1);
                     assert_eq!(
                         &self.memory[start..start + 16],
                         &[8, 16, 3, self.started, 0, 0, 0, 0, 0, 0, 0, 0, id, 0, 0, 0]
                     );
+                    if self.message_head + 16 + 4 > EMEM_BASE + 0x100 {
+                        self.message_head = EMEM_BASE + 0x80;
+                    }
                     let message = (self.message_head - EMEM_BASE) as usize;
                     self.memory[message..message + 16].copy_from_slice(&[
                         8,
@@ -300,7 +339,7 @@ mod tests {
                         0,
                         0,
                     ]);
-                    self.started += 1;
+                    self.started = self.started.wrapping_add(1);
                     self.message_head += 16;
                     self.command_head = value;
                 }
@@ -343,5 +382,21 @@ mod tests {
             bootstrap_graphics(&mut controller, 2, || {}),
             Err(Error::Timeout)
         );
+    }
+
+    #[test]
+    fn gp107_sec2_session_rebootstraps_across_ring_wraps() {
+        let mut controller = Sec2::new();
+        let mut session = Session::start(&mut controller, 10, || {}).expect("initial boot");
+        assert_eq!(controller.started, 2);
+        assert_eq!(controller.message_tail, controller.message_head);
+        for round in 1..=6u8 {
+            assert_eq!(
+                session.bootstrap_graphics(&mut controller, 10, || {}),
+                Ok(())
+            );
+            assert_eq!(controller.started, 2 + round * 2);
+            assert_eq!(controller.message_tail, controller.message_head);
+        }
     }
 }

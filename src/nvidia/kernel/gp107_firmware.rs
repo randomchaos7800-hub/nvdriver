@@ -1088,32 +1088,54 @@ fn start_falcon(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i32> {
 }
 
 #[inline(never)]
-fn verify_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
+fn note_sec2_error(guard: &mut LockedGpuRegisters, error: gp107_sec2::Error) -> Result<i32, i32> {
     let pci = guard.pci_token();
     let note = |step, value| unsafe { nv_rs_bringup_note(pci, step, value) };
+    let (stage, reason) = match error {
+        gp107_sec2::Error::Io(status) => (1, status.0),
+        gp107_sec2::Error::Malformed => (2, 0),
+        gp107_sec2::Error::Timeout => (3, 0),
+        gp107_sec2::Error::Rejected(gp107_acr::BootstrapReplyError::UnexpectedReply) => (4, 0),
+        gp107_sec2::Error::Rejected(gp107_acr::BootstrapReplyError::Firmware(code)) => (5, code),
+    };
+    note(0x4c47_0040, stage);
+    note(0x4c47_0041, reason);
+    note(0x4c47_0042, guard.read(SEC2 + 0x100)?);
+    note(0x4c47_0043, guard.read(SEC2 + 0xa30)?);
+    note(0x4c47_0044, guard.read(SEC2 + 0xa34)?);
+    Ok(if stage == 3 { -110 } else { -5 })
+}
+
+#[inline(never)]
+fn sec2_bootstrap_graphics(
+    guard: &mut LockedGpuRegisters,
+    sec2: &mut gp107_sec2::Session,
+) -> Result<(), i32> {
+    if let Err(error) =
+        sec2.bootstrap_graphics(guard, 250, || unsafe { nv_rs_os_schedule_tick() })
+    {
+        return Err(note_sec2_error(guard, error)?);
+    }
+    unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0045, 2) };
+    Ok(())
+}
+
+#[inline(never)]
+fn verify_graphics_falcons(
+    guard: &mut LockedGpuRegisters,
+) -> Result<(usize, gp107_sec2::Session), i32> {
+    let pci = guard.pci_token();
     guard.write(SEC2 + 0x014, u32::MAX)?;
     start_falcon(guard, SEC2)?;
-    let seq = gp107_sec2::bootstrap_graphics(guard, 250, || unsafe { nv_rs_os_schedule_tick() });
-    if let Err(error) = seq {
-        let (stage, reason) = match error {
-            gp107_sec2::Error::Io(status) => (1, status.0),
-            gp107_sec2::Error::Malformed => (2, 0),
-            gp107_sec2::Error::Timeout => (3, 0),
-            gp107_sec2::Error::Rejected(gp107_acr::BootstrapReplyError::UnexpectedReply) => (4, 0),
-            gp107_sec2::Error::Rejected(gp107_acr::BootstrapReplyError::Firmware(code)) => {
-                (5, code)
-            }
+    let session =
+        match gp107_sec2::Session::start(guard, 250, || unsafe { nv_rs_os_schedule_tick() }) {
+            Ok(session) => session,
+            Err(error) => return Err(note_sec2_error(guard, error)?),
         };
-        note(0x4c47_0040, stage);
-        note(0x4c47_0041, reason);
-        note(0x4c47_0042, guard.read(SEC2 + 0x100)?);
-        note(0x4c47_0043, guard.read(SEC2 + 0xa30)?);
-        note(0x4c47_0044, guard.read(SEC2 + 0xa34)?);
-        return Err(if stage == 3 { -110 } else { -5 });
-    }
-    note(0x4c47_0045, 2);
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_0045, 2) };
 
-    start_graphics_falcons(guard)
+    let main_bytes = start_graphics_falcons(guard)?;
+    Ok((main_bytes, session))
 }
 
 #[inline(never)]
@@ -2126,29 +2148,52 @@ pub(crate) fn prepare_runtime_clock(
     Ok((firmware, RuntimeClockBoard(board)))
 }
 
+enum GraphicsBootstrap<'runtime> {
+    Pmu(&'runtime mut pmu::Session),
+    Sec2(&'runtime mut gp107_sec2::Session),
+}
+
 pub(crate) struct RuntimeClockControl<'lease, 'runtime> {
     lease: &'lease GpuLease,
-    session: &'runtime mut pmu::Session,
-    clock: &'runtime mut pmu::RuntimeClock,
+    bootstrap: GraphicsBootstrap<'runtime>,
+    clock: Option<&'runtime mut pmu::RuntimeClock>,
+    graphics: &'lease NonContextInit,
+    scratch_instance: u64,
+    scratch_data: u64,
+    graphics_runlist: u32,
+    context_bytes: usize,
     aperture_to_restore: Option<u32>,
 }
 
 impl RuntimeClockControl<'_, '_> {
+    pub(crate) fn has_clock(&self) -> bool {
+        self.clock.is_some()
+    }
+
     pub(crate) fn service_requires_retirement(&mut self) -> bool {
-        self.aperture_to_restore.is_some() || self.session.rollback_requires_retirement(self.clock)
+        self.aperture_to_restore.is_some()
+            || match (&mut self.bootstrap, &mut self.clock) {
+                (GraphicsBootstrap::Pmu(session), Some(clock)) => {
+                    session.rollback_requires_retirement(clock)
+                }
+                _ => false,
+            }
     }
 
     pub(crate) fn service(&mut self, request: Option<[u32; 5]>) -> u32 {
+        let (GraphicsBootstrap::Pmu(session), Some(clock)) =
+            (&mut self.bootstrap, &mut self.clock)
+        else {
+            return 0x56;
+        };
         if let Some([client, handle, _, _, destroy]) = request {
             if destroy != 0 {
-                return self
-                    .clock
-                    .destroy(client, handle)
-                    .err()
-                    .map_or(0, |status| status.0);
+                return clock.destroy(client, handle).err().map_or(0, |status| status.0);
             }
         }
-        if self.aperture_to_restore.is_some() || (request.is_some() && self.clock.has_pending_rollback()) {
+        if self.aperture_to_restore.is_some()
+            || (request.is_some() && clock.has_pending_rollback())
+        {
             return 0x40;
         }
         unsafe extern "C" {
@@ -2176,16 +2221,14 @@ impl RuntimeClockControl<'_, '_> {
                 return 0xffff;
             }
         };
-        let result = self
-            .session
-            .service_runtime_clock(&mut aperture, self.clock, request);
+        let result = session.service_runtime_clock(&mut aperture, clock, request);
         let original = aperture.original;
         if let Err(error) = aperture.close() {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01bc, error as u32) };
             self.aperture_to_restore = Some(original);
             return 0xffff;
         }
-        if self.session.failed_at_default_clocks(self.clock) {
+        if session.failed_at_default_clocks(clock) {
             // A read-only PMU failure can leave the original operating point
             // intact. Future boost requests take the default-clock no-op path.
             unsafe { nv_rs_runtime_set_clock_available(pci, false) };
@@ -2193,45 +2236,180 @@ impl RuntimeClockControl<'_, '_> {
         }
         result.err().map_or(0, |status| status.0)
     }
+
+    /// Resets only GR0 (`NV_PMC_ENABLE` PTOP mask, never PFIFO), replays non-context GR init,
+    /// re-bootstraps FECS & GPCCS via the active ACR session (PMU RTOS or SEC2), and rebuilds
+    /// the golden context on the resident scratch instance block.
+    #[inline(never)]
+    pub(crate) fn reset_graphics_engine(&mut self) -> i32 {
+        if self.aperture_to_restore.is_some() {
+            return -5;
+        }
+        let pci = self.lease.pci_token();
+        let mut guard = match unsafe { self.lease.lock_register_io() } {
+            Ok(guard) => guard,
+            Err(error) => return error,
+        };
+        let mut aperture = match Aperture::open(&mut guard) {
+            Ok(aperture) => aperture,
+            Err(error) => return error,
+        };
+        let original = aperture.original;
+        let result = reset_graphics_engine_inner(
+            &mut aperture,
+            &mut self.bootstrap,
+            self.graphics,
+            self.scratch_instance,
+            self.scratch_data,
+            self.graphics_runlist,
+            self.context_bytes,
+        );
+        if let Err(error) = aperture.close() {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01bc, error as u32) };
+            self.aperture_to_restore = Some(original);
+            return error;
+        }
+        result.err().unwrap_or(0)
+    }
+}
+
+#[inline(never)]
+fn reset_graphics_engine_inner(
+    aperture: &mut Aperture<'_>,
+    bootstrap: &mut GraphicsBootstrap<'_>,
+    graphics: &NonContextInit,
+    scratch_instance: u64,
+    scratch_data: u64,
+    graphics_runlist: u32,
+    context_bytes: usize,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::gr_golden::{
+        gr_recovery_stage_note, inst_block_word_vidmem, FECS_METHOD_BIND, FECS_METHOD_GOLDEN_SAVE,
+        GR_RECOVERY_STAGE_FW_ERR, GR_RECOVERY_STAGE_FW_OK, NOTE_GR_RECOVERY,
+    };
+
+    let pci = aperture.guard.pci_token();
+    let note_err = |step: u8, err: i32| -> i32 {
+        let detail = ((step as u32) << 16) | err.unsigned_abs().min(0xffff);
+        unsafe {
+            nv_rs_bringup_note(
+                pci,
+                NOTE_GR_RECOVERY,
+                gr_recovery_stage_note(GR_RECOVERY_STAGE_FW_ERR, detail),
+            );
+        }
+        err
+    };
+    if scratch_instance == 0
+        || scratch_data == 0
+        || !(0x1000..=CONTEXT_LIMIT).contains(&context_bytes)
+        || context_bytes & 3 != 0
+    {
+        return Err(note_err(1, -22));
+    }
+
+    let graphics_mask = engine_pmc_mask(aperture.guard, 0).map_err(|e| note_err(2, e))?;
+    (|| -> Result<(), i32> {
+        masked_write(aperture.guard, PMC_ENABLE, graphics_mask, 0)?;
+        let _ = aperture.guard.read(PMC_ENABLE)?;
+        unsafe { nv_rs_os_busy_us(1000) };
+        masked_write(aperture.guard, PMC_ENABLE, graphics_mask, graphics_mask)?;
+        let _ = aperture.guard.read(PMC_ENABLE)?;
+        unsafe { nv_rs_os_busy_us(1000) };
+        aperture.guard.write(0x70000, 1)?;
+        wait_register(aperture.guard, 0x70000, |value| value & 3 == 0)
+    })()
+    .map_err(|e| note_err(3, e))?;
+
+    let _ = graphics.initialize(aperture.guard).map_err(|e| note_err(4, e))?;
+    match bootstrap {
+        GraphicsBootstrap::Pmu(session) => session.start_graphics(aperture),
+        GraphicsBootstrap::Sec2(sec2) => sec2_bootstrap_graphics(aperture.guard, sec2),
+    }
+    .map_err(|e| note_err(5, e))?;
+    let main_bytes = start_graphics_falcons(aperture.guard).map_err(|e| note_err(6, e))?;
+    if main_bytes != context_bytes {
+        return Err(note_err(6, -5));
+    }
+
+    // Clear PFIFO TRIGGER_MMU_FAULT(gr_rl) before FECS accesses the scratch PDB/context.
+    aperture
+        .guard
+        .write(0x2a30 + (graphics_runlist & 31) * 4, 0)
+        .map_err(|e| note_err(7, e))?;
+    (|| -> Result<(), i32> {
+        aperture.guard.write(0x70000, 1)?;
+        wait_register(aperture.guard, 0x70000, |value| value & 2 == 0)?;
+        reset_context_switch(aperture.guard)?;
+        aperture.guard.write(0x40802c, 1)?;
+        invalidate_context_table(aperture.guard, scratch_instance + PAGE, false)?;
+        let instance_word = inst_block_word_vidmem(scratch_instance);
+        context_method(aperture.guard, FECS_METHOD_BIND, instance_word, 0x10, 0x20)?;
+        aperture.write(scratch_data + 0x1c, 1)?;
+        if aperture.read(scratch_data + 0x1c)? != 1 {
+            return Err(-5);
+        }
+        graphics.initialize_context(aperture.guard, GRAPHICS_VA + GOLDEN_BUFFER_OFFSET as u64)?;
+        context_method(
+            aperture.guard,
+            FECS_METHOD_GOLDEN_SAVE,
+            instance_word,
+            1,
+            2,
+        )?;
+        masked_write(aperture.guard, FECS + 0xb00, 0x8000_0000, 0)
+    })()
+    .map_err(|e| note_err(8, e))?;
+
+    aperture
+        .guard
+        .write(0x400100, u32::MAX)
+        .and_then(|()| masked_write(aperture.guard, 0x400500, 0x0001_0001, 0x0001_0001))
+        .map_err(|e| note_err(9, e))?;
+    unsafe {
+        nv_rs_bringup_note(
+            pci,
+            NOTE_GR_RECOVERY,
+            gr_recovery_stage_note(GR_RECOVERY_STAGE_FW_OK, main_bytes as u32),
+        );
+    }
+    Ok(())
 }
 
 impl PreparedFirmware {
     /// Run with the verified golden context and its globals resident. The
     /// callback owns runtime BAR1 and must return only after unpublishing it.
     #[inline(never)]
-    pub(crate) fn run_runtime(
+    pub(crate) fn run_runtime<'lease>(
         self,
-        lease: &GpuLease,
+        lease: &'lease GpuLease,
         shadow: u64,
         fb_bytes: u64,
-        graphics: &NonContextInit,
-        run: impl FnOnce(&Gp107RuntimeResources, Option<ImageBuffer>) -> Result<(), Gp107RuntimeError>,
+        graphics: &'lease NonContextInit,
+        run: impl FnOnce(
+            &Gp107RuntimeResources,
+            Option<ImageBuffer>,
+            Option<&mut RuntimeClockControl<'lease, '_>>,
+        ) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), i32> {
-        self.run_runtime_inner(
-            lease,
-            shadow,
-            fb_bytes,
-            graphics,
-            None,
-            |resources, golden, _| run(resources, golden),
-        )
-        .map_err(|err| match err {
-            Gp107ClockRunError::Fallback(error) | Gp107ClockRunError::Fatal(error) => error,
-        })
+        self.run_runtime_inner(lease, shadow, fb_bytes, graphics, None, run)
+            .map_err(|err| match err {
+                Gp107ClockRunError::Fallback(error) | Gp107ClockRunError::Fatal(error) => error,
+            })
     }
 
     #[inline(never)]
-    pub(crate) fn run_runtime_with_clock(
+    pub(crate) fn run_runtime_with_clock<'lease>(
         self,
-        lease: &GpuLease,
+        lease: &'lease GpuLease,
         shadow: u64,
         fb_bytes: u64,
-        graphics: &NonContextInit,
+        graphics: &'lease NonContextInit,
         board: &RuntimeClockBoard,
         run: impl FnOnce(
             &Gp107RuntimeResources,
             Option<ImageBuffer>,
-            &mut RuntimeClockControl<'_, '_>,
+            &mut RuntimeClockControl<'lease, '_>,
         ) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), Gp107ClockRunError> {
         self.run_runtime_inner(
@@ -2251,17 +2429,17 @@ impl PreparedFirmware {
     }
 
     #[inline(never)]
-    fn run_runtime_inner(
+    fn run_runtime_inner<'lease>(
         self,
-        lease: &GpuLease,
+        lease: &'lease GpuLease,
         shadow: u64,
         fb_bytes: u64,
-        graphics: &NonContextInit,
+        graphics: &'lease NonContextInit,
         board: Option<&RuntimeClockBoard>,
         run: impl FnOnce(
             &Gp107RuntimeResources,
             Option<ImageBuffer>,
-            Option<&mut RuntimeClockControl<'_, '_>>,
+            Option<&mut RuntimeClockControl<'lease, '_>>,
         ) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), Gp107ClockRunError> {
         use Gp107ClockRunError::{Fallback, Fatal};
@@ -2340,14 +2518,38 @@ impl PreparedFirmware {
             .map_err(Gp107RuntimeError::Clean)
             .and_then(|resources| {
                 let golden = cycle.state.golden_image.take();
-                let mut control = cycle.clock.as_mut().and_then(|clock| {
-                    cycle.pmu.as_mut().map(|session| RuntimeClockControl {
+                let (scratch_instance, scratch_data, graphics_runlist, context_bytes) = cycle
+                    .state
+                    .channel
+                    .as_ref()
+                    .map_or((0, 0, resources.graphics_runlist, 0), |ch| {
+                        (ch.instance, ch.data, ch.runlist, cycle.state.context_bytes)
+                    });
+                let mut control = if let Some(session) = cycle.pmu.as_mut() {
+                    Some(RuntimeClockControl {
                         lease,
-                        session: session.get(),
-                        clock,
+                        bootstrap: GraphicsBootstrap::Pmu(session.get()),
+                        clock: cycle.clock.as_mut(),
+                        graphics,
+                        scratch_instance,
+                        scratch_data,
+                        graphics_runlist,
+                        context_bytes,
                         aperture_to_restore: None,
                     })
-                });
+                } else {
+                    cycle.state.sec2.as_mut().map(|sec2| RuntimeClockControl {
+                        lease,
+                        bootstrap: GraphicsBootstrap::Sec2(sec2),
+                        clock: None,
+                        graphics,
+                        scratch_instance,
+                        scratch_data,
+                        graphics_runlist,
+                        context_bytes,
+                        aperture_to_restore: None,
+                    })
+                };
                 let result = run(&resources, golden, control.as_mut());
                 aperture_to_restore = control.and_then(|control| control.aperture_to_restore);
                 result
@@ -2739,6 +2941,7 @@ struct AcrState {
     global_bytes: usize,
     floorsweeping: Option<nv_rs_core::rmapi::gpu::GrFloorsweeping>,
     pes_masks: Option<nv_rs_core::gpu::pascal_sm_order::PesMasks>,
+    sec2: Option<gp107_sec2::Session>,
 }
 
 /// GPU allocations borrowed from the active firmware transaction. The RM
@@ -2866,7 +3069,9 @@ fn start_graphics(
         pmu.start_graphics(aperture)?;
         start_graphics_falcons(aperture.guard)?
     } else {
-        verify_graphics_falcons(aperture.guard)?
+        let (bytes, sec2) = verify_graphics_falcons(aperture.guard)?;
+        state.sec2 = Some(sec2);
+        bytes
     };
     state.golden_image = Some(verify_context_transfer(
         aperture, channel, main_bytes, graphics,
