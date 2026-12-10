@@ -2486,10 +2486,10 @@ fn serve_gp107_runtime(
             crate::gp102_events::start(pci);
         }
         let park_res = park_legacy_runtime(pci, clock);
-        if gp102 {
-            crate::gp102_events::stop(pci);
-        }
         let lost = !matches!(park_res, Ok(true));
+        if gp102 {
+            crate::gp102_events::stop(pci, lost);
+        }
         let retired = crate::rmapi_node::deactivate_runtime_checked(pci, lost)
             .map_err(Gp107RuntimeError::Uncertain);
         match park_res {
