@@ -2736,7 +2736,10 @@ pub(crate) unsafe fn legacy_bar1_retained(pci: *mut core::ffi::c_void) -> bool {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(), i32> {
-    unsafe { deactivate_runtime_checked(pci, false) }
+    match unsafe { deactivate_runtime_checked(pci, false) } {
+        Err(-19) => Ok(()),
+        other => other,
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2761,6 +2764,7 @@ pub(crate) unsafe fn deactivate_runtime_checked(
             }
             nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
             nv_rs_rmapi_node_lock();
+            crate::gp102_events::release_stopped(pci);
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             let gp107 = engines.by_gpu(gpu_id).is_some_and(|engine| engine.has_gp107_graphics());
             let node_ptr = RMAPI_NODE_PTR;
@@ -2804,7 +2808,16 @@ pub(crate) unsafe fn deactivate_runtime_checked(
             }
             return stopped;
         }
-        Ok(())
+        // No GPU id any more (removed): only a stopped GP102 event slot can be left to free,
+        // in the same lock order as above.
+        if crate::gp102_events::awaits_release(pci) {
+            nv_rs_rm_api_unlock();
+            nv_rs_rmapi_node_lock();
+            crate::gp102_events::release_stopped(pci);
+            nv_rs_rmapi_node_unlock();
+            nv_rs_rm_api_lock();
+        }
+        Err(-19)
     }
 }
 
