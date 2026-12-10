@@ -11204,7 +11204,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_PERF_BOOST
-                if entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id) =>
+                if entry.kind == Kind::Subdevice
+                    && self.engine.has_cuda_boost_provider(entry.gpu_id) =>
             {
                 self.gp107_perf_boost(entry.gpu_id, object, params)
             }
