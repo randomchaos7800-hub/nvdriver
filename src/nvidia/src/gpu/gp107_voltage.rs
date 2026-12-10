@@ -6,6 +6,7 @@
 //! has a different layout from the host object and the GV100 serializer.
 
 use super::{pmu_pmgr::write_boardobjgrp_e32_header, rom_bit};
+use crate::le;
 use nv_rs_abi::NvStatus;
 
 const CLASS_DEVICE: u8 = 0x13;
@@ -396,11 +397,6 @@ pub fn serialize_groups(rom: &[u8], out: &mut [u8]) -> Result<(), NvStatus> {
     Ok(())
 }
 
-fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, NvStatus> {
-    let pair = bytes.get(offset..offset + 2).ok_or_else(invalid)?;
-    Ok(u16::from_le_bytes([pair[0], pair[1]]))
-}
-
 /// Assemble a runtime VBIOS image from a raw PROM dump by walking the PCI ROM /
 /// NPDS / NPDE image chain and placing the first `0xe0` extension image right
 /// after image 0 (skipping any `0x03` UEFI image), matching Linux v6.8 Nouveau
@@ -413,11 +409,11 @@ pub fn assemble_prom_image(prom: &[u8], out: &mut [u8]) -> Result<usize, NvStatu
     let mut saw_last = false;
 
     for idx in 0..16 {
-        let sig = read_u16(prom, base)?;
+        let sig = le::get::u16(prom, base).ok_or_else(invalid)?;
         if !matches!(sig, 0xaa55 | 0xbb77 | 0x4e56) {
             return Err(invalid());
         }
-        let pcir_rel = usize::from(read_u16(prom, base + 0x18)?);
+        let pcir_rel = usize::from(le::get::u16(prom, base + 0x18).ok_or_else(invalid)?);
         if pcir_rel == 0 {
             return Err(invalid());
         }
@@ -426,8 +422,8 @@ pub fn assemble_prom_image(prom: &[u8], out: &mut [u8]) -> Result<usize, NvStatu
         if !matches!(&header[..4], b"PCIR" | b"RGIS" | b"NPDS") {
             return Err(invalid());
         }
-        let hdr_len = usize::from(u16::from_le_bytes([header[0x0a], header[0x0b]]));
-        let mut size = usize::from(u16::from_le_bytes([header[0x10], header[0x11]])) * 512;
+        let hdr_len = usize::from(le::idx::u16(header, 0x0a));
+        let mut size = usize::from(le::idx::u16(header, 0x10)) * 512;
         let image_type = header[0x14];
         let mut last = header[0x15] & 0x80 != 0;
 
@@ -440,7 +436,7 @@ pub fn assemble_prom_image(prom: &[u8], out: &mut [u8]) -> Result<usize, NvStatu
             && let Some(npde_hdr) = prom.get(npde..npde + 12)
             && &npde_hdr[..4] == b"NPDE"
         {
-            size = usize::from(u16::from_le_bytes([npde_hdr[8], npde_hdr[9]])) * 512;
+            size = usize::from(le::idx::u16(npde_hdr, 8)) * 512;
             last = npde_hdr[10] & 0x80 != 0;
         }
 
@@ -469,16 +465,9 @@ pub fn assemble_prom_image(prom: &[u8], out: &mut [u8]) -> Result<usize, NvStatu
     if total > out.len() {
         return Err(NvStatus::INSUFFICIENT_RESOURCES);
     }
-    for (dst, &src) in out[..image0_size].iter_mut().zip(&prom[..image0_size]) {
-        *dst = core::hint::black_box(src);
-    }
+    le::idx::copy(&mut out[..image0_size], &prom[..image0_size]);
     if let Some(addr) = imaged_addr {
-        for (dst, &src) in out[image0_size..total]
-            .iter_mut()
-            .zip(&prom[addr..total_end])
-        {
-            *dst = core::hint::black_box(src);
-        }
+        le::idx::copy(&mut out[image0_size..total], &prom[addr..total_end]);
     }
     Ok(total)
 }
