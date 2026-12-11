@@ -1840,16 +1840,40 @@ struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *owner)
 
 static int gp107_diagnostic_open(struct nv_rs_gpu_owner *owner)
 {
-    int status = -EBUSY;
+    struct nv_rs_pci *pci;
+    int status;
     bool first_open = false;
 
-    if (!mutex_trylock(&owner->diagnostic_open_lock))
+    if (smp_load_acquire(&owner->runtime_draining) ||
+        smp_load_acquire(&owner->aer_recovering))
         return -EBUSY;
+    pci = nv_rs_gpu_owner_pci_get(owner);
+    if (!pci)
+        return -ENODEV;
+    if (nv_rs_gp107_runtime_quarantined(pci)) {
+        nv_rs_pci_put(pci);
+        return -EIO;
+    }
+    /* Acquire the runtime-PM power reference BEFORE diagnostic_open_lock,
+     * matching nv_rs_gpu_owner_runtime_start()'s lock order. If the GPU is
+     * runtime-suspended with RESTART_RUNTIME, resume runs before we hold
+     * diagnostic_open_lock so runtime_start() does not fail trylock against
+     * this thread; holding the power reference then keeps the device active
+     * across nv_rs_gpu_first_open() while diagnostic_open_lock keeps worker
+     * startup excluded until first-open returns. */
+    status = nv_rs_pci_power_get(pci);
+    if (status) {
+        nv_rs_pci_put(pci);
+        return status;
+    }
+    status = -EBUSY;
+    if (!mutex_trylock(&owner->diagnostic_open_lock))
+        goto out_power;
     if (!mutex_trylock(&owner->runtime_lock))
         goto out;
     if (!smp_load_acquire(&owner->runtime_draining) &&
         !smp_load_acquire(&owner->aer_recovering)) {
-        if (nv_rs_gp107_runtime_quarantined(owner->pci))
+        if (nv_rs_gp107_runtime_quarantined(pci))
             status = -EIO;
         else if (smp_load_acquire(&owner->runtime_started))
             status = smp_load_acquire(&owner->runtime_stopping) ? -EBUSY : 0;
@@ -1864,6 +1888,9 @@ static int gp107_diagnostic_open(struct nv_rs_gpu_owner *owner)
     }
 out:
     mutex_unlock(&owner->diagnostic_open_lock);
+out_power:
+    nv_rs_pci_power_put(pci);
+    nv_rs_pci_put(pci);
     return status;
 }
 
