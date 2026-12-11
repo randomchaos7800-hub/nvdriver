@@ -2881,10 +2881,7 @@ impl<A: RmAlloc> Table<A> {
             if result != status::OK {
                 return result;
             }
-        } else if matches!(
-            request.class,
-            CLASS_NVDEC | CLASS_NVENC_GP104 | CLASS_NVENC
-        ) {
+        } else if matches!(request.class, CLASS_NVDEC | CLASS_NVENC_GP104 | CLASS_NVENC) {
             let result =
                 engine.video_object_alloc(ch_gpu, ch_id, runlist, ch_instance, request.class);
             if result != status::OK {
