@@ -3890,13 +3890,13 @@ impl<A: RmAlloc> Table<A> {
             Ok(has_main) => has_main,
             Err(status) => return status,
         };
+        if self.has_retired_gp107_group(gpu, group.id) {
+            return status::INVALID_STATE;
+        }
         let mut result = status::OK;
         let mut restore_failed = false;
         let mut mode_unverified = group.compute_preemption_unverified;
         let mode_applied = if has_main {
-            if self.has_retired_gp107_group(gpu, group.id) {
-                return status::INVALID_STATE;
-            }
             let mut disabled = 0;
             if group.in_use {
                 result = engine.runlist_wait(gpu, group.runlist);
@@ -4375,7 +4375,8 @@ impl<A: RmAlloc> Table<A> {
         for ch in self.channels.iter().flatten() {
             if ch.gpu == gpu && ch.instance.address == instance_address {
                 if ch.retire_pending {
-                    let (chid, group_id, runlist) = (ch.id, ch.retire_group?, ch.runlist);
+                    let (chid, group_id, runlist) =
+                        (ch.id, ch.retire_group.unwrap_or(0), ch.runlist);
                     self.reap_retired_channels(engine, gpu, runlist);
                     return Some((chid, group_id, runlist, 0));
                 }
@@ -5083,23 +5084,48 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         if several && !skip_hardware_stop && (!gp107 || removal_confirmed) {
+            let can_restore_pending = gp107
+                && removal_confirmed
+                && !group_id.is_some_and(|gid| self.has_retired_gp107_group(gpu, gid))
+                && self
+                    .group(client, group_handle)
+                    .is_some_and(|group| !group.compute_preemption_unverified)
+                && !self
+                    .members(client, group_handle)
+                    .any(|member| member.uvm_stop_pending);
             let mut failed_restore = false;
             self.for_each_member_in_order(client, group_handle, count, |member| {
                 engine.channel_status(gpu, member.id);
-                if member.enabled
-                    && !member.uvm_stop_pending
-                    && member.id != id
-                    && engine.enable(gpu, member.id) != status::OK
-                    && gp107
-                {
-                    member.enabled = false;
-                    member.enable_staged = false;
-                    member.restore_enable_pending = true;
-                    failed_restore = true;
+                if member.id != id && !member.uvm_stop_pending {
+                    if member.enabled {
+                        if engine.enable(gpu, member.id) != status::OK && gp107 {
+                            member.enabled = false;
+                            member.enable_staged = false;
+                            member.restore_enable_pending = true;
+                            failed_restore = true;
+                        }
+                    } else if can_restore_pending && member.restore_enable_pending {
+                        if engine.enable(gpu, member.id) == status::OK {
+                            member.enabled = true;
+                            member.enable_staged = true;
+                            member.restore_enable_pending = false;
+                        } else {
+                            failed_restore = true;
+                        }
+                    }
                 }
             });
-            if failed_restore && let Some(group) = self.group_mut(client, group_handle) {
-                group.compute_preemption_restore_pending = true;
+            if failed_restore {
+                if let Some(group) = self.group_mut(client, group_handle) {
+                    group.compute_preemption_restore_pending = true;
+                }
+            } else if can_restore_pending
+                && !self
+                    .members(client, group_handle)
+                    .any(|member| member.restore_enable_pending)
+                && let Some(group) = self.group_mut(client, group_handle)
+            {
+                group.compute_preemption_restore_pending = false;
             }
             if let Some(group_id) = group_id {
                 let _ = engine.preempt_group(gpu, group_id, false, None);
@@ -5955,6 +5981,7 @@ mod unit_tests {
     }
 
     struct ScheduleRetryEngine {
+        gp107_ramfc: bool,
         fail_submit: Option<NvStatus>,
         fail_first_preempt: bool,
         gr_reset_busy: bool,
@@ -5976,6 +6003,7 @@ mod unit_tests {
     impl ScheduleRetryEngine {
         fn new(fail_submit: Option<NvStatus>) -> Self {
             Self {
+                gp107_ramfc: false,
                 fail_submit,
                 fail_first_preempt: false,
                 gr_reset_busy: false,
@@ -5999,6 +6027,9 @@ mod unit_tests {
     impl Engine for ScheduleRetryEngine {
         fn present(&self, _: u32) -> bool {
             true
+        }
+        fn uses_gp107_ramfc(&self, _: u32) -> bool {
+            self.gp107_ramfc
         }
         fn kernel_ids(&mut self, _: u32) -> KernelIds {
             KernelIds {
@@ -6696,10 +6727,9 @@ mod unit_tests {
             on_runlist: false,
             ..base
         });
-        table
-            .group_mut(client, group)
-            .unwrap()
-            .compute_preemption_restore_pending = true;
+        let state = table.group_mut(client, group).unwrap();
+        state.in_use = true;
+        state.compute_preemption_restore_pending = true;
 
         let mut engine = crate::rmapi::channel_tests::RecordingEngine::default();
         engine.gp107_ramfc = true;
@@ -6775,6 +6805,233 @@ mod unit_tests {
             ["enable ch=3"]
         );
         assert!(table.channel(client, channel + 3).unwrap().enabled);
+    }
+
+    #[test]
+    fn gp107_no_main_set_preemption_respects_unconfirmed_stop() {
+        let (client, group, child_a) = (0xc1, 0xa06c, 0xc06f);
+        let sibling_b = child_a + 1;
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, child_a);
+        table.group_mut(client, group).unwrap().in_use = true;
+        let first = table.channels[0].as_mut().unwrap();
+        first.physical = 99;
+        first.bound = true;
+        first.enabled = true;
+        first.enable_staged = true;
+        first.on_runlist = true;
+        let base = *first;
+        let b_slot = table.channels.alloc_slot().unwrap();
+        table.channels[b_slot] = Some(Channel {
+            id: 3,
+            cid: 3,
+            handle: sibling_b,
+            physical: 100,
+            ..base
+        });
+        let obj_slot = table.objects.alloc_slot().unwrap();
+        table.objects[obj_slot] = Some(Object {
+            client,
+            handle: 0xc1c0_0001,
+            channel: sibling_b,
+            class: CLASS_COMPUTE_PASCAL_B,
+            engine_descriptor: ENGDESC_GR0,
+            engine: ENGINE_GR0,
+        });
+
+        let mut engine = ScheduleRetryEngine::new(None);
+        engine.gp107_ramfc = true;
+        engine.preemption_mode = None;
+        engine.fail_unbind_channel = Some(2);
+        table.internal_free(&mut engine, client, 99);
+        assert!(table.has_retired_gp107_group(0, 1));
+        let b = table.channel(client, sibling_b).unwrap();
+        assert!(!b.enabled && b.restore_enable_pending);
+        assert!(
+            table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+
+        engine.enables = 0;
+        let mut params = [0; 32];
+        put(&mut params, 0, 1);
+        put(&mut params, 4, group);
+        put(&mut params, 12, 1);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::INVALID_STATE
+        );
+        assert_eq!(engine.enables, 0);
+        let b = table.channel(client, sibling_b).unwrap();
+        assert!(!b.enabled && b.restore_enable_pending);
+        assert!(
+            table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+        assert_eq!(
+            table.gp107_compute_preemption(0, 1),
+            Some(ComputePreemptMode::Wfi)
+        );
+    }
+
+    #[test]
+    fn gp107_confirmed_stop_retry_restores_pending_siblings() {
+        let setup = || {
+            let (client, group, child_a) = (0xc1, 0xa06c, 0xc06f);
+            let sibling_b = child_a + 1;
+            let mut table = Table::new();
+            seed_group_and_channel(&mut table, client, group, child_a);
+            table.group_mut(client, group).unwrap().in_use = true;
+            let first = table.channels[0].as_mut().unwrap();
+            first.physical = 99;
+            first.bound = true;
+            first.enabled = true;
+            first.enable_staged = true;
+            first.on_runlist = true;
+            let base = *first;
+            let b_slot = table.channels.alloc_slot().unwrap();
+            table.channels[b_slot] = Some(Channel {
+                id: 3,
+                cid: 3,
+                handle: sibling_b,
+                physical: 100,
+                ..base
+            });
+            let mut engine = crate::rmapi::channel_tests::RecordingEngine::default();
+            engine.gp107_ramfc = true;
+            engine.fail = Some(("unbind", status::INVALID_STATE));
+            table.internal_free(&mut engine, client, 99);
+            assert!(table.has_retired_gp107_group(0, 1));
+            let b = table.channel(client, sibling_b).unwrap();
+            assert!(!b.enabled && !b.enable_staged && b.restore_enable_pending);
+            assert!(
+                table
+                    .group(client, group)
+                    .unwrap()
+                    .compute_preemption_restore_pending
+            );
+            engine.fail = None;
+            engine.log.clear();
+            (table, engine, client, group, child_a, sibling_b)
+        };
+
+        // 1. Failed unbind then retry succeeds -> sibling B is immediately re-enabled.
+        let (mut table, mut engine, client, group, child_a, sibling_b) = setup();
+        table.channel_free(&mut engine, client, child_a);
+        let b = table.channel(client, sibling_b).unwrap();
+        assert!(b.enabled && b.enable_staged && !b.restore_enable_pending);
+        assert!(
+            !table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+        assert_eq!(
+            engine
+                .log
+                .iter()
+                .filter(|op| op.as_str() == "enable ch=3")
+                .count(),
+            1
+        );
+
+        // 2. Retry succeeds, but sibling enable write fails -> marker is kept.
+        let (mut table, mut engine, client, group, child_a, sibling_b) = setup();
+        engine.fail_enable_once = Some(3);
+        table.channel_free(&mut engine, client, child_a);
+        let b = table.channel(client, sibling_b).unwrap();
+        assert!(!b.enabled && !b.enable_staged && b.restore_enable_pending);
+        assert!(
+            table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+
+        // 3. Retry succeeds while MAIN is unverified -> sibling stays disabled and pending.
+        let (mut table, mut engine, client, group, child_a, sibling_b) = setup();
+        table
+            .group_mut(client, group)
+            .unwrap()
+            .compute_preemption_unverified = true;
+        table.channel_free(&mut engine, client, child_a);
+        let b = table.channel(client, sibling_b).unwrap();
+        assert!(!b.enabled && !b.enable_staged && b.restore_enable_pending);
+        assert!(
+            table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+        assert!(!engine.log.iter().any(|op| op.starts_with("enable")));
+
+        // 4. Retry succeeds while another channel stop in the same group is unconfirmed -> stays pending.
+        let (mut table, mut engine, client, group, child_a, sibling_b) = setup();
+        let other_slot = table.channels.alloc_slot().unwrap();
+        table.channels[other_slot] = Some(Channel {
+            id: 4,
+            cid: 4,
+            client: 0,
+            group: 0,
+            handle: 0,
+            physical: 0,
+            retire_pending: true,
+            retire_group: Some(1),
+            on_runlist: false,
+            ..table.channel(client, sibling_b).unwrap()
+        });
+        table.channel_free(&mut engine, client, child_a);
+        let b = table.channel(client, sibling_b).unwrap();
+        assert!(!b.enabled && !b.enable_staged && b.restore_enable_pending);
+        assert!(
+            table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+        assert!(!engine.log.iter().any(|op| op.starts_with("enable")));
+    }
+
+    #[test]
+    fn rc_recover_by_instance_retiring_legacy_channel_keeps_runlist() {
+        let (client, group, channel) = (1, 2, 3);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, channel);
+        let slot = table.channels.alloc_slot().unwrap();
+        table.channels[slot] = Some(Channel {
+            client: 0,
+            group: 0,
+            handle: 0,
+            physical: 0,
+            id: 7,
+            cid: 7,
+            runlist: 2,
+            bound: true,
+            on_runlist: false,
+            instance: Instance {
+                address: 0x6000,
+                aperture: Aperture::Video,
+            },
+            retire_pending: true,
+            retire_group: None,
+            retire_owner: None,
+            ..table.channel(client, channel).unwrap()
+        });
+
+        let mut engine = crate::rmapi::channel_tests::RecordingEngine::default();
+        engine.gp107_ramfc = false;
+        let mut os = NoOs;
+        assert_eq!(
+            table.rc_recover_by_instance(&mut engine, &mut os, 0, 0x6000, 31, 1),
+            Some((7, 0, 2, 0))
+        );
+        assert!(table.channels[slot].is_none());
+        assert!(engine.log.iter().any(|op| op == "unbind ch=7"));
+        assert!(engine.log.iter().any(|op| op == "instance-free ch=7 6000"));
     }
 
     #[test]
