@@ -366,7 +366,8 @@ restore_gpu_binding() {
   fi
   echo "Rebound device $bdf." >&2
 }
-# nv_rs_gpu_owner_remove logs this when GP107 firmware retirement fails.
+# prepare_remove logs this when a stopped GP107 runtime is quarantined.
+# nv_rs_gpu_owner_remove logs the same phrase when retirement fails.
 # A drain or a busy stop does not, and installation can be retried.
 driver_reports_reboot_required() {
   local bdf=$1 log line
