@@ -7858,6 +7858,9 @@ impl LiveEngine {
         if pending & !0x10 == 0 || !self.gr_diag_enabled() {
             return;
         }
+        if !nv_rs_core::gpu::gr_golden::gr_diag_bitmap(pending) {
+            return;
+        }
         let now = self.read_ptimer_ns();
         if self
             .gr_diag_last_ns
@@ -7877,6 +7880,9 @@ impl LiveEngine {
             unsafe { nv_rs_bringup_note(self.pci, reg, value) };
         }
         let faults = self.rd32(0x259c);
+        if !nv_rs_core::gpu::gr_golden::gr_diag_bitmap(faults) {
+            return;
+        }
         for unit in 0..32 {
             if faults & (1 << unit) != 0 {
                 for word in 0..4 {
