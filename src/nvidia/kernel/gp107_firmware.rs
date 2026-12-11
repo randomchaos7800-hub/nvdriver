@@ -2779,6 +2779,31 @@ pub(crate) struct Gp107RuntimeResources {
 }
 
 impl Gp107RuntimeResources {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        let mut masks = [[0; nv_rs_core::gpu::pascal_sm_order::MAX_PES_PER_GPC];
+            nv_rs_core::gpu::pascal_sm_order::MAX_GPCS];
+        masks[0][0] = 1;
+        Self {
+            vram_limit: 0,
+            template: 0,
+            template_bytes: 0,
+            globals: 0,
+            encoder_ready: false,
+            global_bytes: 0,
+            graphics_runlist: 0,
+            floorsweeping: nv_rs_core::rmapi::gpu::GrFloorsweeping {
+                gpc_mask: 1,
+                tpc_masks: [1, 0, 0, 0, 0, 0, 0, 0],
+            },
+            pes_masks: nv_rs_core::gpu::pascal_sm_order::PesMasks {
+                gpcs: 1,
+                ppc_nr: 1,
+                masks,
+            },
+        }
+    }
+
     pub(crate) fn global_mappings(&self) -> [(u64, u64, u64); 3] {
         let va = GRAPHICS_VA + GOLDEN_BUFFER_OFFSET as u64;
         let bundle = u64::from(BUNDLE_BYTES);

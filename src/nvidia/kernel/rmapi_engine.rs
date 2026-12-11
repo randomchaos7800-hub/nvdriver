@@ -6146,7 +6146,13 @@ impl LiveEngine {
     pub fn deactivate(&mut self) -> bool {
         let verified = self.has_gp107_graphics();
         self.golden_shadow.clear_and_free();
-        if verified && self.bar1_restore_pending && !self.pci.is_null() {
+        // Only take the BAR1-restore shortcut once page-table quiescence is confirmed;
+        // otherwise fall through so retained PT recovery records are retried instead of dropped.
+        if verified
+            && self.bar1_restore_pending
+            && !self.pt_quiescence_unconfirmed
+            && !self.pci.is_null()
+        {
             let bar1_clean = self
                 .restore_pascal_userd_bar1()
                 .or_else(|_| self.restore_pascal_userd_bar1())
@@ -6183,6 +6189,7 @@ impl LiveEngine {
         let mut channels_clean = self.tracked_channels.is_empty();
         let mut runlist_preempt_issued = false;
         let mut recovery_ran = false;
+        let mut verified_drain_failed = false;
         let mut gr_idle_clean = !verified || active_for_teardown;
         if active_for_teardown {
             // Exact `_nv028267rm` teardown order (0x20 -> 0x10 -> 0x08/0x04 -> 0x01):
@@ -6201,6 +6208,7 @@ impl LiveEngine {
             }
             if verified && !disable_clean {
                 runlist_clean = false;
+                verified_drain_failed = true;
             }
             // 2. Preempt all TSGs ever scheduled (`_nv040364rm` + `_nv028338rm`:
             //    write `0x2634 = 0x0100_0000 | tsg`, poll `0x2634 & (1 << 20) == 0`).
@@ -6213,6 +6221,7 @@ impl LiveEngine {
                     && self.wait_teardown_mask_clear(TSG_PREEMPT_REG, 1 << 20);
                 if verified && !ok {
                     runlist_clean = false;
+                    verified_drain_failed = true;
                 }
             }
             // 3. Stop & drain all used runlists (`_nv028277rm` + `_nv028181rm` + `_nv028101rm`):
@@ -6347,7 +6356,7 @@ impl LiveEngine {
             // preempt timeout, clear the runlist failure ONLY when `RUNLIST_PREEMPT_REG`
             // independently confirms that all used runlist bits have retired. Never treat
             // `wait_gr_idle()` as CE runlist retirement confirmation.
-            if !runlist_clean && runlist_preempt_issued && recovery_ran {
+            if !verified_drain_failed && !runlist_clean && runlist_preempt_issued && recovery_ran {
                 for _ in 0..1_000 {
                     match self.pci_read32_checked(RUNLIST_PREEMPT_REG) {
                         Ok(v) if v != u32::MAX && (v >> 20) != 0xbad => {
@@ -6414,7 +6423,7 @@ impl LiveEngine {
         if self.active && !self.pci.is_null() && !self.prepared_map_links.is_empty() {
             self.abort_prepared_map_links();
         }
-        runlist_clean &= scheduler_clean && channels_clean;
+        runlist_clean &= !verified_drain_failed && scheduler_clean && channels_clean;
         let quiesced = runlist_clean && gr_idle_clean;
         let has_sparse_adopt_pending = self
             .unresolved_pt_detaches
@@ -9621,6 +9630,7 @@ impl LiveEnginePool {
                     if eng.drain_pending && !pci.is_null() {
                         // Retry once with the worker's current lease before handing off quarantine.
                         eng.pci = pci;
+                        eng.active = true;
                         if !eng.deactivate() {
                             all_clean = false;
                         }
@@ -21520,5 +21530,170 @@ mod tests {
         let (gv_cursor, _, _) = gv100_vram_window(12 * 1024 * 1024);
         assert_eq!(gv100.vram_cursor, gv_cursor - 0x1000);
         assert!(gv100.runlist_bufs.iter().flatten().all(|&a| a == 0));
+    }
+
+    #[test]
+    fn verified_deactivate_fails_closed_on_tsg_preempt_and_channel_disable_despite_recovery() {
+        const CHANNEL: u32 = 7;
+        const TSG: u32 = 5;
+        let mock = MockPraminGuard::install();
+
+        // (a) Verified TSG preempt write failure must fail closed even when recovery runs
+        //     and RUNLIST_PREEMPT_REG reads clear.
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 72;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
+        eng.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::for_test());
+        eng.uvm_lifetime = 42;
+        eng.used_runlists = 1 << 0;
+        eng.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+        eng.record_channel(CHANNEL);
+        eng.record_tsg(TSG, 0, tsg_preempt_command(TSG));
+        eng.tracked_tsgs.commit_staged();
+        mock.with(|m| {
+            m.fail_tsg_preempt_write = true;
+            m.hub_fault_status = 0x8000_0000;
+            m.runlist_preempt_val = 0;
+        });
+
+        assert!(
+            !eng.deactivate(),
+            "failed verified TSG preempt must fail closed despite recovery and clear RUNLIST_PREEMPT_REG"
+        );
+        assert!(!mock.with(|m| m.fail_tsg_preempt_write));
+        assert!(mock.with(|m| m.ccsr_unbinds.is_empty()));
+        assert!(eng.has_gp107_graphics());
+        assert_eq!(eng.uvm_lifetime, 42);
+        assert_eq!(eng.tracked_channels.as_slice(), &[CHANNEL]);
+        assert!(eng.drain_pending);
+        assert!(eng.pt_quiescence_unconfirmed());
+        assert_eq!(eng.used_runlists, 1 << 0);
+        eng.clear_and_free();
+
+        // (b) Verified channel disable write failure must likewise fail closed despite recovery.
+        let mut eng2 = LiveEngine::new();
+        eng2.active = true;
+        eng2.gpu_id = 73;
+        eng2.pci = mock.pci();
+        eng2.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
+        eng2.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::for_test());
+        eng2.uvm_lifetime = 43;
+        eng2.used_runlists = 1 << 0;
+        eng2.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+        eng2.record_channel(CHANNEL);
+        eng2.record_tsg(TSG, 0, tsg_preempt_command(TSG));
+        eng2.tracked_tsgs.commit_staged();
+        mock.with(|m| {
+            m.ccsr_unbinds.clear();
+            m.fail_tsg_preempt_write = false;
+            m.fail_ccsr_write = Some(CCSR_BASE + 4 + 8 * u64::from(CHANNEL));
+            m.hub_fault_status = 0x8000_0000;
+            m.runlist_preempt_val = 0;
+        });
+
+        assert!(
+            !eng2.deactivate(),
+            "failed verified channel disable must fail closed despite recovery and clear RUNLIST_PREEMPT_REG"
+        );
+        assert!(mock.with(|m| m.fail_ccsr_write.is_none()));
+        assert!(mock.with(|m| m.ccsr_unbinds.is_empty()));
+        assert!(eng2.has_gp107_graphics());
+        assert_eq!(eng2.uvm_lifetime, 43);
+        assert_eq!(eng2.tracked_channels.as_slice(), &[CHANNEL]);
+        assert!(eng2.drain_pending);
+        assert!(eng2.pt_quiescence_unconfirmed());
+        assert_eq!(eng2.used_runlists, 1 << 0);
+        eng2.clear_and_free();
+    }
+
+    #[test]
+    fn deactivate_gpu_retry_succeeds_after_transient_verified_tsg_preempt_failure() {
+        const GPU: u32 = 74;
+        const CHANNEL: u32 = 9;
+        const TSG: u32 = 6;
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let eng = &mut pool.engines[0];
+        eng.active = true;
+        eng.gpu_id = GPU;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
+        eng.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::for_test());
+        eng.uvm_lifetime = 44;
+        eng.used_runlists = 1 << 0;
+        eng.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+        eng.record_channel(CHANNEL);
+        eng.record_tsg(TSG, 0, tsg_preempt_command(TSG));
+        eng.tracked_tsgs.commit_staged();
+        mock.with(|m| {
+            m.fail_tsg_preempt_write = true;
+            m.hub_fault_status = 0;
+            m.runlist_preempt_val = 0;
+        });
+
+        assert!(
+            pool.deactivate_gpu(GPU),
+            "retry with worker lease must re-arm active so pass 2 confirms teardown"
+        );
+        assert!(!mock.with(|m| m.fail_tsg_preempt_write));
+        let eng = &pool.engines[0];
+        assert!(!eng.has_gp107_graphics());
+        assert!(!eng.drain_pending);
+        assert!(!eng.pt_quiescence_unconfirmed());
+        assert_eq!(eng.uvm_lifetime, 0);
+        assert_eq!(
+            mock.with(|m| m.ccsr_unbinds.clone()),
+            [CCSR_BASE + 8 * u64::from(CHANNEL)]
+        );
+    }
+
+    #[test]
+    fn verified_bar1_restore_shortcut_does_not_drop_unconfirmed_pt_records() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 75;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
+        eng.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::for_test());
+        eng.uvm_lifetime = 99;
+        eng.bar1_restore_pending = true;
+        eng.pt_quiescence_unconfirmed = true;
+        eng.pascal_userd_bar1 = Some(PascalUserdBar1 {
+            data: 0x4000,
+            bytes: 0x1000,
+            previous_block: 0,
+            previous_userd: 0,
+            programmed_block: 0x8000_0004,
+            programmed_userd: 1,
+            ready: false,
+        });
+        eng.record_pending_unmap_invalidation(0x1000);
+        mock.with(|m| {
+            m.bar1_block = 0x8000_0004;
+            m.fail_tlb_flush = true;
+        });
+
+        assert!(
+            !eng.deactivate(),
+            "BAR1 restore shortcut must not retire engine while pt_quiescence_unconfirmed is set"
+        );
+        assert!(eng.pending_unmap_invalidation);
+        assert!(eng.pt_quiescence_unconfirmed());
+        assert!(eng.has_gp107_graphics());
+        assert_eq!(eng.uvm_lifetime, 99);
+        assert!(!eng.bar1_restore_pending);
+        assert!(!eng.has_pascal_userd_bar1());
+
+        mock.with(|m| m.fail_tlb_flush = false);
+        eng.active = true;
+        eng.pci = mock.pci();
+        assert!(eng.deactivate());
+        assert!(!eng.pending_unmap_invalidation);
+        assert!(!eng.pt_quiescence_unconfirmed());
+        assert!(!eng.has_gp107_graphics());
+        assert_eq!(eng.uvm_lifetime, 0);
     }
 }
