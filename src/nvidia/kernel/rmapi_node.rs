@@ -2768,7 +2768,7 @@ pub(crate) unsafe fn deactivate_runtime_checked(
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             let gp107 = engines.by_gpu(gpu_id).is_some_and(|engine| engine.has_gp107_graphics());
             let node_ptr = RMAPI_NODE_PTR;
-            if !node_ptr.is_null() {
+            if !node_ptr.is_null() && !lost {
                 (&mut *node_ptr).recover_mem_mapper_map_pins(
                     &mut KernelOs,
                     engines,
