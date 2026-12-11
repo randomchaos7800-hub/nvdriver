@@ -4375,10 +4375,11 @@ impl<A: RmAlloc> Table<A> {
         for ch in self.channels.iter().flatten() {
             if ch.gpu == gpu && ch.instance.address == instance_address {
                 if ch.retire_pending {
-                    let (chid, group_id, runlist) =
-                        (ch.id, ch.retire_group.unwrap_or(0), ch.runlist);
-                    self.reap_retired_channels(engine, gpu, runlist);
-                    return Some((chid, group_id, runlist, 0));
+                    let (chid, group, runlist) = (ch.id, ch.retire_group, ch.runlist);
+                    if group.is_some() {
+                        self.reap_retired_channels(engine, gpu, runlist);
+                    }
+                    return Some((chid, group.unwrap_or(0), runlist, 0));
                 }
                 found = Some((ch.client, ch.group, ch.id, ch.runlist));
                 break;
@@ -7028,6 +7029,17 @@ mod unit_tests {
         assert_eq!(
             table.rc_recover_by_instance(&mut engine, &mut os, 0, 0x6000, 31, 1),
             Some((7, 0, 2, 0))
+        );
+        assert!(table.channels[slot].is_some());
+        assert!(!engine.log.iter().any(|op| op == "unbind ch=7"));
+        assert!(!engine.log.iter().any(|op| op == "instance-free ch=7 6000"));
+
+        table.channels[slot].as_mut().unwrap().retire_group = Some(1);
+        engine.gp107_ramfc = true;
+        engine.log.clear();
+        assert_eq!(
+            table.rc_recover_by_instance(&mut engine, &mut os, 0, 0x6000, 31, 1),
+            Some((7, 1, 2, 0))
         );
         assert!(table.channels[slot].is_none());
         assert!(engine.log.iter().any(|op| op == "unbind ch=7"));
