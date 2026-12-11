@@ -2485,9 +2485,15 @@ static void nv_rs_rmapi_dma_map_free_unmapped(struct nv_rs_rmapi_dma_map *dm)
     nv_rs_rmapi_return_map_charge(alloc_token, reserved, user_pinned);
 }
 
-/* Unmaps and frees a detached map and returns its charge. Called with nv_rs_rmapi_alloc_lock held:
- * a GPU's DMA retirement (nv_rs_rmapi_dma_begin_retirement) must not be able to start between a map
- * leaving the registry and its unmap, and the ledger the refund goes to is serialised by the same lock. */
+/* Unmaps and frees a detached map and returns its charge with nv_rs_rmapi_alloc_lock held throughout:
+ * for a map detached under the same lock acquisition, nv_rs_rmapi_dma_begin_retirement cannot start
+ * between the map leaving the registry and this unmap; the ledger the refund goes to is serialised
+ * by the same lock.
+ * The lock-dropped unmap paths in nv_rs_rmapi_dma_map_unmap_pending_unlock, nv_rs_rmapi_alloc_unmap_dma
+ * and nv_rs_rmapi_allocs_unmap_dev do not have this guarantee: retirement can begin while an unmap is
+ * in flight and will not see that map on nv_rs_rmapi_pending_unmap_list, so that unmap was started
+ * before retirement, and nv_rs_rmapi_allocs_unmap_dev waits for it on nv_rs_rmapi_pending_unmap_wq,
+ * whereas nv_rs_rmapi_dma_begin_retirement and nv_rs_rmapi_allocs_retire_dev do not. */
 static void nv_rs_rmapi_dma_map_destroy(struct nv_rs_rmapi_dma_map *dm)
 {
     struct device *dev = dm->dev;
