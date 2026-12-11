@@ -366,6 +366,21 @@ restore_gpu_binding() {
   fi
   echo "Rebound device $bdf." >&2
 }
+# nv_rs_gpu_owner_remove logs this when GP107 firmware retirement fails.
+# A drain or a busy stop does not, and installation can be retried.
+driver_reports_reboot_required() {
+  local bdf=$1 log line
+  log=$(journalctl -k -o cat --no-pager 2>/dev/null || true)
+  if [ -z "$log" ]; then
+    log=$(dmesg 2>/dev/null || true)
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      *"$bdf"*"reboot required before reuse or unload"*) return 0 ;;
+    esac
+  done <<<"$log"
+  return 1
+}
 restore_prepared_devices() {
   local i dev bdf driver alias name loaded minor mounted_alias expected_vfs actual_vfs
   local nodes_ok=1 restore_drm=0 have_registered_gpu=0
@@ -380,7 +395,11 @@ restore_prepared_devices() {
     return
   fi
   if [ -n "$preparing" ]; then
-    echo "Could not confirm removal preparation for $preparing. It may be draining; retry installation." >&2
+    if driver_reports_reboot_required "${preparing##*/}"; then
+      echo "Could not confirm removal preparation for $preparing. The driver reports that a reboot is required before binding this GPU again or unloading the module." >&2
+    else
+      echo "Could not confirm removal preparation for $preparing. It may be draining; retry installation." >&2
+    fi
     if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
       echo "Keep nvidia-persistenced stopped while removal preparation is unconfirmed." >&2
       echo "Start nvidia-persistenced and verify it is active after a successful retry." >&2
