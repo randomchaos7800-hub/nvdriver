@@ -1229,7 +1229,8 @@ fn context_method(
     clear: u32,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::gr_golden::{
-        FECS_MAILBOX0, FECS_MAILBOX0_CLEAR, FECS_METHOD_DATA, FECS_METHOD_PUSH,
+        classify_context_method_reply, ContextMethodReply, FECS_MAILBOX0, FECS_MAILBOX0_CLEAR,
+        FECS_METHOD_DATA, FECS_METHOD_PUSH,
     };
 
     guard.write(FECS_MAILBOX0_CLEAR, clear)?;
@@ -1239,14 +1240,19 @@ fn context_method(
     let start = clock.monotonic_ns();
     loop {
         let reply = guard.read(FECS_MAILBOX0)?;
-        if reply == done || reply == failed
-            || clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000
-        {
-            unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0050 | method, reply) };
-            if reply == failed {
-                return Err(-5);
+        let outcome = match classify_context_method_reply(reply, done, failed) {
+            ContextMethodReply::Done => Some(Ok(())),
+            ContextMethodReply::Failed => Some(Err(-5)),
+            ContextMethodReply::Pending
+                if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 =>
+            {
+                Some(Err(-110))
             }
-            return if reply == done { Ok(()) } else { Err(-110) };
+            ContextMethodReply::Pending => None,
+        };
+        if let Some(result) = outcome {
+            unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0050 | method, reply) };
+            return result;
         }
         unsafe { nv_rs_os_schedule_tick() };
     }
