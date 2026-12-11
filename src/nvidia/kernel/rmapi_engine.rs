@@ -15293,7 +15293,7 @@ mod tests {
         });
 
         mock.with(|m| m.bar1_block = 0x8000_0004);
-        let activate = |pool: &mut LiveEnginePool| pool.activate_legacy(GPU, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false);
+        let activate = |pool: &mut LiveEnginePool| pool.activate_legacy(GPU, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None, None);
         assert_eq!(activate(&mut pool), Err(-16));
         assert_eq!(pool.engines[0].gpu_id, GPU);
         assert!(!pool.uvm_lifetime_retired(old_lifetime));
@@ -15467,7 +15467,7 @@ mod tests {
         assert_eq!(crate::rmapi_node::check_runtime_recovery(&mut pool, gpu_id, replacement.pci(), 2), Ok(false));
         assert!(replacement.with(|m| m.tlb_commands.is_empty() && m.bar1_block == 0 && m.bus_flushes == 0));
         let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
-        assert_eq!(pool.activate_legacy(gpu_id, replacement.pci(), profile, 0x1000, 0x1_0000_0000, false), Ok(()));
+        assert_eq!(pool.activate_legacy(gpu_id, replacement.pci(), profile, 0x1000, 0x1_0000_0000, false, None, None), Ok(()));
         assert_ne!(pool.uvm_engine(gpu_id).unwrap().0, lifetime);
         pool.clear_and_free();
     }
@@ -15700,7 +15700,7 @@ mod tests {
         assert_eq!(eng.vram_floor, floor_at_deactivate);
         assert!(!eng.unresolved_pt_detaches.is_empty());
         assert_eq!(
-            eng.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1000_0000, false),
+            eng.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1000_0000, false, None, None),
             Err(-16)
         );
         assert!(!eng.active);
@@ -15715,7 +15715,7 @@ mod tests {
 
         let mut pool = LiveEnginePool::new();
         assert_eq!(
-            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
+            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None, None),
             Ok(())
         );
         let pool_eng = pool.by_gpu_mut(7).unwrap();
@@ -15736,12 +15736,12 @@ mod tests {
 
         mock.with(|m| m.fail_tlb_flush = false);
         assert_eq!(
-            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
+            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None, None),
             Err(-16)
         );
         // A different GPU still activates in another pool slot.
         assert_eq!(
-            pool.activate_legacy(8, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
+            pool.activate_legacy(8, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None, None),
             Ok(())
         );
         assert!(pool.deactivate_gpu(8));
@@ -15757,7 +15757,7 @@ mod tests {
         let gpu = 7;
         let generation = 1;
         let activate = |pool: &mut LiveEnginePool| {
-            pool.activate_legacy(gpu, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false)
+            pool.activate_legacy(gpu, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None, None)
         };
 
         assert_eq!(activate(&mut pool), Ok(()));
@@ -20588,7 +20588,7 @@ mod tests {
             assert_eq!(eng.bar1_ext_dir_end, 5);
             assert_eq!(eng.bar1_ext_bytes, 0x8000_0000);
             assert_eq!(
-                pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
+                pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None, None),
                 Err(-16)
             );
         }
@@ -20675,7 +20675,7 @@ mod tests {
         eng.used_runlists = 1 << 3;
         eng.runlist_bufs[3] = [0x4_0000, 0x6_0000];
         eng.record_channel(CHANNEL);
-        eng.record_tsg(21, 3);
+        eng.record_tsg(21, 3, tsg_preempt_command(21));
         eng.record_pending_unmap_invalidation(0x1000);
         let (lifetime, _) = pool.uvm_engine(GPU).unwrap();
         mock.with(|m| {
@@ -21476,7 +21476,7 @@ mod tests {
         // Seed stale runlist_bufs to verify failed reuse clears them and restores vram_cursor.
         let mut legacy = LiveEngine::new();
         legacy.runlist_bufs = [[0xdead_0000; 2]; MAX_RUNLISTS];
-        let err = legacy.activate_legacy(70, mock.pci(), gp100, 0x1000, 32 * 1024 * 1024, false);
+        let err = legacy.activate_legacy(70, mock.pci(), gp100, 0x1000, 32 * 1024 * 1024, false, None, None);
         assert_eq!(err, Err(-12));
         assert!(!legacy.active);
         assert!(legacy.pci.is_null());

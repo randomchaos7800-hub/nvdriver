@@ -70,6 +70,8 @@ void nv_rs_ga10x_note(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_route_trace(void) { return false; }
 void nv_rs_ga10x_text(void *, const uint8_t *, u32, u32, u32, const uint8_t *, u32) {}
 void nv_rs_gsp_falcon_stop_error(void *, u32) {}
+void nv_rs_gsp_radix3_abandon_pci(void *) {}
+void nv_rs_gsp_radix3_free(void *) {}
 void nv_rs_nvlink_hshub_log(u32, u32, u32, u32, u32, u32) {}
 bool nv_rs_os_capable_admin(void) { return false; }
 bool nv_rs_os_capable_nice(void) { return false; }
@@ -169,6 +171,9 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unlock_user_pages, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unmap_pascal_userd, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_user_map, u64, u64, u32, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar0_fill32, void *, u64, u32, u32)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_gr_reset, void *)
+UNEXPECTED_KERNEL_CALL(u32, nv_rs_runtime_request_clock, void *, u32, u32, u32, u32, bool)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
 bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return false; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
