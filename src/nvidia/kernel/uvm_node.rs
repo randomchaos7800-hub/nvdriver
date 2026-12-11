@@ -1650,7 +1650,7 @@ impl Backend for KernelUvmBackend {
                 pages: allocated as u32,
                 cpu_pages: ptr_array,
             };
-            free_managed_range_slot(slot, false);
+            free_managed_range_slot(slot, false, true);
             return Ok(status::NO_MEMORY);
         }
         for tree in trees.iter() {
@@ -1681,7 +1681,7 @@ impl Backend for KernelUvmBackend {
             .iter_mut()
             .find(|e| e.active && e.owner == owner && e.base == base)
         {
-            free_managed_range_slot(slot, false);
+            free_managed_range_slot(slot, false, false);
         }
         Ok(())
     }
@@ -1888,7 +1888,7 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     }
 }
 
-fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
+fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool, rollback: bool) {
     if !slot.active {
         return;
     }
@@ -1898,21 +1898,20 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     let base = slot.base;
     let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
     let total_len = (pages as u64).saturating_mul(PAGE_4K);
+    let participates = |tree: &&SysmemPageTree| {
+        tree.active && tree.owner == owner && tree.hold.unmaps_managed_range(rollback)
+    };
     // 1. Unmap both 4 KiB and 2 MiB THP PDE0 entries before flushing TLB.
-    for tree in trees.iter() {
-        if tree.active && tree.owner == owner {
-            tree.unmap_range(base, total_len);
-        }
+    for tree in trees.iter().filter(participates) {
+        tree.unmap_range(base, total_len);
     }
     // 2. Flush GPU TLBs before returning backing host pages to Linux.
     let mut all_flushed = true;
-    for tree in trees.iter() {
-        if tree.active && tree.owner == owner {
-            if rmapi_lock_held {
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-            } else if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
-                all_flushed = false;
-            }
+    for tree in trees.iter().filter(participates) {
+        if rmapi_lock_held {
+            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        } else if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
+            all_flushed = false;
         }
     }
     // 3. Free backing host pages only after GPU TLB invalidation has completed.
@@ -1935,7 +1934,7 @@ fn free_managed_ranges_for_owner(owner: usize, rmapi_lock_held: bool) {
     let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
     for slot in table.iter_mut() {
         if slot.active && slot.owner == owner {
-            free_managed_range_slot(slot, rmapi_lock_held);
+            free_managed_range_slot(slot, rmapi_lock_held, false);
         }
     }
 }
@@ -2483,7 +2482,7 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
         crate::uvm_interface_ffi::clear_iface_storage();
         let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
         for slot in ranges.iter_mut() {
-            free_managed_range_slot(slot, true);
+            free_managed_range_slot(slot, true, false);
         }
         drain_deferred_tlb_and_frees(true);
         ranges.clear_and_free();
