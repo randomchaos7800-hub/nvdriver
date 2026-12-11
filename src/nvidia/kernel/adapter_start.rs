@@ -2481,13 +2481,20 @@ fn serve_gp107_runtime(
         }
         drop(golden);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-        let gp102 = profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102;
-        if gp102 {
+        // GP104 and GP106 route engine interrupts like GP102 (PTOP device info, CE0..3 present), and
+        // without the service libcuda polls MC_SERVICE_INTERRUPTS once a second on every open.
+        let events = matches!(
+            profile.id,
+            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106
+        );
+        if events {
             crate::gp102_events::start(pci);
         }
         let park_res = park_legacy_runtime(pci, clock);
         let lost = !matches!(park_res, Ok(true));
-        if gp102 {
+        if events {
             crate::gp102_events::stop(pci, lost);
         }
         let retired = crate::rmapi_node::deactivate_runtime_checked(pci, lost)
