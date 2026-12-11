@@ -354,6 +354,7 @@ rmmod nvidia_rs
 - `4c470001`..`4c470004`: Legacy Maxwell/Pascal pre-GSP bring-up stage milestones (firmware pack, ACR, FECS golden context size, runtime active).
 - `47520001`..`4752001a`: Volta GV100 GR/engine milestones (`4752001a 00000000` confirms clean teardown).
 - `47530001`..`47530003`: GSP-RM boot milestones.
+- `4c470400`..`4c470411` / `4c470420`..`4c470431` (Pascal signed runtime): printed only when the clock-state compare after the PMU stops fails (`4c4701b7 00000040`). For each differing saved word one `4c4704(00+i) <baseline>` and one `4c4704(20+i) <observed>` line, `i` = word index: 0 VID period, 1 VID duty, 2/3 GPC3 FLL (lock+enable bits, then `+0x58`), 4/5 GPC4, 6/7 XBAR, 8/9 SYS, 10..17 GPC5..GPC8 (GP102 only). Collect with `dmesg | grep -E 'bringup note (4c4704[0-3][0-9a-f]|4c4701b7)'`.
 - `fb_size=0x...` in bring-up logs: **BAR1 aperture size, not total VRAM** (mapped from `gpu.bar1_size` in `rmapi_node.rs`); total VRAM is reported on the `FB length` line in the same `dmesg` output.
 - `RM_CONTROL 0x2080xxxx status 0x56` (`NV_ERR_NOT_SUPPORTED`), `0x57` (`NV_ERR_OBJECT_NOT_FOUND`), or `0x1f` (`NV_ERR_INVALID_ARGUMENT`): Identifies the exact RM control command that `nvidia-smi` or `libcuda.so` expected for your architecture. `0x56` has two distinct causes: the command can be genuinely unimplemented for the addressed class on this chip generation, or the command can simply have been sent to an object whose class does not own it — see below before diagnosing an architecture gap.
 

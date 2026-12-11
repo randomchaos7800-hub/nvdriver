@@ -47,6 +47,21 @@ const FLL_CONTROLLERS: [(u32, u8, u32); 8] = [
     (GPC2CLK, 7, 0x1e1200), (GPC2CLK, 8, 0x1e1600),
     (XBAR2CLK, 2, 0x136400), (SYS2CLK, 0, 0x136e00),
 ];
+/// Bringup note base for the expected (baseline) clock-state words on mismatch.
+///
+/// For each differing word index `i` (`0..=17`), `verify_clock_state` emits
+/// `(NOTE_CLOCK_BASELINE + i, baseline[i])` then `(NOTE_CLOCK_OBSERVED + i, observed[i])`
+/// through `nv_rs_bringup_note` (`dev_info`, printed as `bringup note <code> <value>`):
+/// - `0`: VID period; `1`: VID duty
+/// - `2..=9`: FLL pairs (lock/enable bits at `base`, value at `base + 0x58`) for
+///   GPC 3 (0x1e0200), GPC 4 (0x1e0600), XBAR (0x136400), SYS (0x136e00)
+/// - `10..=17`: the extra GP102 FLL pairs, GPC 5 (0x1e0a00), GPC 6 (0x1e0e00),
+///   GPC 7 (0x1e1200), GPC 8 (0x1e1600); zero on both sides, so never reported, elsewhere
+///
+/// Inspect with: `dmesg | grep -E 'bringup note 4c47(040|041|042|043)[0-9a-f]'`
+const NOTE_CLOCK_BASELINE: u32 = 0x4c47_0400;
+/// Bringup note base for the observed clock-state words on mismatch.
+const NOTE_CLOCK_OBSERVED: u32 = 0x4c47_0420;
 const PROM_BASE: u32 = 0x30_0000;
 const PROM_BYTES: usize = 0x40000;
 
@@ -89,13 +104,33 @@ pub(super) fn verify_clock_state(
     state: &ClockState,
 ) -> Result<(), NvStatus> {
     let observed = read_clock_state(guard, state.gp102)?;
-    for (actual, expected) in observed.words.iter().zip(&state.words) {
-        // Compare individual words so LLVM does not emit a kernel GOT memcmp.
-        if unsafe { core::ptr::read_volatile(actual) } != *expected {
-            return Err(INVALID_STATE);
-        }
+    let pci = guard.pci_token();
+    if clock_state_mismatches(&state.words, &observed.words, |code, value| unsafe {
+        nv_rs_bringup_note(pci, code, value);
+    }) {
+        return Err(INVALID_STATE);
     }
     Ok(())
+}
+
+fn clock_state_mismatches(
+    baseline: &[u32; 18],
+    observed: &[u32; 18],
+    mut emit: impl FnMut(u32, u32),
+) -> bool {
+    let mut mismatched = false;
+    for (index, (expected, actual)) in baseline.iter().zip(observed).enumerate() {
+        // Compare individual words so LLVM does not emit a kernel GOT memcmp.
+        let actual = unsafe { core::ptr::read_volatile(actual) };
+        let expected = *expected;
+        if actual != expected {
+            let offset = index as u32;
+            emit(NOTE_CLOCK_BASELINE + offset, expected);
+            emit(NOTE_CLOCK_OBSERVED + offset, actual);
+            mismatched = true;
+        }
+    }
+    mismatched
 }
 
 unsafe extern "C" {
@@ -3287,5 +3322,61 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
 
     fn halted(&mut self) -> Result<(), NvStatus> {
         Err(INVALID_STATE)
+    }
+}
+
+#[cfg(test)]
+mod clock_diag_tests {
+    use super::*;
+
+    fn run(baseline: &[u32; 18], observed: &[u32; 18], notes: &mut [(u32, u32); 36]) -> (bool, usize) {
+        let mut count = 0;
+        let mismatched = clock_state_mismatches(baseline, observed, |code, value| {
+            notes[count] = (code, value);
+            count += 1;
+        });
+        (mismatched, count)
+    }
+
+    #[test]
+    fn reports_each_differing_word() {
+        let baseline = [7; 18];
+        let mut observed = baseline;
+        observed[3] = 8;
+        observed[7] = 9;
+        let mut notes = [(0, 0); 36];
+        let (mismatched, count) = run(&baseline, &observed, &mut notes);
+        assert!(mismatched);
+        assert_eq!(
+            &notes[..count],
+            &[(0x4c47_0403, 7), (0x4c47_0423, 8), (0x4c47_0407, 7), (0x4c47_0427, 9)]
+        );
+    }
+
+    #[test]
+    fn reports_gp102_extra_words() {
+        let baseline = [1; 18];
+        let mut observed = baseline;
+        observed[10] = 0x10001;
+        observed[17] = 0xdead;
+        let mut notes = [(0, 0); 36];
+        let (mismatched, count) = run(&baseline, &observed, &mut notes);
+        assert!(mismatched);
+        assert_eq!(
+            &notes[..count],
+            &[
+                (0x4c47_040a, 1),
+                (0x4c47_042a, 0x10001),
+                (0x4c47_0411, 1),
+                (0x4c47_0431, 0xdead)
+            ]
+        );
+    }
+
+    #[test]
+    fn identical_emits_nothing() {
+        let baseline = [5; 18];
+        let mut notes = [(0, 0); 36];
+        assert_eq!(run(&baseline, &baseline, &mut notes), (false, 0));
     }
 }
