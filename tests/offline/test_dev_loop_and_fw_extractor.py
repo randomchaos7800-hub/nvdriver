@@ -613,7 +613,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
 class TestSelectedDeviceAliases(unittest.TestCase):
     def exercise(self, args, mounted=(), missing=(), foreign=(), caps=False,
                  symlink_sources=(), mount_error=0, unmount_error=False, vanish_after_ctl=False,
-                 modeset_entry=None):
+                 modeset_entry=None, stacked=()):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             for name in ("dev", "sys", "proc", "bin"):
@@ -643,6 +643,11 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                     source_path.rename(actual)
                     source_path.symlink_to(actual.name)
             (root / "dev/nvidia0-backup").write_text("unrelated")
+            (root / "proc/self").mkdir()
+            (root / "proc/self/mountinfo").write_text("".join(
+                f"{mount_id} 1 0:1 /node {root}/dev/{name} rw - tmpfs tmpfs rw\n"
+                for mount_id, name in enumerate((*mounted, *stacked), start=2)
+            ))
             source = (REPO / "tools/bind_dev_nodes.sh").read_text()
             for name in ("dev", "sys", "proc"):
                 source = source.replace(f"/{name}/", f"{root}/{name}/")
@@ -678,6 +683,34 @@ class TestSelectedDeviceAliases(unittest.TestCase):
         proc, calls = self.exercise(["--list-bound"], mounted=("nvidia12", "nvidia-modeset", "nvidia0-backup"))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(set(proc.stdout.split()), {"nvidia12", "nvidia-modeset"})
+        self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
+
+    def test_selected_snapshot_checks_only_requested_alias(self):
+        proc, calls = self.exercise(
+            ["--list-bound", "--only", "nvidia12"],
+            mounted=("nvidia12", "nvidia-modeset"),
+            foreign=("nvidia-modeset",),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.splitlines(), ["nvidia12"])
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0].startswith("mountpoint "))
+
+        proc, calls = self.exercise(
+            ["--list-bound", "--only", "nvidia12"],
+            mounted=("nvidia12",),
+            foreign=("nvidia12",),
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("refusing unrelated mount", proc.stderr)
+        self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
+
+    def test_snapshot_rejects_stacked_alias_mounts(self):
+        proc, calls = self.exercise(
+            ["--list-bound"], mounted=("nvidia12", "nvidia-uvm"), stacked=("nvidia-uvm",),
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("stacked mounts", proc.stderr)
         self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
 
     def test_snapshot_refuses_foreign_mount_before_mutation(self):

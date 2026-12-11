@@ -9,7 +9,7 @@ set -euo pipefail
 usage() {
     echo "Usage: $0 [--bind|--unbind]"
     echo "       $0 --bind|--unbind --only [ALIAS...]"
-    echo "       $0 --list-bound | -h | --help"
+    echo "       $0 --list-bound [--only ALIAS...] | -h | --help"
     echo "Default: --bind. --only binds caps only when control or UVM is selected."
     echo "ALIAS: nvidiactl, nvidia-uvm, nvidia-modeset or nvidiaN."
 }
@@ -29,7 +29,7 @@ alias_source() {
 MODE="${1---bind}"
 case "$MODE" in
     --bind|--unbind) [ "$#" -eq 0 ] || shift ;;
-    --list-bound) [ "$#" -eq 1 ] || { usage >&2; exit 2; }; shift ;;
+    --list-bound) shift ;;
     -h|--help)
         [ "$#" -eq 1 ] || { usage >&2; exit 2; }
         usage
@@ -42,6 +42,10 @@ if [ "$#" -ne 0 ]; then
     [ "$1" = --only ] || { usage >&2; exit 2; }
     SELECTIVE=1
     shift
+    if [ "$MODE" = --list-bound ] && [ "$#" -eq 0 ]; then
+        usage >&2
+        exit 2
+    fi
     for alias in "$@"; do
         alias_source "$alias" >/dev/null &&
             [ -z "${SELECTED[$alias]:-}" ] || { usage >&2; exit 2; }
@@ -115,11 +119,24 @@ case "$MODE" in
     --list-bound)
         for dst in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset /dev/nvidia[0-9]*; do
             alias=${dst##*/}
+            selected "$alias" || continue
             src=$(alias_source "$alias") || continue
             [ -e "$dst" ] || [ -L "$dst" ] || continue
             if mountpoint --nofollow -q -- "$dst" 2>/dev/null; then
                 if [ -L "$dst" ] || [ -L "$src" ] || [ ! -c "$src" ] || [ ! "$dst" -ef "$src" ]; then
                     echo "refusing unrelated mount at $dst" >&2
+                    exit 1
+                fi
+                if ! layers=$(awk -v "target=$dst" '$5 == target { count++ } END { print count + 0 }' /proc/self/mountinfo); then
+                    echo "cannot inspect mount layers at $dst" >&2
+                    exit 1
+                fi
+                if [ "$layers" -gt 1 ]; then
+                    echo "refusing stacked mounts at $dst" >&2
+                    exit 1
+                fi
+                if [ "$layers" -ne 1 ]; then
+                    echo "cannot verify mount at $dst" >&2
                     exit 1
                 fi
                 printf '%s\n' "$alias"
