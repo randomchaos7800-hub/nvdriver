@@ -10,6 +10,7 @@ pub mod preempt;
 pub mod reset;
 pub mod switch;
 pub mod timeslice;
+pub mod tsg_preempt;
 use crate::mmu::ramin::Aperture;
 use nv_rs_abi::NvStatus;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -9,6 +9,7 @@ use crate::kernel_vec::{AutoKernelVec, KernelVec};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
+use nv_rs_core::fifo::tsg_preempt::{tsg_preempt_command, TsgPreemptTable, TsgTrack};
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 pub use nv_rs_core::gpu::chip_arch::EngineArchMode;
 use nv_rs_core::gpu::cilp_preempt::ComputePreemptMode;
@@ -573,15 +574,6 @@ struct Pt4kAllocation {
     generation: u64,
 }
 
-/// Per-TSG runlist tracking entry for clean preemption/teardown without a 64-TSG cap.
-#[derive(Clone, Copy)]
-pub struct TsgTrack {
-    preempt_command: Option<u32>,
-    staged_command: Option<(u8, u32)>,
-    pub tsg_id: u32,
-    pub runlist: u8,
-}
-
 /// Per-TSG copy of the golden GR MAIN context buffer in VRAM (`_nv033210rm`).
 #[derive(Clone, Copy)]
 pub struct TsgGrCtx {
@@ -824,7 +816,7 @@ pub struct LiveEngine {
     pub attrib_cb_phys: u64,
     /// Tracking state for clean preemption/unbind on `deactivate()` (unbounded TSG/ChIDs).
     pub used_runlists: u32,
-    pub tracked_tsgs: KernelVec<TsgTrack>,
+    pub tracked_tsgs: TsgPreemptTable<KernelVec<TsgTrack>>,
     pub tracked_channels: KernelVec<u32>,
     /// Storm-guarded PGRAPH-only (`0x1000`) IRQ servicer (armed only when `live_pci_irq=1`).
     pub irq_servicer: StormGuardedServicer,
@@ -1007,6 +999,29 @@ impl nv_rs_core::gpu::gv100_ce_scrub::ScrubCeHw for LiveScrubCeIo<'_> {
     }
 }
 
+mod tsg_slots {
+    use crate::kernel_vec::KernelVec;
+    use nv_rs_core::fifo::tsg_preempt::{TsgSlots, TsgTrack};
+
+    impl TsgSlots for KernelVec<TsgTrack> {
+        fn entries(&self) -> &[TsgTrack] {
+            KernelVec::as_slice(self)
+        }
+
+        fn entries_mut(&mut self) -> &mut [TsgTrack] {
+            KernelVec::as_mut_slice(self)
+        }
+
+        fn push(&mut self, entry: TsgTrack) -> bool {
+            KernelVec::push(self, entry).is_some()
+        }
+
+        fn retain<F: FnMut(&TsgTrack) -> bool>(&mut self, keep: F) {
+            KernelVec::retain(self, keep);
+        }
+    }
+}
+
 impl LiveEngine {
     pub const fn uses_mmu_v2(&self) -> bool {
         !self.arch_mode.is_maxwell()
@@ -1060,7 +1075,7 @@ impl LiveEngine {
             pagepool_phys: 0,
             attrib_cb_phys: 0,
             used_runlists: 0,
-            tracked_tsgs: KernelVec::new(),
+            tracked_tsgs: TsgPreemptTable::new(KernelVec::new()),
             tracked_channels: KernelVec::new(),
             irq_servicer: StormGuardedServicer::new(PMC_BIT_PGRAPH),
             irq_armed: false,
@@ -1125,25 +1140,11 @@ impl LiveEngine {
     }
 
     fn record_tsg(&mut self, tsg_id: u32, runlist: u8, preempt_command: u32) -> bool {
-        for slot in self.tracked_tsgs.iter_mut() {
-            if slot.tsg_id == tsg_id {
-                slot.staged_command = Some((runlist, preempt_command));
-                return true;
-            }
-        }
-        self.tracked_tsgs.push(TsgTrack {
-            tsg_id,
-            runlist,
-            preempt_command: None,
-            staged_command: Some((runlist, preempt_command)),
-        }).is_some()
+        self.tracked_tsgs.record(tsg_id, runlist, preempt_command)
     }
 
     fn tsg_runlist_of(&self, tsg_id: u32) -> Option<u8> {
-        self.tracked_tsgs
-            .iter()
-            .find(|t| t.tsg_id == tsg_id && t.preempt_command.is_some())
-            .map(|t| t.runlist)
+        self.tracked_tsgs.committed_runlist(tsg_id)
     }
 
     /// Copy-engine runlists decoded from the PTOP device-info table. BAR0 read failures are kept
@@ -6204,7 +6205,7 @@ impl LiveEngine {
             // 2. Preempt all TSGs ever scheduled (`_nv040364rm` + `_nv028338rm`:
             //    write `0x2634 = 0x0100_0000 | tsg`, poll `0x2634 & (1 << 20) == 0`).
             for &entry in self.tracked_tsgs.as_slice() {
-                let Some(command) = entry.preempt_command else { continue };
+                let Some(command) = entry.committed_command() else { continue };
                 if !self.arch_mode.is_pascal() && matches!(entry.runlist, 1..=5) {
                     continue;
                 }
@@ -8325,6 +8326,8 @@ impl Engine for LiveEngine {
                 slot.active = false;
             }
         }
+        // Callers reach here only after no retired channel still holds this id.
+        self.tracked_tsgs.release(group, false);
     }
 
     fn instance_alloc(&mut self, _gpu: u32, _channel: u32) -> Result<Instance, NvStatus> {
@@ -8653,9 +8656,7 @@ impl Engine for LiveEngine {
             }
             self.runlist_pending[rl] = [false; 2];
         }
-        for entry in self.tracked_tsgs.iter_mut() {
-            entry.staged_command = None;
-        }
+        self.tracked_tsgs.clear_staged();
         self.runlist_active = runlist;
         self.runlist_write_pos = 0;
         self.runlist_entries = 0;
@@ -8710,7 +8711,7 @@ impl Engine for LiveEngine {
     fn runlist_group(&mut self, _gpu: u32, header: [u32; 4]) -> NvStatus {
         let tsg_id = header[2] & 0xfff;
         let active_rl = self.runlist_active as u8;
-        if !self.record_tsg(tsg_id, active_rl, 0x0100_0000 | tsg_id) {
+        if !self.record_tsg(tsg_id, active_rl, tsg_preempt_command(tsg_id)) {
             return status::NO_MEMORY;
         }
         let st = if self.arch_mode.is_legacy_8b_runlist() {
@@ -8777,12 +8778,7 @@ impl Engine for LiveEngine {
             return st;
         }
         // PFIFO has accepted this buffer, even if the subsequent wait times out.
-        for entry in self.tracked_tsgs.iter_mut() {
-            if let Some((rl, command)) = entry.staged_command.take() {
-                entry.runlist = rl;
-                entry.preempt_command = Some(command);
-            }
-        }
+        self.tracked_tsgs.commit_staged();
         self.runlist_flip[rl] ^= 1;
         // Wait for PFIFO to finish parsing the new runlist before CCSR unbind.
         let st = self.runlist_wait(gpu, runlist);
@@ -8853,8 +8849,7 @@ impl Engine for LiveEngine {
                 return status::OK;
             }
         }
-        let command = self.tracked_tsgs.iter().find(|entry| entry.tsg_id == group)
-            .and_then(|entry| entry.preempt_command).unwrap_or(0x0100_0000 | (group & 0xfff));
+        let command = self.tracked_tsgs.preempt_command(group);
         if self.has_gp107_graphics() {
             if self.write_pascal_register(TSG_PREEMPT_REG, command).is_err() {
                 return status::INVALID_STATE;
