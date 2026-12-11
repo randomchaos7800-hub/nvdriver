@@ -31,7 +31,8 @@ use nv_rs_core::gpu::thermal_power::{
 };
 use nv_rs_core::mmu::ramin::Aperture;
 use nv_rs_core::rmapi::channel::{
-    ContextBuffer, Engine, Eviction, GrObject, Instance, KernelIds, Phase, PromoteEntry, RamfcPolicy,
+    decide_ctx_page, decide_restore, ramfc_rmw_confirmed, ContextBuffer, Engine, EncoderCtxPage,
+    EncoderSchedRestore, Eviction, GrObject, Instance, KernelIds, Phase, PromoteEntry, RamfcPolicy,
     RunlistOwner, CONTEXT_BUFFERS, RUNQUEUES,
 };
 use nv_rs_core::rmapi::status;
@@ -6087,6 +6088,37 @@ impl LiveEngine {
         self.deactivate()
     }
 
+    /// Return a context page that nothing references. The cursor still owns it when no later
+    /// allocation moved the bump pointer; otherwise the zeroed page joins the 4 KiB cache.
+    fn release_unreferenced_ctx_page(&mut self, page: u64, saved_cursor: u64) {
+        if self.vram_cursor == page {
+            self.vram_cursor = saved_cursor;
+        } else {
+            let _ = self.free_pt_4k.push(page);
+        }
+    }
+
+    /// Undo an NVENC0 alloc that did not finish. `pointer_installed` is the
+    /// `pramin_write64_checked` `may_have_stored` flag, or true once that store has returned Ok.
+    fn abandon_nvenc_ctx(
+        &mut self,
+        st: NvStatus,
+        sched: u32,
+        page: u64,
+        saved_cursor: u64,
+        pte_installed: bool,
+        pointer_installed: bool,
+    ) -> NvStatus {
+        if decide_ctx_page(pte_installed, pointer_installed) == EncoderCtxPage::Reclaim {
+            self.release_unreferenced_ctx_page(page, saved_cursor);
+        }
+        if decide_restore(pointer_installed) == EncoderSchedRestore::Restore {
+            self.set_encoder_scheduler_mask(sched).err().unwrap_or(st)
+        } else {
+            st
+        }
+    }
+
     fn set_encoder_scheduler_mask(&self, mask: u32) -> Result<(), NvStatus> {
         self.pci_write32_checked(SCHED_DISABLE_REG, mask)?;
         self.flush_bus_checked()?;
@@ -9008,6 +9040,7 @@ impl Engine for LiveEngine {
         }
         // 2. Allocate 4 KiB zeroed Falcon engine context buffer in VRAM and map into the
         //    channel's VA space (`PDE3` at instance + 0x200).
+        let saved_cursor = self.vram_cursor;
         let Some(ctx_phys) = self.alloc_vram(0x1000, 0x1000) else {
             if nvenc0 {
                 return self.set_encoder_scheduler_mask(sched).err().unwrap_or(status::NO_MEMORY);
@@ -9019,10 +9052,19 @@ impl Engine for LiveEngine {
             }
             return status::NO_MEMORY;
         };
-        self.pramin_zero(ctx_phys, 0x1000);
+        if nvenc0 {
+            if let Err(st) = self.pramin_zero_checked(ctx_phys, 0x1000) {
+                return self.abandon_nvenc_ctx(st, sched, ctx_phys, saved_cursor, false, false);
+            }
+        } else {
+            self.pramin_zero(ctx_phys, 0x1000);
+        }
         let pdb_lo = self.pramin_read32(instance.address + 0x200);
         let pdb_hi = self.pramin_read32(instance.address + 0x204);
         let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
+        // A PTE store is unchecked, and the TLB-failure clear is unchecked too, so the page
+        // may still be mapped whenever a PTE write was issued.
+        let mut pte_installed = false;
         let (wfi_lo, wfi_hi) = if pde3 != 0 && (pdb_lo & 0x3) == 0 {
             let va = 0x7f_fff0_0000u64 + u64::from(channel & 0xfff) * 0x1000;
             let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
@@ -9030,6 +9072,7 @@ impl Engine for LiveEngine {
                 let pte_idx = (va >> 12) & 0x1ff;
                 self.pramin_write64(pte4k + pte_idx * 8, ((ctx_phys >> 12) << 8) | 0x01);
                 self.flush_bus();
+                pte_installed = true;
                 if self.flush_tlb(pde3) {
                     (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
                 } else {
@@ -9049,28 +9092,82 @@ impl Engine for LiveEngine {
             // Keep scheduling disabled on an ambiguous write to either half.
             let slot = instance.address + 0x290;
             let pointer = u64::from(wfi_lo) | (u64::from(wfi_hi) << 32);
-            if let Err((st, _)) = self.pramin_write64_checked(slot, pointer) {
-                return st;
+            if let Err((st, may_have_stored)) = self.pramin_write64_checked(slot, pointer) {
+                return self.abandon_nvenc_ctx(
+                    st,
+                    sched,
+                    ctx_phys,
+                    saved_cursor,
+                    pte_installed,
+                    may_have_stored,
+                );
             }
             if let Err(st) = self.flush_bus_checked() {
-                return st;
+                return self.abandon_nvenc_ctx(st, sched, ctx_phys, saved_cursor, pte_installed, true);
             }
             match self.pramin_read64_checked(slot) {
                 Ok(value) if value == pointer => {}
-                Ok(_) => return status::INVALID_STATE,
-                Err(st) => return st,
+                Ok(_) => {
+                    return self.abandon_nvenc_ctx(
+                        status::INVALID_STATE,
+                        sched,
+                        ctx_phys,
+                        saved_cursor,
+                        pte_installed,
+                        true,
+                    );
+                }
+                Err(st) => {
+                    return self.abandon_nvenc_ctx(
+                        st,
+                        sched,
+                        ctx_phys,
+                        saved_cursor,
+                        pte_installed,
+                        true,
+                    );
+                }
             }
-        }
-        self.pramin_write32(instance.address + 0x210, wfi_lo);
-        self.pramin_write32(instance.address + 0x214, wfi_hi);
-        let ramfc_ac = self.pramin_read32(instance.address + 0xac);
-        self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
-        if nvenc0 {
+            if let Err(st) = self.pramin_write32_checked(instance.address + 0x210, wfi_lo) {
+                return self.abandon_nvenc_ctx(st, sched, ctx_phys, saved_cursor, pte_installed, true);
+            }
+            if let Err(st) = self.pramin_write32_checked(instance.address + 0x214, wfi_hi) {
+                return self.abandon_nvenc_ctx(st, sched, ctx_phys, saved_cursor, pte_installed, true);
+            }
+            let ramfc = instance.address + 0xac;
+            let Some(ramfc_ac) = self.pramin_read32_checked(ramfc) else {
+                return self.abandon_nvenc_ctx(
+                    status::INVALID_STATE,
+                    sched,
+                    ctx_phys,
+                    saved_cursor,
+                    pte_installed,
+                    true,
+                );
+            };
+            let stored = ramfc_ac | 0x1_0000;
+            if let Err(st) = self.pramin_write32_checked(ramfc, stored) {
+                return self.abandon_nvenc_ctx(st, sched, ctx_phys, saved_cursor, pte_installed, true);
+            }
+            if !ramfc_rmw_confirmed(stored, self.pramin_read32_checked(ramfc)) {
+                return self.abandon_nvenc_ctx(
+                    status::INVALID_STATE,
+                    sched,
+                    ctx_phys,
+                    saved_cursor,
+                    pte_installed,
+                    true,
+                );
+            }
             return match self.set_encoder_scheduler_mask(sched & !rl_bit) {
                 Ok(()) => status::OK,
                 Err(st) => st,
             };
         }
+        self.pramin_write32(instance.address + 0x210, wfi_lo);
+        self.pramin_write32(instance.address + 0x214, wfi_hi);
+        let ramfc_ac = self.pramin_read32(instance.address + 0xac);
+        self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
         self.flush_bus();
         self.wr32(SCHED_DISABLE_REG, sched & !rl_bit);
         self.flush_bus();
