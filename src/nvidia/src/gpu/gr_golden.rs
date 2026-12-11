@@ -151,6 +151,14 @@ pub(crate) const fn is_pri_error(v: u32) -> bool {
     v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000
 }
 
+pub const fn checked_pri_status(value: u32) -> Option<u32> {
+    if is_pri_error(value) {
+        None
+    } else {
+        Some(value)
+    }
+}
+
 /// Polls GR until idle (`_nv033729rm` core check: `0x400700`, `0x409b00`, `0x200`, `0x40060c`).
 pub fn wait_gr_idle<I: Io>(io: &mut I) -> NvStatus {
     for _ in 0..MAX_POLLS {
@@ -745,6 +753,20 @@ mod tests {
     use super::*;
     extern crate std;
     use std::vec::Vec;
+
+    #[test]
+    fn checked_pri_status_rejects_failed_pending_reads() {
+        for value in [u32::MAX, 0xbad0_0000, 0xbad0_ffff] {
+            assert_eq!(checked_pri_status(value), None);
+        }
+    }
+
+    #[test]
+    fn checked_pri_status_preserves_pending_masks() {
+        for value in [0, 1, 0x0008_0000] {
+            assert_eq!(checked_pri_status(value), Some(value));
+        }
+    }
 
     struct FakeGr {
         writes: Vec<(u32, u32)>,
