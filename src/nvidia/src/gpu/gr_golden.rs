@@ -784,6 +784,15 @@ mod tests {
         }
     }
 
+    /// [O] A healthy Tesla P40 (10de:1b38) reads `0xbad0_0100` from the interrupt
+    /// status words of PBDMA 4-13. Without the `0xbad` prefix the same low bits
+    /// are an ordinary pending word.
+    #[test]
+    fn checked_pri_status_rejects_the_p40_pbdma_4_to_13_word() {
+        assert_eq!(checked_pri_status(0xbad0_0100), None);
+        assert_eq!(checked_pri_status(0x0000_0100), Some(0x0000_0100));
+    }
+
     #[test]
     fn checked_pri_status_preserves_pending_masks() {
         for value in [0, 1, 0x0008_0000] {

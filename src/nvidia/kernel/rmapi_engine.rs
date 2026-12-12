@@ -24530,4 +24530,42 @@ mod tests {
             "PRI error PBDMA words must not be written back: {writes:?}"
         );
     }
+
+    /// [O] A healthy Tesla P40 (10de:1b38) reads `0xbad0_0100` from the interrupt
+    /// status words of PBDMA 4-13 (`0x48108`/`0x48148` through `0x5a108`/`0x5a148`).
+    /// The word is neither 0 nor all-ones and its low bits look like a pending bit.
+    #[test]
+    fn clear_pfifo_pbdma_intrs_treats_the_p40_pbdma_4_to_13_word_as_a_pri_error() {
+        const P40_WORD: u32 = 0xbad0_0100;
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.pci = mock.pci();
+        let mut status_words = std::vec::Vec::new();
+        for p in 4..14u64 {
+            status_words.push(0x4_0108 + p * 0x2000);
+            status_words.push(0x4_0148 + p * 0x2000);
+        }
+        assert_eq!(status_words[..2], [0x4_8108, 0x4_8148]);
+        assert_eq!(status_words[18..], [0x5_a108, 0x5_a148]);
+        mock.with(|m| {
+            for &register in &status_words {
+                m.pri_error_reads.insert(register, P40_WORD);
+            }
+            // Positive control: the same low bits as a real pending word on PBDMA 0.
+            m.pri_error_reads.insert(0x4_0108, P40_WORD & 0xffff);
+        });
+
+        eng.clear_pfifo_pbdma_intrs();
+        let writes = mock.with(|m| m.reg_writes.clone());
+        assert!(
+            writes.contains(&(0x4_0108, P40_WORD & 0xffff)),
+            "a real pending PBDMA word must still be acknowledged: {writes:?}"
+        );
+        for register in status_words {
+            assert!(
+                writes.iter().all(|&(off, _)| off != register),
+                "the P40 word at {register:#x} must not be written back: {writes:?}"
+            );
+        }
+    }
 }
