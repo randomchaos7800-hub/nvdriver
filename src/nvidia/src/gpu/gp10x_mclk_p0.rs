@@ -980,6 +980,14 @@ pub const PCI_ID_GTX_1080_TI: u32 = 0x1b06_10de;
 /// (`reports/original-mmiotrace-gp102-mclk-p0-summary.json`).
 pub const TRACED_ACTIVE_SUBP0: u8 = 0x3e;
 
+/// `active_subp0` of a second traced board (MSI `1462:3602`, fuse word `0x10`):
+/// subpartition 0 fused off on FBP4 only. The original driver's scripts on that board
+/// skip `0x910910` and poll `0x910974` with mask `0x0c`, as the builders do for `0x2f`.
+///
+/// Evidence class: original-driver mmiotrace observation (NVIDIA 580.178.04 on GP102
+/// `10de:1b06` subsystem `1462:3602`, load-driven P8 -> P0 -> P5 -> P8, two cycles).
+pub const TRACED_ACTIVE_SUBP0_FBP4: u8 = 0x2f;
+
 /// Raw register values the scope guard decides on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScopeProbe {
@@ -996,7 +1004,7 @@ pub struct ScopeProbe {
 }
 
 /// Scope guard of the MCLK switch: `Some(active_subp0)` only for a GTX 1080 Ti
-/// (`10de:1b06`, GP102, six FBPs) with RAM strap 0 and the traced subpartition layout.
+/// (`10de:1b06`, GP102, six FBPs) with RAM strap 0 and one of the traced subpartition layouts.
 ///
 /// The device ID is what excludes the other GP102 boards, among them the GDDR5 ones
 /// (Tesla P40 `10de:1b38`): the open sources give no memory-type register to test.
@@ -1004,8 +1012,9 @@ pub struct ScopeProbe {
 /// (`nvkm_fb_bios_memtype()`), so no positive GDDR5X register check is made here.
 ///
 /// The fuse word is refused when it reads as a failed BAR0 access (`0xbadf....`, all
-/// ones) or when it gives any layout other than `TRACED_ACTIVE_SUBP0`: the scripts for
-/// another set of fused-off subpartitions were never observed. Its bits above 5 are not
+/// ones) or when it gives any layout other than `TRACED_ACTIVE_SUBP0` or
+/// `TRACED_ACTIVE_SUBP0_FBP4`: the scripts for another set of fused-off subpartitions
+/// were never observed. Its bits above 5 are not
 /// interpreted.
 pub fn gp102_strap0_scope(probe: &ScopeProbe) -> Option<u8> {
     let chip = (probe.boot0 >> 20) & 0x1ff;
@@ -1025,7 +1034,7 @@ pub fn gp102_strap0_scope(probe: &ScopeProbe) -> Option<u8> {
         return None;
     }
     let active_subp0 = !(fuse as u8) & FBP_MASK;
-    if active_subp0 != TRACED_ACTIVE_SUBP0 {
+    if active_subp0 != TRACED_ACTIVE_SUBP0 && active_subp0 != TRACED_ACTIVE_SUBP0_FBP4 {
         return None;
     }
     Some(active_subp0)
@@ -1625,6 +1634,35 @@ mod tests {
             .any(|w| w == [0x0013_2024, 0x0004_3b01]));
     }
 
+    #[test]
+    fn seq_scripts_keep_size_for_any_single_fused_fbp() {
+        let mut buf = [0u32; SEQ_MAX_WORDS];
+        for off in 0..FBP_COUNT {
+            let active_subp0 = FBP_MASK & !(1u8 << off);
+            let n1 = build_seq1_init_p8(active_subp0, &mut buf).unwrap();
+            validate_seq_stream(&buf[..n1]);
+            assert_eq!(n1, 209 - 17);
+            let fused_910 = 0x0090_0910 + (off as u32) * FBP_STRIDE;
+            assert!(!buf[..n1].contains(&fused_910));
+            let n2 = build_seq2_p8_to_p0(
+                active_subp0,
+                PAD_CAL_CFG_STOCK,
+                0x5555_d4eb,
+                0x5555_e4e4,
+                DRAMPLL_COEFF_P0,
+                MRS14_STOCK,
+                &mut buf,
+            )
+            .unwrap();
+            validate_seq_stream(&buf[..n2]);
+            assert_eq!(n2, 362 - 17);
+            assert!(!buf[..n2].contains(&fused_910));
+            let n4 = build_seq4_p5_to_p8(active_subp0, &mut buf).unwrap();
+            validate_seq_stream(&buf[..n4]);
+            assert_eq!(n4, 251 - 17);
+        }
+    }
+
     fn fnv1a_words(words: &[u32]) -> u32 {
         let mut h: u32 = 0x811c_9dc5;
         for &w in words {
@@ -1824,7 +1862,7 @@ mod tests {
             };
             assert_eq!(gp102_strap0_scope(&probe), None, "{fuse:#x}");
         }
-        // Untraced layouts: all twelve subpartitions, or a different FBP fused off.
+        // Untraced layouts: all twelve subpartitions, another FBP fused off, or several.
         for fuse in [0x0000_0000, 0x0000_0020, 0x0000_0002, 0x0000_0003] {
             let probe = ScopeProbe {
                 fuse_subp0: fuse,
@@ -1832,6 +1870,12 @@ mod tests {
             };
             assert_eq!(gp102_strap0_scope(&probe), None, "{fuse:#x}");
         }
+        // The second traced layout: FBP4 fused off (MSI `1462:3602` reads fuse 0x10).
+        let probe = ScopeProbe {
+            fuse_subp0: 0x0000_0010,
+            ..IN_SCOPE
+        };
+        assert_eq!(gp102_strap0_scope(&probe), Some(TRACED_ACTIVE_SUBP0_FBP4));
         // Bits above the six FBPs are not interpreted.
         let probe = ScopeProbe {
             fuse_subp0: 0x0000_0041,

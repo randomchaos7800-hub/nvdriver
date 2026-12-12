@@ -1,0 +1,74 @@
+{
+  "evidence_class": "original-driver mmiotrace observation",
+  "gpu": {
+    "pci": "0000:03:00.0",
+    "pci_id": "10de:1b06",
+    "subsystem": "1462:3602",
+    "chip": "GP102 (MSI GTX 1080 Ti, GDDR5X, strap 0, 11 active subpartitions / active_subp0=0x2f, fuse word 0x21c00=0x10)",
+    "original_driver": "NVIDIA UNIX x86_64 Kernel Module 580.178.04",
+    "kernel": "7.3.6-070306-generic (mainline, unpatched, CONFIG_MMIOTRACE=y)"
+  },
+  "capture": {
+    "method": "mmiotrace enabled, cold insmod of nvidia.ko and nvidia-uvm.ko, nvidia-smi query loop held open, two cycles of a short CUDA load (llama-simple, 200 tokens) each followed by 40 s idle, rmmod. Buffer read once from /sys/kernel/tracing/trace after tracing_on=0.",
+    "why_not_lmc": "nvidia-smi -lmc 405,405 / 5505,5505 returned 'Setting locked Memory clocks is not supported' on this board with 580.178.04, so the switch was driven by load.",
+    "why_not_trace_pipe": "A first capture streamed through `cat trace_pipe` lost about 40% of records (10739 truncated lines, one per 4 KiB page). It is not used here.",
+    "observed_states": "P8 405 MHz, P5 810 MHz, P2 5005 MHz, P0 5508 MHz (nvidia-smi clocks.mem)"
+  },
+  "raw_traces_not_committed": [
+    {
+      "label": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+      "bytes": 93401789,
+      "lines": 2115278,
+      "entries_in_buffer_vs_written": "2115266/2115266",
+      "sha256": "bbebca0281d371f1f26990ddd8270b2e05d1a4dac8dcbb1b3d4623ddd9b7b142"
+    }
+  ],
+  "scope_reads": {
+    "boot0_0x000000": "0x132000a1",
+    "strap_0x101000": "0x00400080",
+    "fbp_count_0x022438": "0x6",
+    "fuse_subp0_0x021c00": "0x10 (512 reads, no other value)",
+    "pad_cal_cfg_0x9a0b00": "0x22222206",
+    "mrs14_0x9a035c": "0x00e00000",
+    "drampll_coeff_0x132004": "0x00011201 and 0x00011401"
+  },
+  "host_tables_vs_gp10x_mclk_p0_rs": {
+    "note": "Each (register, value) pair of the table was written by the original driver in this trace.",
+    "FBPA_CG_INIT": "4 of 4",
+    "FBIO_SHADOW_BANK_INIT": "72 of 72",
+    "FBPA_04XX_SAFE": "6 of 6",
+    "FBPA_04XX_P0": "6 of 6",
+    "FBPA_04XX_P5": "6 of 6"
+  },
+  "layout_dependent_observations": {
+    "subp_writes": "Across all 16 decoded SEQ scripts the per-FBP list is 0x900910, 0x900914, 0x904910, 0x904914, 0x908910, 0x908914, 0x90c910, 0x90c914, 0x910914, 0x914910, 0x914914. 0x910910 (FBP4 subpartition 0) is never written.",
+    "training_poll_masks": "0x900974, 0x904974, 0x908974, 0x90c974, 0x914974: mask 0x0f. 0x910974: mask 0x0c. 23 polls of each, no other mask.",
+    "host_training_reads": "0x900974 + fbp*0x4000 read 0x0 on all six FBPs (16 reads each)."
+  },
+  "decoded_seq_scripts": {
+    "note": "Scripts were rebuilt from the 8-byte writes to the PMU super-surface (BAR3 offset 0x210f60 on this board) and compared word by word with build_seq*(active_subp0=0x2f, ...) fed the pad values the driver had just read. Every script carries the 13-word PDISP preamble and the 0x62c000 tail that the headless builders omit.",
+    "seq1_init_p8": {
+      "lines": "929773-929878", "trace_words": 211, "headless_words": 192,
+      "difference": "one extra pair in the trace: (0x9a0b14, 0x5555f3f3)"
+    },
+    "seq2_p8_to_p0": {
+      "lines": "937281-937464 and 1796416-1796599", "trace_words": 364, "headless_words": 347,
+      "difference": "second instance: none beyond preamble and tail. First instance: 0x9a0b04 and 0x9a0b14 carry 0x3333b6d4 / 0x3333f3f3 where the builder writes 0x33330000."
+    },
+    "seq3_p0_to_p5": {
+      "lines": "1099313-1099494, 1213062-1213241, 1675026-1675205, 1995689-1995870", "trace_words": "362 / 360", "headless_words": 345,
+      "difference": "first instance: 0x9a0b04 / 0x9a0b14 carry 0x5555c5e8 / 0x5555f2f2 where the builder writes 0x55550000. Later instances (entered from P2) lack the builder's (0x9a0808, 0x4aa00050) pair."
+    },
+    "seq4_p5_to_p8": {
+      "lines": "1686575-1686702 and 2007619-2007746", "trace_words": 253, "headless_words": 234,
+      "difference": "one extra pair in the trace: (0x9a0b14, 0x5555eeee)"
+    },
+    "not_modelled_by_the_builders": "268-word scripts (0x132000=0x98030000/0x98030001, 0x132024=0x00053201 or 0x00053301) and 360/362-word scripts with 0x132024=0x00053301: transitions through P2 (5005 MHz)."
+  },
+  "silicon_run_of_the_builders_on_this_board": {
+    "branch": "gp102-1080ti @ c05126d7 plus the scope-guard change accepting active_subp0=0x2f",
+    "options": "driver_version=580.178.04 gp10x_fan_pmu=1 gp10x_mclk_p0=3 gp10x_boost3=1",
+    "dmesg": "bringup note 4c4701d3 0000102f, 4c4701ea 00000000, no 4c4701df, no Xid",
+    "result": "mem_clock_mhz 5508; llama-bench qwen2.5-7b Q4_K_M tg128 59.36 +/- 0.13 t/s (original driver 55.50 +/- 2.43); 64-token output identical to the original driver; 25 min soak, 57 bench runs and 57 CUDA checks, 0 failures, peak 77 C"
+  }
+}
