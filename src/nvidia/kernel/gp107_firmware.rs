@@ -161,7 +161,11 @@ impl EncoderFirmware {
         write_image(aperture, address, bytes)?;
         check_image(aperture, address, bytes)?;
         let regs = &mut *aperture.guard;
-        reset_falcon(regs, BASE)?;
+        if !matches!(reset_falcon(regs, BASE)?, FalconReset::Completed) {
+            // A vetoed or unreleased reset leaves NVENC unresolved; fail before
+            // programming DMA/STARTCPU and let the caller keep cleanup ownership.
+            return Err(-5);
+        }
         // The GP107 OBJMSENC boot path leaves FBIF policy in place. It sets
         // context-required DMA before loading the resident Falcon code.
         regs.write(BASE + 0x10, 0xfff2)?;
@@ -796,17 +800,208 @@ fn engine_pmc_mask(guard: &mut LockedGpuRegisters, engine: u32) -> Result<u32, i
     Err(-19)
 }
 
-fn reset_falcon(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i32> {
-    masked_write(guard, base + 0x3c0, 1, 1)?;
-    unsafe { nv_rs_os_busy_us(10) };
-    masked_write(guard, base + 0x3c0, 1, 0)?;
-    for _ in 0..1000 {
-        if read_pri_status(guard, base + 0x10c)? & 6 == 0 {
-            return Ok(());
+/// `_nv052197rm(gpu, falcon, false)`: clear pending Falcon interrupts.
+/// The unload launcher calls this inside the reset hold and again after
+/// the reset release (`_nv052043rm`).
+fn falcon_mask_interrupts(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i32> {
+    guard.write(base + 0x14, 0xffff)
+}
+
+/// Register access for the Falcon reset helpers: load and teardown paths use
+/// PRI-checked reads (`PriRegs`), the unload preamble uses raw reads
+/// (`RawRegs`), and the unit tests substitute a sparse register file.
+trait FalconResetRegs {
+    fn read_reg(&mut self, offset: u32) -> Result<u32, i32>;
+    fn write_reg(&mut self, offset: u32, value: u32) -> Result<(), i32>;
+}
+
+struct PriRegs<'a>(&'a mut LockedGpuRegisters);
+
+impl FalconResetRegs for PriRegs<'_> {
+    fn read_reg(&mut self, offset: u32) -> Result<u32, i32> {
+        read_pri_status(self.0, offset)
+    }
+
+    fn write_reg(&mut self, offset: u32, value: u32) -> Result<(), i32> {
+        self.0.write(offset, value)
+    }
+}
+
+struct RawRegs<'a>(&'a mut LockedGpuRegisters);
+
+impl FalconResetRegs for RawRegs<'_> {
+    fn read_reg(&mut self, offset: u32) -> Result<u32, i32> {
+        self.0.read(offset)
+    }
+
+    fn write_reg(&mut self, offset: u32, value: u32) -> Result<(), i32> {
+        self.0.write(offset, value)
+    }
+}
+
+/// Outcome of a Falcon reset request, so a reset the hardware vetoed, or one
+/// whose scrub never cleared, is distinguishable from a completed one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FalconReset {
+    /// RESET was written as 1, released as 0, and the scrub poll cleared.
+    Completed,
+    /// RESET_ALLOWED (`base+0x3c4` bit 4) was clear, so no RESET write was
+    /// made: stock `_nv052194rm` replies `RESET_NOT_ALLOWED` (0x1b).
+    SkippedNotAllowed,
+    /// RESET=1 was written but the release phase saw RESET_ALLOWED clear, so
+    /// RESET=0 was not written (stock discards that status too).
+    HoldNotReleased,
+    /// The unload preamble's outcome when the release wrote RESET=0 but the
+    /// scrub poll (`base+0x10c` bits 2:1) never cleared: Falcon memory may
+    /// still be scrubbing. `unload_protection` refuses to bind or stage the
+    /// recovery firmware on this outcome, as the merge base's fatal
+    /// `reset_falcon` (-110) did before reaching them.
+    ScrubTimeout,
+}
+
+/// Falcon reset hold/release from stock `_nv052192rm` (hold),
+/// `_nv052223rm` (already held), `_nv052197rm` (interrupt mask),
+/// `_nv028516rm` (halt), `_nv052194rm` (`_nv030971rm`/`_nv052252rm`:
+/// RESET_ALLOWED guard, the reset register and ten readbacks) and
+/// `_nv028785rm` (scrub wait, DMACTL bits 2:1 with `& 6` as in
+/// `nvdec_hs_run::scrub_done`).
+///
+/// The kernel side mirrors these stock functions by name instead of calling
+/// the tree's GV100 ports in `acr_unload.rs`: those are generic over the
+/// GV100 `Services` trait (VBIOS slots, OBJMC clock gating, GPU state flags)
+/// and carry the GV100 `Inputs`/`Error` plumbing, while the kernel launcher
+/// runs on the locked register lease with bring-up notes and its own
+/// raw/PRI-selected reads; sharing them would require porting the whole
+/// GV100 object graph into the module.
+///
+/// Two guards from stock are honoured before any reset-register write:
+/// - `_nv052223rm`: RESET bit 0 already set means the Falcon is held; the
+///   hold step is skipped and only the release step runs;
+/// - `_nv052194rm`: RESET_ALLOWED (`base+0x3c4` bit 4) clear returns
+///   `RESET_NOT_ALLOWED` (0x1b) without writing RESET on hold and release
+///   alike. `_nv052043rm` discards that status, so the reset is a no-op here
+///   rather than a failure: [O] on GP102, a SEC2 after an `nvidia_rs` unload
+///   reads RESET_ALLOWED clear and a skipped reset still binds; a stock
+///   unload leaves RESET_ALLOWED set.
+///
+/// Returns a `FalconReset` so a reset the hardware vetoed is distinguishable
+/// from a completed one. Callers that proceed after `SkippedNotAllowed` rely
+/// on their own state readback (the bind helpers' `wait_bind`, or the PMU
+/// IDLESTATE readback in `stop_partial_start`) for the state they need.
+/// The NVENC encoder cleanup is not such a caller: it keeps its cleanup
+/// ownership and fails the start or teardown on any non-`Completed` outcome.
+///
+/// Callers: load and teardown paths use PRI-checked reads and return
+/// `Err(-110)` on a scrub timeout (kept fatal from the base); the unload
+/// preamble (`reset_falcon_unload`, `_nv052256rm`) uses raw reads and reports
+/// a scrub timeout as `FalconReset::ScrubTimeout` (never `Completed`), so
+/// `unload_protection` stops before binding or staging recovery firmware into
+/// Falcon memory that may still be scrubbing — the merge base failed there
+/// too. The hold wait is never fatal: stock returns its status from
+/// `_nv052192rm` and the launcher discards it.
+fn reset_falcon_with<R: FalconResetRegs>(
+    regs: &mut R,
+    base: u32,
+    unload: bool,
+) -> Result<FalconReset, i32> {
+    // `_nv052223rm`: bit 0 set — the Falcon is already held.
+    let already_held = regs.read_reg(base + 0x3c0)? & 1 != 0;
+    if !already_held {
+        // `_nv052192rm` hold preamble: `_nv052197rm` mask, `_nv028516rm` halt.
+        regs.write_reg(base + 0x14, 0xffff)?;
+        // [D] `_nv028516rm` returns early when the Falcon is stopped (the
+        // tree's port in `acr_unload.rs` tests the GPU state flags, not
+        // CPUCTL). [O] on GP102: the CPUCTL bit 4 (HALTED;
+        // `gp106_sec2_control::wait_halt` reads the same bit on GP106 SEC2)
+        // test below is our guard. After an `nvidia_rs` unload SEC2 reads
+        // CPUCTL 0x10 and RESET_ALLOWED (+0x3c4 bit 4) is already clear
+        // (base, production and this head alike; a stock unload leaves 0x77);
+        // an ICD halt (`ICD_COMMAND` 2 at +0xa4) sent to that already-halted
+        // GP102 SEC2 is what made the next bind time out (-110) until a
+        // reboot, not a transition of RESET_ALLOWED.
+        if regs.read_reg(base + 0x100)? & 0x10 == 0 {
+            regs.write_reg(base + 0xa4, 2)?;
+            for _ in 0..2000 {
+                if regs.read_reg(base + 0xa4)? & 0x200 != 0 {
+                    break;
+                }
+                unsafe { nv_rs_os_busy_us(10) };
+            }
+        }
+        // `_nv052194rm`: RESET_ALLOWED (Falcon+0x3c4 bit 4) clear returns
+        // RESET_NOT_ALLOWED (0x1b) without writing the reset register.
+        if regs.read_reg(base + 0x3c4)? >> 4 & 1 == 0 {
+            return Ok(FalconReset::SkippedNotAllowed);
+        }
+        // Plain `u32::from(!release)` = 1, then ten readbacks (`_nv052252rm`).
+        regs.write_reg(base + 0x3c0, 1)?;
+        for _ in 0..10 {
+            let _ = regs.read_reg(base + 0x3c0)?;
+        }
+        // Hold wait: stock returns the wait status from `_nv052192rm` and the
+        // launcher discards it; a Falcon that does not report held within
+        // the wait does not fail the reset.
+        for _ in 0..1000 {
+            if regs.read_reg(base + 0x3c0)? & 1 != 0 {
+                break;
+            }
+            unsafe { nv_rs_os_busy_us(10) };
         }
         unsafe { nv_rs_os_busy_us(10) };
     }
-    Err(-110)
+    // Release: `_nv052194rm` re-checks RESET_ALLOWED and returns 0x1b without
+    // writing when it is clear; `_nv028785rm` waits for the scrub in DMACTL
+    // bits 2:1.
+    if regs.read_reg(base + 0x3c4)? >> 4 & 1 == 0 {
+        return Ok(if already_held {
+            FalconReset::SkippedNotAllowed
+        } else {
+            FalconReset::HoldNotReleased
+        });
+    }
+    regs.write_reg(base + 0x3c0, 0)?;
+    for _ in 0..10 {
+        let _ = regs.read_reg(base + 0x3c0)?;
+    }
+    for _ in 0..1000 {
+        if regs.read_reg(base + 0x10c)? & 6 == 0 {
+            return Ok(FalconReset::Completed);
+        }
+        unsafe { nv_rs_os_busy_us(10) };
+    }
+    if unload {
+        Ok(FalconReset::ScrubTimeout)
+    } else {
+        Err(-110)
+    }
+}
+
+fn reset_falcon(guard: &mut LockedGpuRegisters, base: u32) -> Result<FalconReset, i32> {
+    reset_falcon_with(&mut PriRegs(guard), base, false)
+}
+
+/// ACR-unload reset preamble: `_nv052192rm` hold (interrupt mask off,
+/// `_nv028516rm` halt, reset register) followed by release (`_nv028785rm`
+/// scrub wait); raw reads for the wait words, hold wait best-effort like the
+/// base, scrub timeout reported as `FalconReset::ScrubTimeout`.
+fn reset_falcon_unload(guard: &mut LockedGpuRegisters, base: u32) -> Result<FalconReset, i32> {
+    reset_falcon_with(&mut RawRegs(guard), base, true)
+}
+
+/// Gate for the unload launcher after its reset preamble: a scrub timeout
+/// must fail before `bind_pmu_instance` and `stage_falcon_bootloader`, as the
+/// merge base's fatal `reset_falcon` (-110) did. The later mailbox and
+/// protection-bound checks can contain a failed unload by withholding backing
+/// reuse, but they cannot make staging into still-scrubbing Falcon memory
+/// safe. A vetoed reset (`SkippedNotAllowed`/`HoldNotReleased`) stays accepted
+/// like stock `_nv052043rm` discarding 0x1b; `wait_bind` is the readback that
+/// has to answer before staging.
+fn unload_reset_ready(reset: FalconReset) -> Result<(), i32> {
+    if reset == FalconReset::ScrubTimeout {
+        Err(-110)
+    } else {
+        Ok(())
+    }
 }
 
 fn bind_falcon_instance(guard: &mut LockedGpuRegisters, instance: u64) -> Result<(), i32> {
@@ -838,7 +1033,14 @@ fn wait_bind(
     Err(-110)
 }
 
-// Falcon v1 PIO ports; Linux v6.8 Nouveau nvkm/falcon/gm200.c.
+// Falcon v1 PIO ports for the DMEM/IMEM staging of `_nv052043rm` /
+// `_nv028470rm`: the boot descriptor goes to DMEM first, then the boot loader
+// to IMEM. The DMEM writer is the ordinary `_nv028456rm` sequence (DMEMC =
+// 0x0100_0000, words through DMEMD): the tree's GP106 SEC2 port
+// (`gp106_sec2_boot.rs:45-51`, `_nv028452rm` -> `_nv028457rm`) decodes the
+// ordinary +621-clear branch for Pascal, with no +0x268 boundary check, no
+// mode bit 28 and no per-word DMEMC fault poll, so a Pascal board reading 0
+// at +0x268 does not select `_nv028457rm`'s checked branch either.
 #[inline(never)]
 fn stage_falcon_bootloader(
     guard: &mut LockedGpuRegisters,
@@ -851,14 +1053,9 @@ fn stage_falcon_bootloader(
         return Err(-22);
     }
     let boot_offset = code_capacity.checked_sub(boot_len).ok_or(-22)?;
-    guard.write(base + 0x180, (1 << 24) | boot_offset)?;
-    for (index, block) in acr.bootloader.chunks_exact(0x100).enumerate() {
-        guard.write(base + 0x188, (acr.boot_address >> 8) + index as u32)?;
-        for word in block.chunks_exact(4) {
-            guard.write(base + 0x184, get_word(word))?;
-        }
-    }
 
+    // `_nv028456rm` (ordinary branch): DMEMC mode bit 24, descriptor words to
+    // DMEMD. The descriptor is 0x54 bytes, word-aligned.
     let mut storage = [0; 0x54];
     let descriptor = &mut storage[..acr.boot_descriptor_bytes()];
     acr.boot_descriptor(CODE_VA, descriptor).map_err(|_| -22)?;
@@ -866,10 +1063,12 @@ fn stage_falcon_bootloader(
     for word in descriptor.chunks_exact(4) {
         guard.write(base + 0x1c4, get_word(word))?;
     }
-    guard.write(base + 0x1c0, 1 << 25)?;
-    for word in descriptor.chunks_exact(4) {
-        if guard.read(base + 0x1c4)? != get_word(word) {
-            return Err(-5);
+
+    guard.write(base + 0x180, (1 << 24) | boot_offset)?;
+    for (index, block) in acr.bootloader.chunks_exact(0x100).enumerate() {
+        guard.write(base + 0x188, (acr.boot_address >> 8) + index as u32)?;
+        for word in block.chunks_exact(4) {
+            guard.write(base + 0x184, get_word(word))?;
         }
     }
     Ok(())
@@ -1027,11 +1226,16 @@ fn run_falcon_bootloader(
     base: u32,
     boot: u32,
     expected: u32,
+    unload_start: bool,
 ) -> Result<(), i32> {
     let pci = guard.pci_token();
     guard.write(base + 0x040, 0xcafe_beef)?;
     guard.write(base + 0x104, boot)?;
-    guard.write(base + 0x100, 2)?;
+    if unload_start {
+        start_unload_falcon(guard, base)?;
+    } else {
+        start_falcon(guard, base)?;
+    }
     let mut clock = crate::clock::LinuxClock;
     let start = clock.monotonic_ns();
     while clock.monotonic_ns().wrapping_sub(start) < 2_000_000_000 {
@@ -1096,23 +1300,43 @@ fn unload_protection(
     let status = (|| {
         write_image(aperture, code, image)?;
         check_image(aperture, code, image)?;
-        reset_falcon(aperture.guard, PMU)?;
+        let _ = unload_reset_ready(reset_falcon_unload(aperture.guard, PMU)?)?;
+        // `_nv052043rm` after the reset: mask interrupts, clear DMACTL bit 0,
+        // then the `_nv052291rm` bit 7 in 0x10ae24.
+        falcon_mask_interrupts(aperture.guard, PMU)?;
+        let dmactl = aperture.guard.read(PMU + 0x10c)?;
+        aperture.guard.write(PMU + 0x10c, dmactl & !1)?;
+        let value = aperture.guard.read(0x10_ae24)?;
+        aperture.guard.write(0x10_ae24, value | 0x80)?;
         bind_pmu_instance(aperture.guard, instance)?;
         stage_falcon_bootloader(aperture.guard, PMU, unload)?;
-        run_falcon_bootloader(aperture.guard, PMU, unload.boot_address, 0x1d)
+        run_falcon_bootloader(aperture.guard, PMU, unload.boot_address, 0x1d, true)
     })();
-    reset_falcon(aperture.guard, PMU).and(status)
+    let _ = reset_falcon(aperture.guard, PMU)?;
+    status
 }
 
 fn start_falcon(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i32> {
-    // The staged secure Falcon advertises that it requires the alternate start
-    // doorbell via CPUCTL bit 6. Nouveau nvkm_falcon_v1_start uses this test.
+    // `_nv028764rm`: CPUCTL bit 6 (alias enable) selects the alias doorbell
+    // at 0x130 instead of CPUCTL 0x100 for STARTCPU.
     let doorbell = if guard.read(base + 0x100)? & 0x40 != 0 {
         0x130
     } else {
         0x100
     };
     guard.write(base + doorbell, 2)
+}
+
+/// CPUCTL value written by the ACR-unload launcher `_nv052256rm`: stock reads
+/// CPUCTL and writes it back with STARTCPU set, not through the alias
+/// doorbell, because the unload path's PMU state has the alias flag clear.
+fn unload_start_control(control: u32) -> u32 {
+    control | 2
+}
+
+fn start_unload_falcon(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i32> {
+    let control = guard.read(base + 0x100)?;
+    guard.write(base + 0x100, unload_start_control(control))
 }
 
 #[inline(never)]
@@ -2057,6 +2281,14 @@ struct FirmwareSlot {
 }
 
 impl FirmwareSlot {
+    /// Quarantine is terminal for the lifetime of this loaded driver: the slot
+    /// keeps the BDF claimed and pins the module reference, so a fresh claim
+    /// for the same device returns -16 and there is no in-driver retry of the
+    /// encoder or PMU cleanup. Ordinary module unload stays blocked even after
+    /// the owner is removed: the quarantined slot retains the module reference
+    /// when it drops, and owner removal keeps the quarantined state and
+    /// reports that a reboot is required (`kernel-open/nvidia/gpu_owner.c:2088-2095`).
+    /// Recovery is a reboot, never an in-place reopen or a driver unload.
     fn quarantined(&self) -> bool {
         !self.retained.is_null()
             || self.original_selector.is_some()
@@ -2485,6 +2717,219 @@ mod tests {
         }
         assert_eq!(gr_fifo_readback_verdict(Err(-5)), (-5i32 as u32, 3));
     }
+    #[test]
+    fn unload_falcon_start_uses_cpuctl_and_keeps_other_bits() {
+        // CPUCTL may already carry other bits (0x50 seen in stock load traces,
+        // 0x10 on a P40 unload); stock writes CPUCTL|STARTCPU through CPUCTL
+        // (no alias doorbell), preserving the halted/alias bits.
+        assert_eq!(unload_start_control(0x50), 0x52);
+        assert_eq!(unload_start_control(0x10), 0x12);
+        assert_eq!(unload_start_control(0), 2);
+        assert_eq!(unload_start_control(0x40) & 0x40, 0x40);
+    }
+
+    /// Sparse register file for the Falcon reset helper tests.
+    struct MockFalconRegs {
+        regs: std::collections::BTreeMap<u32, u32>,
+        writes: std::vec::Vec<(u32, u32)>,
+        hold_ack: bool,
+        clear_reset_allowed_on_hold: bool,
+    }
+
+    impl MockFalconRegs {
+        fn new(entries: &[(u32, u32)], hold_ack: bool) -> Self {
+            Self {
+                regs: entries.iter().copied().collect(),
+                writes: std::vec::Vec::new(),
+                hold_ack,
+                clear_reset_allowed_on_hold: false,
+            }
+        }
+
+        fn writes_to(&self, offset: u32) -> std::vec::Vec<u32> {
+            self.writes
+                .iter()
+                .filter(|(reg, _)| *reg == offset)
+                .map(|(_, value)| *value)
+                .collect()
+        }
+    }
+
+    impl FalconResetRegs for MockFalconRegs {
+        fn read_reg(&mut self, offset: u32) -> Result<u32, i32> {
+            Ok(*self.regs.get(&offset).unwrap_or(&0))
+        }
+
+        fn write_reg(&mut self, offset: u32, value: u32) -> Result<(), i32> {
+            self.writes.push((offset, value));
+            match offset & 0xfff {
+                0x0a4 if value == 2 => {
+                    self.regs.insert(offset, 0x200);
+                }
+                0x3c0 if value == 1 => {
+                    self.regs.insert(offset, u32::from(self.hold_ack));
+                    if self.clear_reset_allowed_on_hold {
+                        let control = *self.regs.get(&(offset + 4)).unwrap_or(&0);
+                        self.regs.insert(offset + 4, control & !0x10);
+                    }
+                }
+                _ => {
+                    self.regs.insert(offset, value);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    const TEST_FALCON: u32 = 0x87000;
+
+    #[test]
+    fn reset_with_reset_allowed_clear_does_not_write_reset_register() {
+        // GP102 SEC2 still in LS mode: Falcon+0x3c4 bit 4 clear -> stock
+        // _nv052194rm returns RESET_NOT_ALLOWED (0x1b) without writing RESET
+        // (the launcher discards it). The previous helper wrote RESET=1 and
+        // returned -110. The outcome distinguishes the veto from a reset.
+        let mut regs = MockFalconRegs::new(&[(TEST_FALCON + 0x3c4, 0)], true);
+        assert_eq!(
+            reset_falcon_with(&mut regs, TEST_FALCON, false),
+            Ok(FalconReset::SkippedNotAllowed)
+        );
+        assert!(regs.writes_to(TEST_FALCON + 0x3c0).is_empty());
+        assert_eq!(regs.writes_to(TEST_FALCON + 0xa4), std::vec![2]);
+    }
+
+    #[test]
+    fn reset_skips_halt_request_when_cpu_reports_halted() {
+        // [O] on GP102: a SEC2 after an nvidia_rs unload reads CPUCTL 0x10
+        // (HALTED already set) with RESET_ALLOWED already clear; an ICD halt
+        // sent to that already-halted SEC2 made the next bind time out until
+        // a reboot. The halt preamble must still clear interrupts, but not
+        // write ICD_COMMAND 2 at +0xa4.
+        let mut regs = MockFalconRegs::new(
+            &[
+                (TEST_FALCON + 0x100, 0x10),
+                (TEST_FALCON + 0x3c4, 0x10),
+                (TEST_FALCON + 0x10c, 0),
+            ],
+            true,
+        );
+        assert_eq!(
+            reset_falcon_with(&mut regs, TEST_FALCON, false),
+            Ok(FalconReset::Completed)
+        );
+        assert!(regs.writes_to(TEST_FALCON + 0xa4).is_empty());
+        assert_eq!(regs.writes_to(TEST_FALCON + 0x14), std::vec![0xffff]);
+        assert_eq!(regs.writes_to(TEST_FALCON + 0x3c0), std::vec![1, 0]);
+    }
+
+    #[test]
+    fn reset_writes_plain_one_and_zero_not_read_modify_write() {
+        let other_bits = 0xdead_0e00u32;
+        let mut regs = MockFalconRegs::new(
+            &[
+                (TEST_FALCON + 0x3c4, 0x10),
+                (TEST_FALCON + 0x3c0, other_bits),
+                (TEST_FALCON + 0x10c, 0),
+            ],
+            true,
+        );
+        assert_eq!(
+            reset_falcon_with(&mut regs, TEST_FALCON, false),
+            Ok(FalconReset::Completed)
+        );
+        assert_eq!(regs.writes_to(TEST_FALCON + 0x3c0), std::vec![1, 0]);
+    }
+
+    #[test]
+    fn reset_skips_hold_when_already_held_and_releases() {
+        let mut regs = MockFalconRegs::new(
+            &[
+                (TEST_FALCON + 0x3c4, 0x10),
+                (TEST_FALCON + 0x3c0, 0x31),
+                (TEST_FALCON + 0x10c, 0),
+            ],
+            true,
+        );
+        assert_eq!(
+            reset_falcon_with(&mut regs, TEST_FALCON, false),
+            Ok(FalconReset::Completed)
+        );
+        assert_eq!(regs.writes_to(TEST_FALCON + 0x3c0), std::vec![0]);
+        assert!(regs.writes_to(TEST_FALCON + 0xa4).is_empty());
+        assert!(regs.writes_to(TEST_FALCON + 0x14).is_empty());
+    }
+
+    #[test]
+    fn reset_hold_wait_timeout_is_not_fatal() {
+        // Hardware that never reports RESET held: stock returns the wait
+        // status from _nv052192rm and the launcher discards it.
+        let mut regs =
+            MockFalconRegs::new(&[(TEST_FALCON + 0x3c4, 0x10), (TEST_FALCON + 0x10c, 0)], false);
+        assert_eq!(
+            reset_falcon_with(&mut regs, TEST_FALCON, false),
+            Ok(FalconReset::Completed)
+        );
+        assert_eq!(regs.writes_to(TEST_FALCON + 0x3c0), std::vec![1, 0]);
+    }
+
+    #[test]
+    fn reset_already_held_with_reset_allowed_clear_is_a_noop() {
+        let mut regs =
+            MockFalconRegs::new(&[(TEST_FALCON + 0x3c4, 0), (TEST_FALCON + 0x3c0, 1)], true);
+        assert_eq!(
+            reset_falcon_with(&mut regs, TEST_FALCON, false),
+            Ok(FalconReset::SkippedNotAllowed)
+        );
+        assert!(regs.writes_to(TEST_FALCON + 0x3c0).is_empty());
+    }
+
+    #[test]
+    fn reset_hold_with_release_veto_reports_unreleased_hold() {
+        // RESET_ALLOWED set at the hold check, clear by the release check:
+        // RESET=1 is written and RESET=0 is not; the outcome is neither a
+        // completed reset nor a fully skipped one.
+        let mut regs = MockFalconRegs::new(
+            &[
+                (TEST_FALCON + 0x3c4, 0x10),
+                (TEST_FALCON + 0x100, 0x10),
+                (TEST_FALCON + 0x10c, 0),
+            ],
+            true,
+        );
+        regs.clear_reset_allowed_on_hold = true;
+        assert_eq!(
+            reset_falcon_with(&mut regs, TEST_FALCON, false),
+            Ok(FalconReset::HoldNotReleased)
+        );
+        assert_eq!(regs.writes_to(TEST_FALCON + 0x3c0), std::vec![1]);
+    }
+
+    #[test]
+    fn reset_scrub_timeout_is_distinct_for_the_unload_preamble() {
+        let entries = [(TEST_FALCON + 0x3c4, 0x10), (TEST_FALCON + 0x10c, 6)];
+        let mut load = MockFalconRegs::new(&entries, true);
+        assert_eq!(reset_falcon_with(&mut load, TEST_FALCON, false), Err(-110));
+        let mut unload = MockFalconRegs::new(&entries, true);
+        assert_eq!(
+            reset_falcon_with(&mut unload, TEST_FALCON, true),
+            Ok(FalconReset::ScrubTimeout)
+        );
+        // Both writes happened before the scrub poll: only the outcome marks
+        // the unload as not ready to stage.
+        assert_eq!(unload.writes_to(TEST_FALCON + 0x3c0), std::vec![1, 0]);
+    }
+
+    #[test]
+    fn unload_reset_refuses_scrub_timeout_only() {
+        assert_eq!(unload_reset_ready(FalconReset::ScrubTimeout), Err(-110));
+        for ready in [
+            FalconReset::Completed,
+            FalconReset::SkippedNotAllowed,
+            FalconReset::HoldNotReleased,
+        ] {
+            assert_eq!(unload_reset_ready(ready), Ok(()));
+        }
+    }
 
     const SHADOW: u64 = 0x40_0000;
     const SCRATCH: u64 = 0x80_0000;
@@ -2538,6 +2983,7 @@ struct ActiveAcrCycle {
     scratch: u64,
     encoder_address: Option<u64>,
     encoder_touched: bool,
+    encoder_ready: bool,
     unload_image: ImageBuffer,
     page_tables: ImageBuffer,
     original: ImageBuffer,
@@ -2689,6 +3135,7 @@ impl ActiveAcrCycle {
             scratch,
             encoder_address,
             encoder_touched: false,
+            encoder_ready: false,
             unload_image,
             page_tables,
             original,
@@ -2742,9 +3189,18 @@ impl ActiveAcrCycle {
                         .guard
                         .write(PMC_ENABLE, enabled | mask)
                         .and_then(|()| encoder.start(aperture, address));
-                    if started.is_err() {
+                    if started.is_ok() {
+                        self.encoder_ready = true;
+                    } else {
                         // Keep GR only after the Falcon is idle and its enable bit is restored.
-                        reset_falcon(aperture.guard, 0x1c8000).map_err(pmu::StartError::Stop)?;
+                        // A vetoed or unreleased reset leaves NVENC unresolved: keep the
+                        // cleanup ownership and fail the start rather than letting the
+                        // graphics-only fallback run with an unverified encoder.
+                        let reset = reset_falcon(aperture.guard, 0x1c8000)
+                            .map_err(pmu::StartError::Stop)?;
+                        if !matches!(reset, FalconReset::Completed) {
+                            return Err(pmu::StartError::Stop(-5));
+                        }
                         masked_write(aperture.guard, PMC_ENABLE, mask, previous)
                             .map_err(pmu::StartError::Stop)?;
                         if read_pri_status(aperture.guard, PMC_ENABLE).map_err(pmu::StartError::Stop)?
@@ -2812,7 +3268,7 @@ impl ActiveAcrCycle {
             template: channel.data + CONTEXT_PREFIX as u64,
             template_bytes: self.state.context_bytes as u64,
             globals: channel.data + GOLDEN_BUFFER_OFFSET as u64,
-            encoder_ready: self.encoder_touched,
+            encoder_ready: self.encoder_ready,
             global_bytes: self.state.global_bytes as u64,
             graphics_runlist: channel.runlist,
             floorsweeping: self.state.floorsweeping.ok_or(-5)?,
@@ -2842,8 +3298,16 @@ impl ActiveAcrCycle {
     fn restore(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
         self.detach_scratch(aperture.guard)?;
         if self.encoder_touched {
-            reset_falcon(aperture.guard, 0x1c8000)?;
-            self.encoder_touched = false;
+            // Keep the cleanup ownership until the reset completes: a vetoed
+            // or unreleased reset leaves NVENC's stopped state unverified, so
+            // fail the teardown and let a later attempt revisit the encoder.
+            self.encoder_ready = false;
+            let reset = reset_falcon(aperture.guard, 0x1c8000)?;
+            if matches!(reset, FalconReset::Completed) {
+                self.encoder_touched = false;
+            } else {
+                return Err(-5);
+            }
         }
         if self.pmu_running {
             let session = self.pmu.as_mut().ok_or(-5)?.get();
@@ -2990,21 +3454,25 @@ fn start_acr_transaction(
     // allowing SEC2 to change protection state.
     state.touched_pmu = true;
     let pmu = (|| {
-        reset_falcon(aperture.guard, PMU)?;
+        // A vetoed reset (`FalconReset::SkippedNotAllowed`, RESET_ALLOWED
+        // clear) is accepted like stock `_nv052043rm` discarding 0x1b; the
+        // bind below still has to answer through `wait_bind` before staging.
+        let _ = reset_falcon(aperture.guard, PMU)?;
         bind_pmu_instance(aperture.guard, instance)?;
         stage_falcon_bootloader(aperture.guard, PMU, unload)
     })();
-    reset_falcon(aperture.guard, PMU).and(pmu)?;
+    let _ = reset_falcon(aperture.guard, PMU)?;
+    pmu?;
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0031, 1) };
 
     state.touched_sec2 = true;
     masked_write(aperture.guard, PMC_ENABLE, sec2_mask, sec2_mask)?;
     let _ = aperture.guard.read(PMC_ENABLE)?;
-    reset_falcon(aperture.guard, SEC2)?;
+    let _ = reset_falcon(aperture.guard, SEC2)?;
     bind_falcon_instance(aperture.guard, instance)?;
     stage_falcon_bootloader(aperture.guard, SEC2, acr)?;
     state.started = true;
-    run_falcon_bootloader(aperture.guard, SEC2, acr.boot_address, 0)?;
+    run_falcon_bootloader(aperture.guard, SEC2, acr.boot_address, 0, false)?;
 
     let [(lo, hi), _] = wpr_bounds(aperture.guard)?;
     let expected = shadow + wpr_image.size as u64;
@@ -3088,14 +3556,14 @@ fn restore_acr_transaction(
     // Both microcontrollers can reference the staging pages. SEC2 must
     // finish resetting before those pages can hold the PMU recovery image.
     if state.touched_sec2 {
-        reset_falcon(aperture.guard, SEC2)?;
+        let _ = reset_falcon(aperture.guard, SEC2)?;
         masked_write(aperture.guard, PMC_ENABLE, sec2_mask, 0)?;
         if read_pri_status(aperture.guard, PMC_ENABLE)? & sec2_mask != 0 {
             return Err(-5);
         }
     }
     if state.touched_pmu {
-        reset_falcon(aperture.guard, PMU)?;
+        let _ = reset_falcon(aperture.guard, PMU)?;
     }
     if state.started {
         unload_protection(aperture, code, instance, unload, unload_image.bytes())?;
