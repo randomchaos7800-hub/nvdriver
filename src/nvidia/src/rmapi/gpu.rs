@@ -14233,7 +14233,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // The recorded lists stand in for the generic one, under the same condition:
                 // without the display fuse neither is available.
                 if (gtx_1080_ti || gtx_1070) && stage.is_some() {
-                    return kernel_ce::gtx_1080_ti_engines(params);
+                    // GP102 lists an encoder only once its firmware started and it has a
+                    // runlist, as the GP107 list above does for NVENC0 (`object_alloc` refuses
+                    // an encoder without one). GP104 starts no encoder; its list is unchanged.
+                    let encoders = if gtx_1080_ti {
+                        [0x1b, 0x1c]
+                            .map(|nvenc| self.engine.engine_runlist(entry.gpu_id, nvenc).is_some())
+                    } else {
+                        [true; 2]
+                    };
+                    return kernel_ce::gtx_1080_ti_engines(params, encoders);
                 }
                 if p106_100 && stage.is_some() {
                     return kernel_ce::p106_100_engines(params);

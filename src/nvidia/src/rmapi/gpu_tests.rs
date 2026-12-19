@@ -26498,9 +26498,15 @@ fn gp10x_recorded_engine_lists_are_board_scoped() {
         let mut expected = std::vec![0xa5; kernel_ce::ENGINES_BYTES];
         if !fuse_read {
             assert!(node.gpus.facts(0xb300).unwrap().engine_stage().is_none());
-        } else if (pci == 0x1b06_10de && boot == 0x1320_00a1)
-            || (pci == 0x1b81_10de && boot == 0x1340_00a1)
-        {
+        } else if pci == 0x1b06_10de && boot == 0x1320_00a1 {
+            // The software-only node starts no encoder firmware, so GP102 lists neither
+            // NVENC0 (0x1b) nor NVENC1 (0x1c).
+            expected[..4].copy_from_slice(&8u32.to_le_bytes());
+            for (i, engine) in [1u32, 9, 10, 11, 12, 0x13, 0x22, 0x26].iter().enumerate() {
+                expected[4 + 4 * i..8 + 4 * i].copy_from_slice(&engine.to_le_bytes());
+            }
+        } else if pci == 0x1b81_10de && boot == 0x1340_00a1 {
+            // GP104 starts no encoder; the GTX 1070 keeps the whole recorded list.
             expected[..4].copy_from_slice(&10u32.to_le_bytes());
             for (i, engine) in [1u32, 9, 10, 11, 12, 0x13, 0x1b, 0x1c, 0x22, 0x26]
                 .iter()

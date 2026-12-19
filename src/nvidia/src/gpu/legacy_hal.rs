@@ -208,11 +208,17 @@ pub mod chip {
             !self.is_maxwell()
         }
 
-        /// Whether the signed Pascal runtime loads and starts the NVENC0 encoder ucode on this
-        /// chip. The only image the runtime has (`gp107-nvenc.fw`) is the GP107 one, so no other
-        /// chip may be given it, even though GP102/GP104/GP106 share the rest of that runtime.
+        /// Whether the signed Pascal runtime loads and starts the Pascal MSENC encoder ucode
+        /// (`gp107-nvenc.fw`, descriptors `0x114aca0` / `0x114add8`).
+        ///
+        /// 580.178.04 `OBJMSENC` installer `_nv006002rm` binds the exact same ucode image
+        /// (`_nv046336rm` -> `0x114aca0`) and header (`_nv046326rm` -> `0x114add8`) for GP102
+        /// (`0x1e`), GP104 (`0x1f`), GP106 (`0x20`), GP107 (`0x21`), and GP108 (`0x22`) [D].
+        /// Enabled for GP107 and GP102; GP104/GP106 stay gated until verified on hardware.
+        /// GP102 has two instances (`_nv046387rm` / `_nv046358rm`: `NVENC0` `0x1c8000`,
+        /// `NVENC1` `0x1cc000`), GP107 one (`_nv046389rm` / `_nv046362rm`) [D].
         pub const fn starts_gp107_encoder(self) -> bool {
-            matches!(self, Self::Gp107)
+            matches!(self, Self::Gp102 | Self::Gp107)
         }
 
         /// Boards that take the Pascal Devinit-on-PMU cold POST (kernel
@@ -1933,12 +1939,34 @@ pub mod fifo {
                 || (is_maxwell && (copy_runlist_mask & (1u32 << (runlist as u32))) == 0))
     }
 
-    /// Decode the copy-engine records in the Pascal PTOP device-info table.
-    pub fn pascal_copy_runlists(words: impl IntoIterator<Item = u32>) -> Option<[Option<u8>; 9]> {
-        let mut copy = [None; 9];
+    /// Decoded PTOP record for one Pascal MSENC (`type == 0x0e`) instance.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PascalEncoderPtop {
+        pub reset_bit: u8,
+        pub runlist: u8,
+        /// PRI base from the DATA entry, bits 23:12 (Nouveau v6.8
+        /// `nvkm/subdev/top/gk104.c`: `addr = data & 0x00fff000`).
+        pub pri_base: u32,
+    }
+
+    #[derive(Clone, Copy)]
+    struct PascalPtopRecord {
+        engine_type: u32,
+        instance: Option<usize>,
+        runlist: Option<u8>,
+        reset_bit: Option<u8>,
+        pri_base: Option<u32>,
+    }
+
+    fn walk_pascal_ptop(
+        words: impl IntoIterator<Item = u32>,
+        mut on_record: impl FnMut(PascalPtopRecord) -> bool,
+    ) -> Option<()> {
         let mut fields = 0u8;
         let mut instance = None;
         let mut runlist = None;
+        let mut reset_bit = None;
+        let mut pri_base = None;
         let mut engine_type = None;
 
         for word in words {
@@ -1954,8 +1982,18 @@ pub mod fifo {
             }
             fields |= 1 << tag;
             match tag {
-                1 => instance = Some(((word >> 26) & 15) as usize),
-                2 if word & 16 != 0 => runlist = Some(((word >> 21) & 15) as u8),
+                1 => {
+                    instance = Some(((word >> 26) & 15) as usize);
+                    pri_base = Some(word & 0x00ff_f000).filter(|&base| base != 0);
+                }
+                2 => {
+                    if word & 4 != 0 {
+                        reset_bit = Some(((word >> 9) & 31) as u8);
+                    }
+                    if word & 16 != 0 {
+                        runlist = Some(((word >> 21) & 15) as u8);
+                    }
+                }
                 3 => engine_type = Some((word & 0x7fff_fffc) >> 2),
                 _ => {}
             }
@@ -1963,24 +2001,96 @@ pub mod fifo {
                 continue;
             }
 
-            let ce = match engine_type? {
-                ty @ 1..=3 => Some((ty - 1) as usize),
-                0x13 => Some(instance?),
-                _ => None,
-            };
-            if let Some(ce) = ce {
-                let slot = copy.get_mut(ce)?;
-                if slot.replace(runlist?).is_some() {
-                    return None;
-                }
+            if !on_record(PascalPtopRecord {
+                engine_type: engine_type?,
+                instance,
+                runlist,
+                reset_bit,
+                pri_base,
+            }) {
+                return None;
             }
             fields = 0;
             instance = None;
             runlist = None;
+            reset_bit = None;
+            pri_base = None;
             engine_type = None;
         }
 
-        (fields == 0).then_some(copy)
+        (fields == 0).then_some(())
+    }
+
+    /// Decode the copy-engine records in the Pascal PTOP device-info table.
+    pub fn pascal_copy_runlists(words: impl IntoIterator<Item = u32>) -> Option<[Option<u8>; 9]> {
+        let mut copy = [None; 9];
+        walk_pascal_ptop(words, |rec| {
+            let ce = match rec.engine_type {
+                ty @ 1..=3 => Some((ty - 1) as usize),
+                0x13 => match rec.instance {
+                    Some(inst) => Some(inst),
+                    None => return false,
+                },
+                _ => None,
+            };
+            if let Some(ce) = ce {
+                let Some(slot) = copy.get_mut(ce) else {
+                    return false;
+                };
+                let Some(rl) = rec.runlist else {
+                    return false;
+                };
+                if slot.replace(rl).is_some() {
+                    return false;
+                }
+            }
+            true
+        })?;
+        Some(copy)
+    }
+
+    impl PascalEncoderPtop {
+        /// Two encoder instances cannot share a reset bit, a runlist or a PRI base: a shared
+        /// reset bit would let releasing one disable the other, and a shared runlist would
+        /// route one instance's channels to the other.
+        pub fn conflicts_with(&self, other: &Self) -> bool {
+            self.reset_bit == other.reset_bit
+                || self.runlist == other.runlist
+                || self.pri_base == other.pri_base
+        }
+    }
+
+    /// Decode `MSENC` (`NV_PTOP_DEVICE_INFO_TYPE_ENUM_MSENC = 0x0e`) instances `0..2`
+    /// (`NVENC0`, `NVENC1`) from the Pascal PTOP device-info table (`0x22700`).
+    pub fn pascal_encoder_ptop(
+        words: impl IntoIterator<Item = u32>,
+    ) -> Option<[Option<PascalEncoderPtop>; 2]> {
+        let mut encoders = [None; 2];
+        walk_pascal_ptop(words, |rec| {
+            if rec.engine_type != 0x0e {
+                return true;
+            }
+            let Some(inst) = rec.instance else {
+                return false;
+            };
+            if inst >= encoders.len() {
+                return true;
+            }
+            // A record without its reset bit, runlist or PRI base refuses the whole table.
+            let (Some(reset_bit), Some(runlist), Some(pri_base)) =
+                (rec.reset_bit, rec.runlist, rec.pri_base)
+            else {
+                return false;
+            };
+            encoders[inst]
+                .replace(PascalEncoderPtop {
+                    reset_bit,
+                    runlist,
+                    pri_base,
+                })
+                .is_none()
+        })?;
+        Some(encoders)
     }
 
     /// Encode an 8-byte Maxwell/Pascal channel runlist entry (`NV_RAMRL_ENTRY` type=CHID).
@@ -2224,14 +2334,79 @@ mod tests {
     }
 
     #[test]
-    fn only_gp107_starts_the_gp107_encoder_firmware() {
+    fn gp102_and_gp107_start_the_pascal_encoder_firmware() {
         use chip::ChipId::*;
         for chip in [
-            Gm107, Gm108, Gm200, Gm204, Gm206, Gp100, Gp102, Gp104, Gp106, Gp108,
+            Gm107, Gm108, Gm200, Gm204, Gm206, Gp100, Gp104, Gp106, Gp108,
         ] {
             assert!(!chip.starts_gp107_encoder(), "{chip:?}");
         }
         assert!(Gp107.starts_gp107_encoder());
+        assert!(Gp102.starts_gp107_encoder());
+    }
+
+    #[test]
+    fn pascal_encoder_ptop_decodes_nvenc0_and_nvenc1() {
+        // Quadro P2000 Mobile PTOP fixture has both MSENC0 (0x1c8000) and MSENC1 (0x1cc000).
+        let words = [
+            0x8006183e, 0x80000003, 0x00400005, 0x9c028c3e, 0x8000004f, 0x001040ad, 0xa0030e3e,
+            0x8000004f, 0x041040b5, 0x94a3aa3e, 0x8000004f, 0x081040dd, 0x84289e3e, 0x80000043,
+            0x00084015, 0x8c679c3e, 0x80000037, 0x00087095, 0x8848243e, 0x8000003b, 0x001c80cd,
+            0x9080a63e, 0x8000003b, 0x041cc08d, 0x98c52c3e, 0x8000004f, 0x0c1040e5,
+        ];
+        assert_eq!(
+            fifo::pascal_encoder_ptop(words),
+            Some([
+                Some(fifo::PascalEncoderPtop {
+                    reset_bit: 18,
+                    runlist: 2,
+                    pri_base: 0x1c_8000,
+                }),
+                Some(fifo::PascalEncoderPtop {
+                    reset_bit: 19,
+                    runlist: 4,
+                    pri_base: 0x1c_c000,
+                }),
+            ])
+        );
+        // An MSENC DATA entry without an address refuses the table instead of guessing a base.
+        let mut no_base = words;
+        no_base[20] = 0x0000_00cd;
+        assert_eq!(fifo::pascal_encoder_ptop(no_base), None);
+        // PRI bus error aborts decode cleanly.
+        assert_eq!(fifo::pascal_encoder_ptop([0xbadf_0100]), None);
+    }
+
+    #[test]
+    fn pascal_encoder_ptop_records_conflict_on_any_shared_resource() {
+        let nvenc0 = fifo::PascalEncoderPtop {
+            reset_bit: 18,
+            runlist: 2,
+            pri_base: 0x1c_8000,
+        };
+        let nvenc1 = fifo::PascalEncoderPtop {
+            reset_bit: 19,
+            runlist: 4,
+            pri_base: 0x1c_c000,
+        };
+        assert!(!nvenc1.conflicts_with(&nvenc0));
+        for other in [
+            fifo::PascalEncoderPtop {
+                reset_bit: 18,
+                ..nvenc1
+            },
+            fifo::PascalEncoderPtop {
+                runlist: 2,
+                ..nvenc1
+            },
+            fifo::PascalEncoderPtop {
+                pri_base: 0x1c_8000,
+                ..nvenc1
+            },
+        ] {
+            assert!(other.conflicts_with(&nvenc0), "{other:?}");
+            assert!(nvenc0.conflicts_with(&other), "{other:?}");
+        }
     }
 
     #[test]

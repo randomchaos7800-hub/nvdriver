@@ -459,9 +459,15 @@ staged `target/firmware/nvidia-rs/` tree and the installed firmware search
 paths. Disabling automatic extraction alone does not prevent the installer
 from copying an already staged pack.
 
-GP102, GP104 and GP106 run the same signed Pascal CUDA runtime but do not
-initialize NVENC. Encoder allocations on those chips are rejected before
-scheduling work.
+GP102 uses the same `gp107-nvenc.fw` pack: when it is installed, the driver
+starts both GP102 encoders (NVENC0 and NVENC1) with the CUDA runtime, and the
+engine list reports only the encoders that started. Without the pack, CUDA
+remains available and encoder allocations are rejected. GP102 H.264 encoding
+has been verified only on the GeForce GTX 1080 Ti. To keep a GP102 board on
+CUDA without the encoders, leave the pack out as described above for GP107.
+
+GP104 and GP106 run the same signed Pascal CUDA runtime but do not initialize
+NVENC. Encoder allocations on those chips are rejected before scheduling work.
 
 If GP107 initialization stops for insufficient memory, look in the kernel
 log (`journalctl -k`) for `bringup note 4c470026`. The next eight-digit

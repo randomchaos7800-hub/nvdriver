@@ -10105,8 +10105,17 @@ impl Engine for LiveEngine {
             1 | 9 | 10 => Some(0),
             11..=17 => Some(engine - 5),
             0x13 => Some(1),
-            0x1b..=0x1d if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp107)) => {
-                (engine == 0x1b && self.gp107_graphics.as_ref()?.encoder_ready).then_some(2)
+            0x1b..=0x1d
+                if matches!(self.arch_mode, EngineArchMode::Pascal(chip) if chip.starts_gp107_encoder()) =>
+            {
+                let instance = (engine - 0x1b) as usize;
+                self.gp107_graphics
+                    .as_ref()?
+                    .encoder_runlists
+                    .get(instance)
+                    .copied()
+                    .flatten()
+                    .map(u32::from)
             }
             // The other signed Pascal chips have no verified encoder runlist or firmware
             // setup. Reject encoder allocation before submitting DMA.
@@ -11109,10 +11118,26 @@ impl Engine for LiveEngine {
         //    (0xac |= 0x1_0000), so a bus-loss or preemption timeout never leaks `ctx_phys`
         //    or leaves orphaned page-table entries.
         let rl_bit = 1u32 << (runlist & 31);
-        let nvenc0 = self.arch_mode == EngineArchMode::Pascal(ChipId::Gp107)
-            && class == nv_rs_core::rmapi::channel::CLASS_NVENC_GP104
-            && runlist == 2;
-        let sched = if nvenc0 {
+        let pascal_nvenc_inst = match self.arch_mode {
+            // GP107 as before GP102 support: NVENC0 is the encoder class on runlist 2.
+            EngineArchMode::Pascal(ChipId::Gp107) => {
+                (class == nv_rs_core::rmapi::channel::CLASS_NVENC_GP104 && runlist == 2)
+                    .then_some(0)
+            }
+            EngineArchMode::Pascal(ChipId::Gp102)
+                if class == nv_rs_core::rmapi::channel::CLASS_NVENC_GP104 =>
+            {
+                self.gp107_graphics.as_ref().and_then(|saved| {
+                    saved
+                        .encoder_runlists
+                        .iter()
+                        .position(|&rl| rl.map(u32::from) == Some(runlist))
+                })
+            }
+            _ => None,
+        };
+        let pascal_nvenc = pascal_nvenc_inst.is_some();
+        let sched = if pascal_nvenc {
             match self.pci_read32_checked(SCHED_DISABLE_REG) {
                 Ok(mask) if mask != u32::MAX && mask >> 20 != 0xbad => mask,
                 Ok(_) => return status::INVALID_STATE,
@@ -11125,7 +11150,7 @@ impl Engine for LiveEngine {
             }
             mask
         };
-        if nvenc0 {
+        if pascal_nvenc {
             // Teardown must drain this runlist even if setup loses BAR0 before
             // the channel or its engine object can be published.
             self.used_runlists |= rl_bit;
@@ -11140,7 +11165,7 @@ impl Engine for LiveEngine {
         }
         let mut preempted = false;
         for _ in 0..50_000 {
-            let v = if nvenc0 {
+            let v = if pascal_nvenc {
                 let Some(value) = self.read_pri_register(RUNLIST_PREEMPT_REG as u32) else {
                     break;
                 };
@@ -11158,7 +11183,7 @@ impl Engine for LiveEngine {
             unsafe { nv_rs_os_busy_us(1) };
         }
         if !preempted {
-            if nvenc0 {
+            if pascal_nvenc {
                 return self.set_encoder_scheduler_mask(sched).err().unwrap_or(NvStatus(0x65));
             }
             let cur_sched = self.rd32(SCHED_DISABLE_REG);
@@ -11173,7 +11198,7 @@ impl Engine for LiveEngine {
         //    channel's VA space (`PDE3` at instance + 0x200).
         let saved_cursor = self.vram_cursor;
         let Some(ctx_phys) = self.alloc_vram(0x1000, 0x1000) else {
-            if nvenc0 {
+            if pascal_nvenc {
                 return self.set_encoder_scheduler_mask(sched).err().unwrap_or(status::NO_MEMORY);
             }
             let cur_sched = self.rd32(SCHED_DISABLE_REG);
@@ -11184,7 +11209,7 @@ impl Engine for LiveEngine {
             }
             return status::NO_MEMORY;
         };
-        if nvenc0 {
+        if pascal_nvenc {
             if let Err(st) = self.pramin_zero_checked(ctx_phys, 0x1000) {
                 return self.abandon_nvenc_ctx(st, sched, ctx_phys, saved_cursor, false, false);
             }
@@ -11204,7 +11229,7 @@ impl Engine for LiveEngine {
                 let pte_idx = (va >> 12) & 0x1ff;
                 let pte = pte4k + pte_idx * 8;
                 let entry = ((ctx_phys >> 12) << 8) | 0x01;
-                let mapped = if nvenc0 {
+                let mapped = if pascal_nvenc {
                     match self.pramin_write64_checked(pte, entry) {
                         Ok(()) => {
                             pte_installed = true;
@@ -11260,45 +11285,51 @@ impl Engine for LiveEngine {
         } else {
             ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
         };
-        if nvenc0 {
-            // _nv027695rm selects the NVENC0 context slot for engine 0xe97b6c00.
+        if let Some(inst) = pascal_nvenc_inst {
+            // `_nv019334rm` + `_nv027695rm` + `_nv005820rm` (`OBJFIFO+0x7c0 == 1` on Pascal):
+            // - NVENC0 (`0xe97b6c00`): `_nv027695rm` returns RAMIN `+0x290/+0x294`, then
+            //   `fifo+0x7c0 == 1` also writes the shared `ENG_GR` slot `+0x210/+0x214`.
+            // - NVENC1 (`0xe97b6c01`): `_nv027695rm` returns `0xffff`, so stock writes only
+            //   `+0x210/+0x214` (via `program_gp107_wfi` below) [D].
             // Keep scheduling disabled on an ambiguous write to either half.
-            let slot = instance.address + 0x290;
-            let pointer = u64::from(wfi_lo) | (u64::from(wfi_hi) << 32);
-            if let Err((st, may_have_stored)) = self.pramin_write64_checked(slot, pointer) {
-                return self.abandon_nvenc_ctx(
-                    st,
-                    sched,
-                    ctx_phys,
-                    saved_cursor,
-                    pte_installed,
-                    may_have_stored,
-                );
-            }
-            if let Err(st) = self.flush_bus_checked() {
-                return self.abandon_nvenc_ctx(st, sched, ctx_phys, saved_cursor, pte_installed, true);
-            }
-            match self.pramin_read64_checked(slot) {
-                Ok(value) if value == pointer => {}
-                Ok(_) => {
-                    return self.abandon_nvenc_ctx(
-                        status::INVALID_STATE,
-                        sched,
-                        ctx_phys,
-                        saved_cursor,
-                        pte_installed,
-                        true,
-                    );
-                }
-                Err(st) => {
+            if inst == 0 {
+                let slot = instance.address + 0x290;
+                let pointer = u64::from(wfi_lo) | (u64::from(wfi_hi) << 32);
+                if let Err((st, may_have_stored)) = self.pramin_write64_checked(slot, pointer) {
                     return self.abandon_nvenc_ctx(
                         st,
                         sched,
                         ctx_phys,
                         saved_cursor,
                         pte_installed,
-                        true,
+                        may_have_stored,
                     );
+                }
+                if let Err(st) = self.flush_bus_checked() {
+                    return self.abandon_nvenc_ctx(st, sched, ctx_phys, saved_cursor, pte_installed, true);
+                }
+                match self.pramin_read64_checked(slot) {
+                    Ok(value) if value == pointer => {}
+                    Ok(_) => {
+                        return self.abandon_nvenc_ctx(
+                            status::INVALID_STATE,
+                            sched,
+                            ctx_phys,
+                            saved_cursor,
+                            pte_installed,
+                            true,
+                        );
+                    }
+                    Err(st) => {
+                        return self.abandon_nvenc_ctx(
+                            st,
+                            sched,
+                            ctx_phys,
+                            saved_cursor,
+                            pte_installed,
+                            true,
+                        );
+                    }
                 }
             }
             if !self.program_gp107_wfi(instance.address, wfi_lo, wfi_hi) {
@@ -15411,8 +15442,8 @@ mod tests {
     }
 
     #[test]
-    fn signed_pascal_runtime_rejects_encoder_except_gp107() {
-        for chip in [ChipId::Gp102, ChipId::Gp104, ChipId::Gp106] {
+    fn signed_pascal_runtime_rejects_encoder_except_gp102_and_gp107() {
+        for chip in [ChipId::Gp104, ChipId::Gp106] {
             let mode = EngineArchMode::Pascal(chip);
             assert!(mode.uses_signed_pascal_runtime());
             for engine in 0x1b..=0x1d {
@@ -15423,9 +15454,12 @@ mod tests {
                 assert!(!mode.rejects_encoder(engine), "{chip:?} engine {engine:#x}");
             }
         }
-        // GP107 maps NVENC0 to runlist 2 once its encoder firmware is running (`encoder_ready`).
-        assert!(EngineArchMode::Pascal(ChipId::Gp107).uses_signed_pascal_runtime());
+        // GP102 and GP107 start the Pascal MSENC firmware and map started instances from PTOP.
+        for chip in [ChipId::Gp102, ChipId::Gp107] {
+            assert!(EngineArchMode::Pascal(chip).uses_signed_pascal_runtime());
+        }
         for mode in [
+            EngineArchMode::Pascal(ChipId::Gp102),
             EngineArchMode::Pascal(ChipId::Gp107),
             EngineArchMode::VoltaGv100,
             EngineArchMode::Pascal(ChipId::Gp100),
@@ -15437,6 +15471,32 @@ mod tests {
         for mode in [EngineArchMode::VoltaGv100, EngineArchMode::Pascal(ChipId::Gp100)] {
             assert!(!mode.uses_signed_pascal_runtime());
         }
+    }
+
+    #[test]
+    fn gp102_engine_runlist_maps_started_nvenc0_and_nvenc1_only() {
+        let mut engine = LiveEngine::new();
+        engine.active = true;
+        engine.gpu_id = 7;
+        engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp102);
+
+        // Before encoder firmware starts, all NVENC engines return None.
+        assert_eq!(engine.engine_runlist(7, 0x1b), None);
+        assert_eq!(engine.engine_runlist(7, 0x1c), None);
+        assert_eq!(engine.engine_runlist(7, 0x1d), None);
+
+        let mut resources = crate::gp107_firmware::Gp107RuntimeResources::retirement_fixture();
+        resources.encoder_runlists = [Some(2), Some(4)];
+        engine.gp107_graphics = Some(resources);
+
+        assert_eq!(engine.engine_runlist(7, 0x1b), Some(2));
+        assert_eq!(engine.engine_runlist(7, 0x1c), Some(4));
+        assert_eq!(engine.engine_runlist(7, 0x1d), None);
+
+        // If only NVENC0 started (e.g. NVENC1 fused off or rolled back), NVENC1 stays None.
+        engine.gp107_graphics.as_mut().unwrap().encoder_runlists = [Some(2), None];
+        assert_eq!(engine.engine_runlist(7, 0x1b), Some(2));
+        assert_eq!(engine.engine_runlist(7, 0x1c), None);
     }
 
     #[test]

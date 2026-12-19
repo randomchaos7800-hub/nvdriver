@@ -128,6 +128,201 @@ struct EncoderFirmware {
     sections: [(u32, u32); 2],
 }
 
+/// NVENC0 PRI base on GP107, the only encoder that chip starts.
+const GP107_NVENC_BASE: u32 = 0x1c_8000;
+/// The GP102 MSENC windows the boot sequence and the clock-gating tables cover. The base
+/// itself comes from PTOP; a PTOP base outside this set is refused.
+const GP102_NVENC_BASES: [u32; 2] = [0x1c_8000, 0x1c_c000];
+
+/// Register access the encoder release sequence needs, so the sequence can be tested on the host.
+trait EncoderReleaseIo {
+    /// Reads `PMC_ENABLE` (always readable, unlike a disabled engine's registers).
+    fn pmc_enabled(&mut self) -> Result<u32, i32>;
+    /// Asserts, then drops, the Falcon reset (`pulse_falcon_reset`).
+    fn pulse_reset(&mut self, base: u32) -> Result<(), i32>;
+    /// Waits for the Falcon scrub after a reset (`wait_falcon_scrub`).
+    fn wait_scrub(&mut self, base: u32) -> Result<(), i32>;
+    /// Clears `mask` in `PMC_ENABLE` and confirms the bits read back clear.
+    fn clear_pmc(&mut self, mask: u32) -> Result<(), i32>;
+    fn note(&mut self, stage: u32, value: u32);
+}
+
+impl EncoderReleaseIo for LockedGpuRegisters {
+    fn pmc_enabled(&mut self) -> Result<u32, i32> {
+        read_pri_status(self, PMC_ENABLE)
+    }
+
+    fn pulse_reset(&mut self, base: u32) -> Result<(), i32> {
+        pulse_falcon_reset(self, base)
+    }
+
+    fn wait_scrub(&mut self, base: u32) -> Result<(), i32> {
+        wait_falcon_scrub(self, base)
+    }
+
+    fn clear_pmc(&mut self, mask: u32) -> Result<(), i32> {
+        masked_write(self, PMC_ENABLE, mask, 0)?;
+        if read_pri_status(self, PMC_ENABLE)? & mask != 0 {
+            return Err(-5);
+        }
+        Ok(())
+    }
+
+    fn note(&mut self, stage: u32, value: u32) {
+        unsafe { nv_rs_bringup_note(self.pci_token(), stage, value) };
+    }
+}
+
+/// Note `4c4702a9 + i`: instance `i` was released disabled without a finished Falcon reset.
+/// Value: the scrub-wait error after the reset was dropped (`-110` timeout, or `-5` when the
+/// scrub status read faults), or 0 when its `PMC_ENABLE` bits already read clear (a clear
+/// that landed before a failed readback, or an enable that never landed), so the Falcon was
+/// not touched again.
+const ENCODER_RELEASED_DISABLED_NOTE: u32 = 0x4c47_02a9;
+
+/// The encoder instances a runtime has touched, with what releasing each one needs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct EncoderSlots {
+    /// Bit `i`: instance `i` was taken out of reset (or may have been) and is not yet released.
+    touched: u8,
+    bases: [u32; 2],
+    /// `PMC_ENABLE` bits this runtime set for the instance (clear before it started).
+    pmc_set: [u32; 2],
+}
+
+/// Whether a GP102 PTOP encoder record is refused: its PRI base is outside the MSENC windows,
+/// it shares a base, reset bit or runlist with an instance already accepted, its reset bit
+/// is one of `reserved` (SEC2, GR, FIFO), which releasing the encoder would otherwise disable,
+/// or its runlist is one of `reserved_runlists` (`gp102_non_encoder_runlists`), whose channels
+/// RM would otherwise build as encoder entries (`is_pascal_encoder_runlist`).
+fn gp102_encoder_refused(
+    info: &nv_rs_core::gpu::legacy_hal::fifo::PascalEncoderPtop,
+    accepted: &[Option<nv_rs_core::gpu::legacy_hal::fifo::PascalEncoderPtop>; 2],
+    reserved: u32,
+    reserved_runlists: u32,
+) -> bool {
+    !GP102_NVENC_BASES.contains(&info.pri_base)
+        || accepted.iter().flatten().any(|used| info.conflicts_with(used))
+        || (1u32 << u32::from(info.reset_bit)) & reserved != 0
+        || (1u32 << u32::from(info.runlist)) & reserved_runlists != 0
+}
+
+/// Bit `r` set: the engine map gives runlist `r` to a non-encoder engine on GP102, that is
+/// GR (`graphics_runlist`, the runlist the graphics channel was built on) or a copy engine
+/// (its PTOP record, as `engine_runlist` reads it). A table whose copy records do not decode
+/// adds no copy runlists: `engine_runlist` then gives no copy engine a runlist either.
+fn gp102_non_encoder_runlists(graphics_runlist: u32, ptop: impl IntoIterator<Item = u32>) -> u32 {
+    use nv_rs_core::gpu::legacy_hal::fifo;
+    let copy = fifo::pascal_copy_runlists(ptop).map_or(0, fifo::copy_runlist_mask);
+    copy | 1u32.checked_shl(graphics_runlist).unwrap_or(0)
+}
+
+/// The 64 PTOP device-info words at `0x22700`, read as they are consumed. After a failed read
+/// `error` holds its error and every later word is `u32::MAX`, which the PTOP decoders refuse.
+fn ptop_words<'a>(
+    guard: &'a mut LockedGpuRegisters,
+    error: &'a mut Option<i32>,
+) -> impl Iterator<Item = u32> + 'a {
+    (0..64u32).map(move |index| {
+        if error.is_some() {
+            return u32::MAX;
+        }
+        match read_pri_status(guard, 0x22700 + index * 4) {
+            Ok(value) => value,
+            Err(failed) => {
+                *error = Some(failed);
+                u32::MAX
+            }
+        }
+    })
+}
+
+/// The bits of an encoder's `PMC_ENABLE` `mask` that this runtime turned on: those clear in
+/// `baseline`, the word read before the runtime started (`sec2_pmc`, which `restore` writes
+/// back last). `start_graphics` sets every bit (`PMC_ENABLE = u32::MAX`), so the word read
+/// just before an encoder starts already has its bit set and cannot tell.
+fn own_pmc_bits(baseline: u32, mask: u32) -> u32 {
+    mask & !baseline
+}
+
+impl EncoderSlots {
+    fn take(&mut self, instance: usize, base: u32, pmc_set: u32) {
+        self.touched |= 1 << instance;
+        self.bases[instance] = base;
+        self.pmc_set[instance] = pmc_set;
+    }
+
+    /// Resets one touched instance and clears the `PMC_ENABLE` bits this runtime set for it.
+    ///
+    /// A disabled engine's registers PRI-fault, so a Falcon is only reset while its engine is
+    /// enabled, and an instance whose bits already read clear is released without touching
+    /// it. A reset that cannot be asserted and dropped leaves the Falcon possibly running:
+    /// the instance stays recorded and the error is returned (fail closed). If the reset was
+    /// dropped but the scrub wait fails (it times out, or its status read faults), the Falcon
+    /// is no longer running its code; when this runtime set the instance's bits, clearing
+    /// them (confirmed on readback) releases it and the scrub-wait error is noted, not
+    /// returned. A bit that does not clear leaves the engine
+    /// enabled: the instance stays recorded and a retry resets it again. With no bits of its
+    /// own (GP107, or a bit already set) only a finished reset releases the instance.
+    fn release(&mut self, io: &mut impl EncoderReleaseIo, instance: usize) -> Result<(), i32> {
+        let bit = 1 << instance;
+        if self.touched & bit == 0 {
+            return Ok(());
+        }
+        let base = self.bases[instance];
+        let mask = self.pmc_set[instance];
+        if mask != 0 && io.pmc_enabled()? & mask == 0 {
+            io.note(ENCODER_RELEASED_DISABLED_NOTE + instance as u32, 0);
+        } else {
+            io.pulse_reset(base)?;
+            let scrub = io.wait_scrub(base);
+            if mask == 0 {
+                scrub?;
+            } else {
+                io.clear_pmc(mask)?;
+                if let Err(error) = scrub {
+                    io.note(ENCODER_RELEASED_DISABLED_NOTE + instance as u32, error as u32);
+                }
+            }
+        }
+        self.pmc_set[instance] = 0;
+        self.touched &= !bit;
+        Ok(())
+    }
+
+    /// Releases every touched instance in order, best effort. Returns the first error, so
+    /// `Ok` means every instance ended up released.
+    fn release_all(&mut self, io: &mut impl EncoderReleaseIo) -> Result<(), i32> {
+        let mut first = Ok(());
+        for instance in 0..self.bases.len() {
+            let released = self.release(io, instance);
+            if first.is_ok() {
+                first = released;
+            }
+        }
+        first
+    }
+}
+
+/// Apply the stock 7-write BLCG + SLCG prod values (`_nv046424rm` -> `_nv030976rm` +
+/// `_nv030977rm`) for one Pascal MSENC instance (`0x1c8000` or `0x1cc000`).
+/// Tables `_nv030421rm`/`_nv030726rm` (GP102..106) and `_nv030422rm`/`_nv030727rm` (GP107)
+/// carry identical entries to `clock_gating_tables::{BLCG, SLCG}` [D].
+fn apply_encoder_clock_gating(regs: &mut LockedGpuRegisters, base: u32) -> Result<(), i32> {
+    use nv_rs_core::gpu::clock_gating_tables::{BLCG, SLCG};
+    if let Some(&(_, pairs)) = BLCG.iter().find(|&&(id, _)| id == base) {
+        for &(reg, value) in pairs {
+            regs.write(reg, value)?;
+        }
+    }
+    if let Some(&(_, triples)) = SLCG.iter().find(|&&(id, _)| id == base) {
+        for &(reg, prod, _) in triples {
+            regs.write(reg, prod)?;
+        }
+    }
+    Ok(())
+}
+
 impl EncoderFirmware {
     unsafe fn request(pci: *mut c_void) -> Result<Self, i32> {
         let loaded = unsafe { LoadedPack::request_named(pci, b"nvidia-rs/580.178.04/gp107-nvenc.fw\0") }
@@ -155,38 +350,41 @@ impl EncoderFirmware {
         Ok(Self { image, sections })
     }
 
-    fn start(&self, aperture: &mut Aperture<'_>, address: u64) -> Result<(), i32> {
-        const BASE: u32 = 0x1c8000;
+    fn upload(&self, aperture: &mut Aperture<'_>, address: u64) -> Result<(), i32> {
         let bytes = self.image.bytes().ok_or(-22)?;
         write_image(aperture, address, bytes)?;
-        check_image(aperture, address, bytes)?;
-        let regs = &mut *aperture.guard;
-        reset_falcon(regs, BASE)?;
-        // The GP107 OBJMSENC boot path leaves FBIF policy in place. It sets
-        // context-required DMA before loading the resident Falcon code.
-        regs.write(BASE + 0x10, 0xfff2)?;
-        regs.write(BASE + 0x1c, 0xfff2)?;
-        regs.write(BASE + 0x40, 0)?;
-        masked_write(regs, BASE + 0x818, 7, 4)?;
-        regs.write(BASE + 0x10c, 1)?;
-        wait_register(regs, BASE + 0x118, |v| v & 1 == 0)?;
-        regs.write(BASE + 0x110, (address >> 8) as u32)?;
-        regs.write(BASE + 0x128, (address >> 40) as u32)?;
+        check_image(aperture, address, bytes)
+    }
+
+    fn start_instance(&self, regs: &mut LockedGpuRegisters, base: u32, address: u64) -> Result<(), i32> {
+        reset_falcon(regs, base)?;
+        // The Pascal OBJMSENC boot path (`_nv028400rm` / `_nv028747rm`) leaves FBIF_CTL
+        // policy in place (`flcn+0x3a1 == 0`) and sets context-required DMA (`DMACTL = 1`)
+        // before loading the resident Falcon code [D]. GP102 then runs `_nv046424rm`
+        // BLCG+SLCG (`apply_encoder_clock_gating`); the GP107 path does not.
+        regs.write(base + 0x10, 0xfff2)?;
+        regs.write(base + 0x1c, 0xfff2)?;
+        regs.write(base + 0x40, 0)?;
+        masked_write(regs, base + 0x818, 7, 4)?;
+        regs.write(base + 0x10c, 1)?;
+        wait_register(regs, base + 0x118, |v| v & 1 == 0)?;
+        regs.write(base + 0x110, (address >> 8) as u32)?;
+        regs.write(base + 0x128, (address >> 40) as u32)?;
         // The resident loader takes one DMEM page. Its own transfers fetch
         // the overlays from the remaining firmware image.
         let boot_data = (self.sections[1].0, 256);
         for (section, command) in [(boot_data, 0x6600), (self.sections[0], 0x6610)] {
             for offset in (0..section.1).step_by(256) {
-                regs.write(BASE + 0x114, offset)?;
-                regs.write(BASE + 0x11c, section.0 + offset)?;
-                regs.write(BASE + 0x118, command)?;
-                wait_register(regs, BASE + 0x118, |v| v & 2 != 0)?;
+                regs.write(base + 0x114, offset)?;
+                regs.write(base + 0x11c, section.0 + offset)?;
+                regs.write(base + 0x118, command)?;
+                wait_register(regs, base + 0x118, |v| v & 2 != 0)?;
             }
         }
-        regs.write(BASE + 0x104, 0)?;
-        let start = if read_pri_status(regs, BASE + 0x100)? & 0x40 != 0 { 0x130 } else { 0x100 };
-        regs.write(BASE + start, 2)?;
-        masked_write(regs, BASE + 0x48, 3, 3)
+        regs.write(base + 0x104, 0)?;
+        let start = if read_pri_status(regs, base + 0x100)? & 0x40 != 0 { 0x130 } else { 0x100 };
+        regs.write(base + start, 2)?;
+        masked_write(regs, base + 0x48, 3, 3)
     }
 }
 
@@ -797,9 +995,17 @@ fn engine_pmc_mask(guard: &mut LockedGpuRegisters, engine: u32) -> Result<u32, i
 }
 
 fn reset_falcon(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i32> {
+    pulse_falcon_reset(guard, base)?;
+    wait_falcon_scrub(guard, base)
+}
+
+fn pulse_falcon_reset(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i32> {
     masked_write(guard, base + 0x3c0, 1, 1)?;
     unsafe { nv_rs_os_busy_us(10) };
-    masked_write(guard, base + 0x3c0, 1, 0)?;
+    masked_write(guard, base + 0x3c0, 1, 0)
+}
+
+fn wait_falcon_scrub(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i32> {
     for _ in 0..1000 {
         if read_pri_status(guard, base + 0x10c)? & 6 == 0 {
             return Ok(());
@@ -2475,6 +2681,364 @@ fn acr_framebuffer_end(
 mod tests {
     use super::*;
 
+    /// A `PMC_ENABLE` word and two Falcons. Records the release sequence and fails the
+    /// steps it is told to.
+    #[derive(Default)]
+    struct MockEncoderIo {
+        calls: Vec<(&'static str, u32)>,
+        notes: Vec<(u32, u32)>,
+        pmc: u32,
+        /// Bits that stay set when cleared.
+        stuck_pmc: u32,
+        /// The clear lands but its readback fails.
+        lost_readback: bool,
+        /// Falcon bases whose reset cannot be asserted (the Falcon may still be running).
+        failing_pulses: Vec<u32>,
+        /// Falcon bases whose scrub never finishes after the reset is dropped.
+        failing_scrubs: Vec<u32>,
+        /// Falcon bases whose scrub status read faults.
+        faulting_scrubs: Vec<u32>,
+        /// `PMC_ENABLE` reads fail.
+        pmc_unreadable: bool,
+    }
+
+    impl MockEncoderIo {
+        fn enabled(pmc: u32) -> Self {
+            Self { pmc, ..Self::default() }
+        }
+
+        /// A disabled engine's registers PRI-fault: the release must never touch one.
+        fn falcon(&mut self, call: &'static str, base: u32) {
+            let bit = if base == 0x1c_8000 { 1 << 18 } else { 1 << 19 };
+            assert_ne!(self.pmc & bit, 0, "{call} on disabled engine {base:#x}");
+            self.calls.push((call, base));
+        }
+    }
+
+    impl EncoderReleaseIo for MockEncoderIo {
+        fn pmc_enabled(&mut self) -> Result<u32, i32> {
+            self.calls.push(("pmc?", 0));
+            if self.pmc_unreadable { Err(-5) } else { Ok(self.pmc) }
+        }
+
+        fn pulse_reset(&mut self, base: u32) -> Result<(), i32> {
+            self.falcon("pulse", base);
+            if self.failing_pulses.contains(&base) { Err(-5) } else { Ok(()) }
+        }
+
+        fn wait_scrub(&mut self, base: u32) -> Result<(), i32> {
+            self.falcon("scrub", base);
+            if self.failing_scrubs.contains(&base) {
+                Err(-110)
+            } else if self.faulting_scrubs.contains(&base) {
+                Err(-5)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn clear_pmc(&mut self, mask: u32) -> Result<(), i32> {
+            self.calls.push(("pmc", mask));
+            self.pmc &= !mask | self.stuck_pmc;
+            if self.lost_readback || self.pmc & mask != 0 { Err(-5) } else { Ok(()) }
+        }
+
+        fn note(&mut self, stage: u32, value: u32) {
+            self.notes.push((stage, value));
+        }
+    }
+
+    const BOTH_PMC: u32 = (1 << 18) | (1 << 19);
+
+    fn gp102_both_started() -> EncoderSlots {
+        let mut slots = EncoderSlots::default();
+        slots.take(0, 0x1c_8000, 1 << 18);
+        slots.take(1, 0x1c_c000, 1 << 19);
+        slots
+    }
+
+    fn released(base: u32, mask: u32) -> [(&'static str, u32); 4] {
+        [("pmc?", 0), ("pulse", base), ("scrub", base), ("pmc", mask)]
+    }
+
+    fn both_released() -> Vec<(&'static str, u32)> {
+        [released(0x1c_8000, 1 << 18), released(0x1c_c000, 1 << 19)].concat()
+    }
+
+    #[test]
+    fn encoder_release_resets_and_clears_every_instance_in_order() {
+        let mut slots = gp102_both_started();
+        let mut io = MockEncoderIo::enabled(BOTH_PMC);
+        assert_eq!(slots.release_all(&mut io), Ok(()));
+        assert_eq!(io.calls, both_released());
+        assert!(io.notes.is_empty());
+        assert_eq!(io.pmc, 0);
+        assert_eq!(slots.touched, 0);
+        assert_eq!(slots.pmc_set, [0, 0]);
+        // Nothing left to release.
+        io.calls.clear();
+        assert_eq!(slots.release_all(&mut io), Ok(()));
+        assert!(io.calls.is_empty());
+    }
+
+    #[test]
+    fn encoder_scrub_timeout_then_pmc_clear_releases_the_instance() {
+        let mut slots = gp102_both_started();
+        let mut io = MockEncoderIo {
+            failing_scrubs: vec![0x1c_8000],
+            ..MockEncoderIo::enabled(BOTH_PMC)
+        };
+        // NVENC0's scrub times out after the reset is dropped. Its PMC bit reads back clear,
+        // so it is released (and noted); NVENC1 is still released, and the whole release is Ok.
+        assert_eq!(slots.release_all(&mut io), Ok(()));
+        assert_eq!(io.calls, both_released());
+        assert_eq!(io.notes, [(0x4c47_02a9, -110i32 as u32)]);
+        assert_eq!(slots.touched, 0);
+        assert_eq!(slots.pmc_set, [0, 0]);
+        // A retry never touches the disabled engine's registers again.
+        io.calls.clear();
+        assert_eq!(slots.release_all(&mut io), Ok(()));
+        assert!(io.calls.is_empty());
+    }
+
+    #[test]
+    fn encoder_pmc_bits_are_those_clear_before_the_runtime() {
+        // GTX 1080 Ti (bench, 2026-12-15): PMC_ENABLE before the runtime (note 4c470066) and
+        // after start_graphics' u32::MAX write (note 4c470152). NVENC0/1 reset bits 18/19.
+        let (baseline, after_graphics) = (0x4000_e121, 0x5c6c_f1e1);
+        for mask in [1 << 18, 1 << 19] {
+            assert_ne!(after_graphics & mask, 0);
+            assert_eq!(own_pmc_bits(baseline, mask), mask);
+        }
+        // A bit already on before the runtime is not this runtime's to clear.
+        assert_eq!(own_pmc_bits(baseline, 1 << 5), 0);
+    }
+
+    #[test]
+    fn gp102_encoder_ptop_record_refusals() {
+        use nv_rs_core::gpu::legacy_hal::fifo::PascalEncoderPtop;
+        let nvenc0 = PascalEncoderPtop { reset_bit: 18, runlist: 2, pri_base: 0x1c_8000 };
+        let nvenc1 = PascalEncoderPtop { reset_bit: 19, runlist: 4, pri_base: 0x1c_c000 };
+        // SEC2 bit 22, GR bit 12, FIFO bit 8.
+        let reserved = (1 << 22) | (1 << 12) | PMC_ENABLE_FIFO;
+        // GR on runlist 0, copy engines on 0, 5 and 6 (`gp102_non_encoder_runlists`).
+        let runlists = 1 | (1 << 5) | (1 << 6);
+        assert!(!gp102_encoder_refused(&nvenc0, &[None, None], reserved, runlists));
+        assert!(!gp102_encoder_refused(&nvenc1, &[Some(nvenc0), None], reserved, runlists));
+        assert!(gp102_encoder_refused(&nvenc1, &[Some(nvenc1), None], reserved, runlists));
+        for bit in [22, 12, 8] {
+            let bad = PascalEncoderPtop { reset_bit: bit, ..nvenc1 };
+            assert!(gp102_encoder_refused(&bad, &[None, None], reserved, runlists), "bit {bit}");
+        }
+        let outside = PascalEncoderPtop { pri_base: 0x1d_0000, ..nvenc1 };
+        assert!(gp102_encoder_refused(&outside, &[None, None], reserved, runlists));
+        // An encoder record on the GR or a copy-engine runlist is refused; RM would build that
+        // runlist's GR or copy channels as encoder entries.
+        for runlist in [0, 5, 6] {
+            let alias = PascalEncoderPtop { runlist, ..nvenc1 };
+            assert!(
+                gp102_encoder_refused(&alias, &[Some(nvenc0), None], reserved, runlists),
+                "runlist {runlist}"
+            );
+        }
+    }
+
+    #[test]
+    fn gp102_non_encoder_runlists_are_gr_and_ptop_copy_runlists() {
+        // PTOP device-info records from a Quadro P2000 Mobile (the `legacy_hal` fixture): copy
+        // engines on runlists 0, 0, 5 and 6; NVENC0/1 on 2 and 4.
+        let mut words = [u32::MAX; 64];
+        let fixture = [
+            0x8006183e, 0x80000003, 0x00400005, 0x9c028c3e, 0x8000004f, 0x001040ad, 0xa0030e3e,
+            0x8000004f, 0x041040b5, 0x94a3aa3e, 0x8000004f, 0x081040dd, 0x84289e3e, 0x80000043,
+            0x00084015, 0x8c679c3e, 0x80000037, 0x00087095, 0x8848243e, 0x8000003b, 0x001c80cd,
+            0x9080a63e, 0x8000003b, 0x041cc08d, 0x98c52c3e, 0x8000004f, 0x0c1040e5,
+        ];
+        words[..fixture.len()].copy_from_slice(&fixture);
+        words[fixture.len()..].fill(0);
+        let mask = gp102_non_encoder_runlists(0, words);
+        assert_eq!(mask, 1 | (1 << 5) | (1 << 6));
+        assert_eq!(mask & ((1 << 2) | (1 << 4)), 0);
+        // GR's runlist is reserved even when it is not a copy runlist.
+        assert_eq!(gp102_non_encoder_runlists(3, words), mask | (1 << 3));
+        // A table whose copy records do not decode reserves only GR's runlist.
+        assert_eq!(gp102_non_encoder_runlists(0, [0xbadf_0100]), 1);
+    }
+
+    #[test]
+    fn encoder_scrub_read_fault_after_reset_releases_disabled() {
+        let mut slots = gp102_both_started();
+        let mut io = MockEncoderIo {
+            faulting_scrubs: vec![0x1c_c000],
+            ..MockEncoderIo::enabled(BOTH_PMC)
+        };
+        assert_eq!(slots.release_all(&mut io), Ok(()));
+        assert_eq!(io.calls, both_released());
+        assert_eq!(io.notes, [(0x4c47_02aa, -5i32 as u32)]);
+        assert_eq!(slots.touched, 0);
+    }
+
+    #[test]
+    fn encoder_unreadable_pmc_keeps_the_instance_without_a_falcon_access() {
+        let mut slots = gp102_both_started();
+        let mut io = MockEncoderIo {
+            pmc_unreadable: true,
+            ..MockEncoderIo::enabled(BOTH_PMC)
+        };
+        assert_eq!(slots.release_all(&mut io), Err(-5));
+        assert_eq!(io.calls, [("pmc?", 0), ("pmc?", 0)]);
+        assert_eq!(slots, gp102_both_started());
+    }
+
+    #[test]
+    fn encoder_pmc_bit_that_stays_set_is_an_error_and_retried() {
+        let mut slots = gp102_both_started();
+        let mut io = MockEncoderIo {
+            failing_scrubs: vec![0x1c_c000],
+            stuck_pmc: 1 << 19,
+            ..MockEncoderIo::enabled(BOTH_PMC)
+        };
+        // NVENC1's scrub times out and its PMC bit will not clear: the engine is still
+        // enabled, so it is not released.
+        assert_eq!(slots.release_all(&mut io), Err(-5));
+        assert_eq!(io.calls, both_released());
+        assert!(io.notes.is_empty());
+        assert_eq!(slots.touched, 0b10);
+        assert_eq!(slots.pmc_set, [0, 1 << 19]);
+        // The retry resets the still-enabled NVENC1 again and clears its bit; NVENC0 is skipped.
+        io.calls.clear();
+        io.stuck_pmc = 0;
+        io.failing_scrubs.clear();
+        assert_eq!(slots.release_all(&mut io), Ok(()));
+        assert_eq!(io.calls, released(0x1c_c000, 1 << 19));
+        assert_eq!(slots.touched, 0);
+        assert_eq!(slots.pmc_set, [0, 0]);
+    }
+
+    #[test]
+    fn encoder_lost_pmc_readback_is_retried_without_touching_the_falcon() {
+        let mut slots = gp102_both_started();
+        let mut io = MockEncoderIo {
+            lost_readback: true,
+            ..MockEncoderIo::enabled(1 << 18)
+        };
+        slots.touched = 0b01;
+        // The clear lands but its readback fails: the instance stays recorded.
+        assert_eq!(slots.release(&mut io, 0), Err(-5));
+        assert_eq!(slots.touched, 0b01);
+        // The retry sees the bit clear and releases it without a Falcon access (the mock
+        // panics on one).
+        io.calls.clear();
+        io.lost_readback = false;
+        assert_eq!(slots.release(&mut io, 0), Ok(()));
+        assert_eq!(io.calls, [("pmc?", 0)]);
+        assert_eq!(io.notes, [(0x4c47_02a9, 0)]);
+        assert_eq!(slots.touched, 0);
+    }
+
+    #[test]
+    fn encoder_reset_that_cannot_be_asserted_fails_closed() {
+        // The reset write fails: the Falcon may still be running and fetching the image, so
+        // the engine is not disabled under it and the instance is not released.
+        let mut slots = gp102_both_started();
+        let mut io = MockEncoderIo {
+            failing_pulses: vec![0x1c_8000],
+            ..MockEncoderIo::enabled(BOTH_PMC)
+        };
+        assert_eq!(slots.release_all(&mut io), Err(-5));
+        assert_eq!(
+            io.calls,
+            [&[("pmc?", 0), ("pulse", 0x1c_8000)][..], &released(0x1c_c000, 1 << 19)].concat()
+        );
+        assert!(io.notes.is_empty());
+        assert_eq!(io.pmc, 1 << 18);
+        assert_eq!(slots.touched, 0b01);
+        assert_eq!(slots.pmc_set, [1 << 18, 0]);
+    }
+
+    #[test]
+    fn encoder_never_enabled_is_released_without_touching_the_falcon() {
+        // The enable write never landed (the slot is recorded before it): nothing to reset.
+        let mut slots = gp102_both_started();
+        let mut io = MockEncoderIo::enabled(1 << 18);
+        assert_eq!(slots.release(&mut io, 1), Ok(()));
+        assert_eq!(io.calls, [("pmc?", 0)]);
+        assert_eq!(io.notes, [(0x4c47_02aa, 0)]);
+        assert_eq!(slots.touched, 0b01);
+    }
+
+    #[test]
+    fn encoder_partial_start_rollback_releases_the_running_instance_too() {
+        // NVENC0 started; NVENC1 failed to start and its own rollback (PMC clear) failed.
+        let mut slots = gp102_both_started();
+        let mut io = MockEncoderIo {
+            stuck_pmc: 1 << 19,
+            ..MockEncoderIo::enabled(BOTH_PMC)
+        };
+        assert_eq!(slots.release(&mut io, 1), Err(-5));
+        assert_eq!(io.calls, released(0x1c_c000, 1 << 19));
+        // The start path then releases everything it touched before failing closed.
+        io.calls.clear();
+        assert_eq!(slots.release_all(&mut io), Err(-5));
+        assert_eq!(io.calls, both_released());
+        assert_eq!(slots.touched, 0b10);
+        assert_eq!(slots.pmc_set, [0, 1 << 19]);
+    }
+
+    #[test]
+    fn encoder_partial_start_rollback_after_scrub_timeout_releases_both() {
+        // NVENC0 started; NVENC1 failed to start and its rollback reset timed out in the scrub.
+        // Its PMC bit clears, so the rollback succeeds and the start path keeps NVENC0 running;
+        // teardown then releases NVENC0 as usual.
+        let mut slots = gp102_both_started();
+        let mut io = MockEncoderIo {
+            failing_scrubs: vec![0x1c_c000],
+            ..MockEncoderIo::enabled(BOTH_PMC)
+        };
+        assert_eq!(slots.release(&mut io, 1), Ok(()));
+        assert_eq!(io.calls, released(0x1c_c000, 1 << 19));
+        assert_eq!(io.notes, [(0x4c47_02aa, -110i32 as u32)]);
+        assert_eq!(slots.touched, 0b01);
+        io.calls.clear();
+        assert_eq!(slots.release_all(&mut io), Ok(()));
+        assert_eq!(io.calls, released(0x1c_8000, 1 << 18));
+        assert_eq!(slots.touched, 0);
+        assert_eq!(slots.pmc_set, [0, 0]);
+    }
+
+    #[test]
+    fn encoder_release_leaves_pmc_bits_it_did_not_set() {
+        // GP107 (and a GP102 bit that was already enabled) records no PMC bits: reset only.
+        let mut slots = EncoderSlots::default();
+        slots.take(0, 0x1c_8000, 0);
+        let mut io = MockEncoderIo::enabled(1 << 18);
+        assert_eq!(slots.release_all(&mut io), Ok(()));
+        assert_eq!(io.calls, [("pulse", 0x1c_8000), ("scrub", 0x1c_8000)]);
+        assert_eq!(io.pmc, 1 << 18);
+        assert_eq!(slots, EncoderSlots { bases: [0x1c_8000, 0], ..EncoderSlots::default() });
+    }
+
+    #[test]
+    fn encoder_reset_failure_without_own_pmc_bits_stays_recorded() {
+        // With no PMC bits of its own the runtime cannot disable the engine, so a scrub
+        // timeout is returned and the still-enabled engine is reset again on retry.
+        let mut slots = EncoderSlots::default();
+        slots.take(0, 0x1c_8000, 0);
+        let mut io = MockEncoderIo {
+            failing_scrubs: vec![0x1c_8000],
+            ..MockEncoderIo::enabled(1 << 18)
+        };
+        assert_eq!(slots.release_all(&mut io), Err(-110));
+        assert_eq!(io.calls, [("pulse", 0x1c_8000), ("scrub", 0x1c_8000)]);
+        assert!(io.notes.is_empty());
+        assert_eq!(slots.touched, 0b01);
+        io.calls.clear();
+        io.failing_scrubs.clear();
+        assert_eq!(slots.release_all(&mut io), Ok(()));
+        assert_eq!(io.calls, [("pulse", 0x1c_8000), ("scrub", 0x1c_8000)]);
+        assert_eq!(slots.touched, 0);
+    }
+
     #[test]
     fn gr_fifo_readback_is_classified_not_trusted() {
         assert_eq!(gr_fifo_readback_verdict(Ok(0x0001_0001)), (0x0001_0001, 0));
@@ -2537,7 +3101,8 @@ struct ActiveAcrCycle {
     instance: u64,
     scratch: u64,
     encoder_address: Option<u64>,
-    encoder_touched: bool,
+    encoders: EncoderSlots,
+    encoder_runlists: [Option<u8>; 2],
     unload_image: ImageBuffer,
     page_tables: ImageBuffer,
     original: ImageBuffer,
@@ -2688,7 +3253,8 @@ impl ActiveAcrCycle {
             instance,
             scratch,
             encoder_address,
-            encoder_touched: false,
+            encoders: EncoderSlots::default(),
+            encoder_runlists: [None; 2],
             unload_image,
             page_tables,
             original,
@@ -2743,35 +3309,155 @@ impl ActiveAcrCycle {
                 .map_err(|status| pmu::StartError::Init(pmu::errno(status)))?;
         }
         if let Some((encoder, address)) = encoder.zip(self.encoder_address) {
-            let prepare = engine_pmc_mask(aperture.guard, 0xe).and_then(|mask| {
-                read_pri_status(aperture.guard, PMC_ENABLE).map(|enabled| (mask, enabled))
-            });
-            let result = match prepare {
-                Ok((mask, enabled)) => {
-                    let previous = enabled & mask;
-                    self.encoder_touched = true;
-                    let started = aperture
-                        .guard
-                        .write(PMC_ENABLE, enabled | mask)
-                        .and_then(|()| encoder.start(aperture, address));
-                    if started.is_err() {
-                        // Keep GR only after the Falcon is idle and its enable bit is restored.
-                        reset_falcon(aperture.guard, 0x1c8000).map_err(pmu::StartError::Stop)?;
-                        masked_write(aperture.guard, PMC_ENABLE, mask, previous)
-                            .map_err(pmu::StartError::Stop)?;
-                        if read_pri_status(aperture.guard, PMC_ENABLE).map_err(pmu::StartError::Stop)?
-                            & mask != previous
-                        {
-                            return Err(pmu::StartError::Stop(-5));
-                        }
-                        self.encoder_touched = false;
+            match graphics.chip() {
+                ChipId::Gp107 => self.start_gp107_encoder(aperture, encoder, address)?,
+                ChipId::Gp102 => self.start_gp102_encoders(aperture, encoder, address)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// GP107 NVENC0, exactly as before GP102 support: PMC bit from `engine_pmc_mask`, base
+    /// `0x1c8000`, runlist 2, no clock gating.
+    #[inline(never)]
+    fn start_gp107_encoder(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        encoder: &EncoderFirmware,
+        address: u64,
+    ) -> Result<(), pmu::StartError> {
+        let prepare = engine_pmc_mask(aperture.guard, 0xe).and_then(|mask| {
+            read_pri_status(aperture.guard, PMC_ENABLE).map(|enabled| (mask, enabled))
+        });
+        let result = match prepare {
+            Ok((mask, enabled)) => {
+                let previous = enabled & mask;
+                self.encoders.take(0, GP107_NVENC_BASE, 0);
+                let started = aperture
+                    .guard
+                    .write(PMC_ENABLE, enabled | mask)
+                    .and_then(|()| encoder.upload(aperture, address))
+                    .and_then(|()| encoder.start_instance(aperture.guard, GP107_NVENC_BASE, address));
+                if started.is_err() {
+                    // Keep GR only after the Falcon is idle and its enable bit is restored.
+                    reset_falcon(aperture.guard, GP107_NVENC_BASE).map_err(pmu::StartError::Stop)?;
+                    masked_write(aperture.guard, PMC_ENABLE, mask, previous)
+                        .map_err(pmu::StartError::Stop)?;
+                    if read_pri_status(aperture.guard, PMC_ENABLE).map_err(pmu::StartError::Stop)?
+                        & mask
+                        != previous
+                    {
+                        return Err(pmu::StartError::Stop(-5));
                     }
-                    started
+                    self.encoders = EncoderSlots::default();
+                } else {
+                    self.encoder_runlists[0] = Some(2);
                 }
-                Err(error) => Err(error),
+                started
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            unsafe { nv_rs_bringup_note(aperture.guard.pci_token(), 0x4c47_01d1, error as u32) };
+        }
+        Ok(())
+    }
+
+    /// GP102 NVENC0 and NVENC1 from PTOP (reset bit, runlist and PRI base), each with the
+    /// stock BLCG+SLCG writes. A failure to start one instance rolls that instance back and
+    /// keeps GR and any instance already running. If that rollback fails, every touched
+    /// instance is released best effort: when that succeeds GR keeps running without
+    /// encoders, otherwise the error is returned (`Stop`: the caller keeps the allocations,
+    /// since a Falcon may still be fetching the image).
+    ///
+    /// Notes: 4c4702a3 setup error (upload, PTOP), 4c4702a4 + i instance i start error,
+    /// 4c4702a6 rollback error, 4c4702a8 refused PTOP record (value: its PRI base; see
+    /// `gp102_encoder_refused`), 4c4702a9 + i instance i released disabled (see `EncoderSlots::release`),
+    /// 4c4702ab a failed rollback recovered by releasing every instance.
+    #[inline(never)]
+    fn start_gp102_encoders(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        encoder: &EncoderFirmware,
+        address: u64,
+    ) -> Result<(), pmu::StartError> {
+        let pci = aperture.guard.pci_token();
+        let note = |stage: u32, value: u32| unsafe { nv_rs_bringup_note(pci, stage, value) };
+        // Upload the immutable MSENC image once; NVENC0 and NVENC1 share the same bytes.
+        if let Err(error) = encoder.upload(aperture, address) {
+            note(0x4c47_02a3, error as u32);
+            return Ok(());
+        }
+        let mut ptop_err: Option<i32> = None;
+        let Some(ptop) = nv_rs_core::gpu::legacy_hal::fifo::pascal_encoder_ptop(ptop_words(
+            aperture.guard,
+            &mut ptop_err,
+        )) else {
+            note(0x4c47_02a3, ptop_err.unwrap_or(-19) as u32);
+            return Ok(());
+        };
+
+        let reserved =
+            self.sec2_mask | self.state.graphics_state.unwrap_or(0) | PMC_ENABLE_FIFO;
+        // `start` checked the graphics channel exists before starting any encoder.
+        let Some(graphics_runlist) = self.state.channel.as_ref().map(|channel| channel.runlist)
+        else {
+            note(0x4c47_02a3, -5i32 as u32);
+            return Ok(());
+        };
+        // The copy records are read again rather than buffered: a 256-byte word buffer lowers
+        // to a `memset` call, which the kernel object must not make. A failed read here starts
+        // no encoder, like a failed read of the encoder records.
+        let reserved_runlists =
+            gp102_non_encoder_runlists(graphics_runlist, ptop_words(aperture.guard, &mut ptop_err));
+        if let Some(error) = ptop_err {
+            note(0x4c47_02a3, error as u32);
+            return Ok(());
+        }
+        let mut accepted = [None; 2];
+        for (instance, slot) in ptop.iter().enumerate() {
+            let Some(info) = *slot else {
+                continue;
             };
-            if let Err(error) = result {
-                unsafe { nv_rs_bringup_note(aperture.guard.pci_token(), 0x4c47_01d1, error as u32) };
+            let base = info.pri_base;
+            if gp102_encoder_refused(&info, &accepted, reserved, reserved_runlists) {
+                note(0x4c47_02a8, base);
+                continue;
+            }
+            accepted[instance] = Some(info);
+            let mask = 1u32 << u32::from(info.reset_bit);
+            let enabled = match read_pri_status(aperture.guard, PMC_ENABLE) {
+                Ok(enabled) => enabled,
+                Err(error) => {
+                    note(0x4c47_02a4 + instance as u32, error as u32);
+                    continue;
+                }
+            };
+            // Recorded before the first write, so a release covers a partial start.
+            self.encoders.take(instance, base, own_pmc_bits(self.sec2_pmc, mask));
+            let started = aperture
+                .guard
+                .write(PMC_ENABLE, enabled | mask)
+                .and_then(|()| encoder.start_instance(aperture.guard, base, address))
+                .and_then(|()| apply_encoder_clock_gating(aperture.guard, base));
+            match started {
+                Ok(()) => self.encoder_runlists[instance] = Some(info.runlist),
+                Err(error) => {
+                    note(0x4c47_02a4 + instance as u32, error as u32);
+                    if let Err(rollback) = self.encoders.release(&mut *aperture.guard, instance) {
+                        note(0x4c47_02a6, rollback as u32);
+                        self.encoder_runlists = [None; 2];
+                        // Every instance released: GR keeps running, without encoders.
+                        return match self.encoders.release_all(&mut *aperture.guard) {
+                            Ok(()) => {
+                                note(0x4c47_02ab, 0);
+                                Ok(())
+                            }
+                            Err(_) => Err(pmu::StartError::Stop(rollback)),
+                        };
+                    }
+                }
             }
         }
         Ok(())
@@ -2824,7 +3510,7 @@ impl ActiveAcrCycle {
             template: channel.data + CONTEXT_PREFIX as u64,
             template_bytes: self.state.context_bytes as u64,
             globals: channel.data + GOLDEN_BUFFER_OFFSET as u64,
-            encoder_ready: self.encoder_touched,
+            encoder_runlists: self.encoder_runlists,
             global_bytes: self.state.global_bytes as u64,
             graphics_runlist: channel.runlist,
             floorsweeping: self.state.floorsweeping.ok_or(-5)?,
@@ -2867,10 +3553,10 @@ impl ActiveAcrCycle {
     #[inline(never)]
     fn restore(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
         self.detach_scratch(aperture.guard)?;
-        if self.encoder_touched {
-            reset_falcon(aperture.guard, 0x1c8000)?;
-            self.encoder_touched = false;
-        }
+        // Every touched encoder is reset (and its PMC bits cleared) even if an earlier one
+        // fails; then a failure still stops here, before ACR and the image are released.
+        self.encoder_runlists = [None; 2];
+        self.encoders.release_all(&mut *aperture.guard)?;
         self.stop_session(aperture)?;
 
         let unload = AcrFirmware::parse(
@@ -2936,7 +3622,7 @@ pub(crate) struct Gp107RuntimeResources {
     pub(crate) template: u64,
     pub(crate) template_bytes: u64,
     globals: u64,
-    pub(crate) encoder_ready: bool,
+    pub(crate) encoder_runlists: [Option<u8>; 2],
     global_bytes: u64,
     pub(crate) graphics_runlist: u32,
     pub(crate) floorsweeping: nv_rs_core::rmapi::gpu::GrFloorsweeping,
@@ -2951,7 +3637,7 @@ impl Gp107RuntimeResources {
             template: 0,
             template_bytes: 0,
             globals: 0,
-            encoder_ready: false,
+            encoder_runlists: [None; 2],
             global_bytes: 0,
             graphics_runlist: 0,
             floorsweeping: nv_rs_core::rmapi::gpu::GrFloorsweeping::from_registers(&[0; 9]),

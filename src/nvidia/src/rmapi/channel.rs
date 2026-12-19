@@ -3845,6 +3845,12 @@ impl<A: RmAlloc> Table<A> {
         (low_mult, med_mult, high_mult)
     }
 
+    fn is_pascal_encoder_runlist(engine: &mut dyn Engine, gpu: u32, runlist: u32) -> bool {
+        engine.uses_gp107_ramfc(gpu)
+            && (engine.engine_runlist(gpu, ENGINE_NVENC0) == Some(runlist)
+                || engine.engine_runlist(gpu, ENGINE_NVENC0 + 1) == Some(runlist))
+    }
+
     fn standalone_entry(encoder: bool, count: usize, rm_group: u32) -> bool {
         encoder && count == 1 && rm_group != 0
     }
@@ -3862,8 +3868,7 @@ impl<A: RmAlloc> Table<A> {
             .filter(listed)
             .count();
         let (timeout, scale) = Self::encode_timeslice(group.timeslice_us);
-        let encoder =
-            engine.uses_gp107_ramfc(gpu) && engine.engine_runlist(gpu, 0x1b) == Some(runlist);
+        let encoder = Self::is_pascal_encoder_runlist(engine, gpu, runlist);
         let standalone = self
             .members(group.client, group.handle)
             .find(listed)
@@ -4141,8 +4146,7 @@ impl<A: RmAlloc> Table<A> {
         let mut groups_scratch: DynVec<RunlistGroupScratch, A> = DynVec::new();
         let mut channels_scratch: DynVec<RunlistChannelScratch, A> = DynVec::new();
         let mut scratch_ok = true;
-        let encoder =
-            engine.uses_gp107_ramfc(gpu) && engine.engine_runlist(gpu, 0x1b) == Some(runlist);
+        let encoder = Self::is_pascal_encoder_runlist(engine, gpu, runlist);
 
         for group in self.groups.iter().flatten() {
             if group.gpu != gpu {
@@ -7545,6 +7549,39 @@ mod unit_tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn pascal_encoder_runlist_matches_nvenc0_and_nvenc1() {
+        let mut engine = crate::rmapi::channel_tests::RecordingEngine::default();
+        engine.gp107_ramfc = true;
+        engine.nvenc_runlists = [Some(2), Some(4)];
+        assert!(Table::<DefaultAlloc>::is_pascal_encoder_runlist(
+            &mut engine,
+            0,
+            2
+        ));
+        assert!(Table::<DefaultAlloc>::is_pascal_encoder_runlist(
+            &mut engine,
+            0,
+            4
+        ));
+        assert!(!Table::<DefaultAlloc>::is_pascal_encoder_runlist(
+            &mut engine,
+            0,
+            0
+        ));
+        engine.gp107_ramfc = false;
+        assert!(!Table::<DefaultAlloc>::is_pascal_encoder_runlist(
+            &mut engine,
+            0,
+            2
+        ));
+        assert!(!Table::<DefaultAlloc>::is_pascal_encoder_runlist(
+            &mut engine,
+            0,
+            4
+        ));
     }
 
     #[test]

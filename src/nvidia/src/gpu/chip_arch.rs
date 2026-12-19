@@ -50,11 +50,10 @@ impl EngineArchMode {
         matches!(self, Self::Pascal(ChipId::Gp102 | ChipId::Gp107))
     }
 
-    /// NVENC (engines `0x1b..=0x1d`) on a signed-runtime Pascal chip other than GP107 must be
-    /// rejected before DMA is submitted: only GP107 loads the encoder firmware and binds its
-    /// runlist (`encoder_ready`). Without this, GP102/GP104/GP106 fell through to the GV100
-    /// runlist map (`0x1b` -> runlist 2), the channel never scheduled (`0xa06c0101` ->
-    /// `0x65`), and the runtime retired.
+    /// NVENC (engines `0x1b..=0x1d`) on a signed-runtime Pascal chip whose encoder bring-up is
+    /// not yet enabled (`!chip.starts_gp107_encoder()`) must be rejected before DMA is submitted:
+    /// without it, GP104/GP106 fell through to the GV100 runlist map (`0x1b` -> runlist 2), the
+    /// channel never scheduled (`0xa06c0101` -> `0x65`), and the runtime retired.
     pub const fn rejects_encoder(self, engine: u32) -> bool {
         matches!(engine, 0x1b..=0x1d)
             && self.uses_signed_pascal_runtime()

@@ -67,6 +67,7 @@ pub(super) struct RecordingEngine {
     pub(super) gp107_ramfc: bool,
     pub(super) cuda_boost_provider: bool,
     ce2_runlist: Option<u32>,
+    pub(super) nvenc_runlists: [Option<u32>; 2],
     unavailable_userd_block: Option<u32>,
     userd_block_owners: BTreeMap<(u32, u32), u64>,
     instances: u64,
@@ -103,6 +104,7 @@ impl Default for RecordingEngine {
             gp107_ramfc: false,
             cuda_boost_provider: false,
             ce2_runlist: None,
+            nvenc_runlists: [None; 2],
             unavailable_userd_block: None,
             reused: Vec::new(),
             userd_block_owners: BTreeMap::new(),
@@ -134,6 +136,9 @@ impl Engine for RecordingEngine {
         self.kernel
     }
     fn engine_runlist(&mut self, _: u32, engine: u32) -> Option<u32> {
+        if matches!(engine, 0x1b..=0x1c) {
+            return self.nvenc_runlists[(engine - 0x1b) as usize];
+        }
         self.ce2_runlist
             .filter(|_| engine == channel::ENGINE_COPY0 + 2)
             .or_else(|| test_runlist(engine))
