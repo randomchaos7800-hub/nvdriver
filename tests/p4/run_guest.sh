@@ -3,6 +3,18 @@
 # nvdriver's telemetry surface, then run the sm_61 CUDA smoke test.
 #
 # Host-side setup before launching via tools/vm/run_vfio_guest.py:
+#   0. Cross-launcher quarantine check (tools/vm/run_vfio_guest.py does NOT check
+#      matched-guest quarantine or acquire /var/tmp/nvdriver-p4/ao-p4-guest.lock):
+#      Exclude matched-guest runs on <PCI_BDF> from before running the status check
+#      until the standalone tools/vm/run_vfio_guest.py guest exits:
+#        tests/p4/run_matched_guest.sh --quarantine-status <PCI_BDF>
+#      Keep <PCI_BDF> out of tools/vm/run_vfio_guest.py unless that check reports
+#      `none` or `committed`. For `legacy` or `legacy_retire`, follow the migration
+#      procedure in tests/p4/README.md (--migrate-legacy-quarantine) and then
+#      re-run --quarantine-status <PCI_BDF>. Use
+#      `tests/p4/run_matched_guest.sh --clear-quarantine <PCI_BDF> --ack-log ...`
+#      for shared records (`active`, `queued`) and unfinished acknowledgements
+#      (`transition`, `committed_pending_flush`).
 #   1. Build the sm_61 smoke binary (static cudart so it uses host /usr libcuda.so.1):
 #        mkdir -p target/p4
 #        nvcc -arch=sm_61 --cudart=static tests/p4/p4_smoke.cu -o target/p4/p4_smoke
