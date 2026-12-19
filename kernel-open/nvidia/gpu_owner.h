@@ -99,6 +99,9 @@ void nv_rs_ecc_dbe_xid_log(u32 gpu_id, u64 delta_dbe, u64 total_dbe, u64 total_s
 void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_khz,
                                  u32 fault_kind, u32 fault_fbpa, u32 fault_value);
 u32 nv_rs_v100_hbm_ndiv_gen(void);
+u32 nv_rs_gp10x_mclk_p0(void);
+u32 nv_rs_gp10x_mclk_p0_gen(void);
+void nv_rs_gp10x_mclk_latch_log(struct nv_rs_pci *pci);
 u32 nv_rs_v100_hbm_ndiv_map_gen(void);
 u32 nv_rs_v100_p0_gpc_ndiv(void);
 size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap);
