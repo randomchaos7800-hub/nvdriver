@@ -1,0 +1,554 @@
+{
+  "evidence_class": "original-driver mmiotrace observation",
+  "gpu": {
+    "pci": "0000:03:00.0",
+    "pci_id": "10de:1b06",
+    "subsystem": "1462:3602",
+    "chip": "GP102 (MSI GTX 1080 Ti, GDDR5X, strap 0, 11 active subpartitions / active_subp0=0x2f, fuse words 0x21c00=0x10, 0x21c14=0x0, 0x21d38=0x0)",
+    "original_driver": "NVIDIA UNIX x86_64 Kernel Module 580.178.04",
+    "kernel": "7.3.6-070306-generic (mainline, unpatched, CONFIG_MMIOTRACE=y)"
+  },
+  "capture": {
+    "method": "mmiotrace enabled, cold insmod of nvidia.ko and nvidia-uvm.ko, nvidia-smi query loop held open, two cycles of a short CUDA load (llama-simple, 200 tokens) each followed by 40 s idle, rmmod. Buffer read once from /sys/kernel/tracing/trace after tracing_on=0.",
+    "why_not_lmc": "nvidia-smi -lmc 405,405 / 5505,5505 returned 'Setting locked Memory clocks is not supported' on this board with 580.178.04, so the switch was driven by load.",
+    "why_not_trace_pipe": "A first capture streamed through `cat trace_pipe` lost about 40% of records (10739 truncated lines, one per 4 KiB page). It is not used here.",
+    "observed_states": "P8 405 MHz, P5 810 MHz, P2 5005 MHz, P0 5508 MHz (nvidia-smi clocks.mem)"
+  },
+  "raw_traces_not_committed": [
+    {
+      "label": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+      "bytes": 93401789,
+      "lines": 2115278,
+      "entries_in_buffer_vs_written": "2115266/2115266",
+      "lost_marks": 0,
+      "sha256": "bbebca0281d371f1f26990ddd8270b2e05d1a4dac8dcbb1b3d4623ddd9b7b142",
+      "sha256_of": "the uncompressed mmiotrace.txt",
+      "xz_bytes": 4057292,
+      "xz_sha256": "d7ee279fba7b89d13a08819e3ef9143471ed1f99448e3550a98965fbbe6c7ba7"
+    }
+  ],
+  "scope_reads": {
+    "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+    "boot0_0x000000": {
+      "value": "0x132000a1",
+      "lines": "16,20,26",
+      "reads": 57534
+    },
+    "pci_id_0x088000": {
+      "value": "0x1b0610de",
+      "lines": "34,378,504194,920847,2098474"
+    },
+    "strap_0x101000": {
+      "value": "0x00400080",
+      "lines": "111370"
+    },
+    "fbp_count_0x022438": {
+      "value": "0x6",
+      "lines": "107957,116688,504701,504705,504740,504744"
+    },
+    "fuse_subp0_0x021c00": {
+      "value": "0x10",
+      "lines": "107926 first",
+      "reads": 512,
+      "other_values": 0
+    },
+    "fuse_fbpa_0x021c14": {
+      "value": "0x0",
+      "lines": "107906"
+    },
+    "fuse_fbp_0x021d38": {
+      "value": "0x0",
+      "lines": "111369,116690,1116103,1754799"
+    },
+    "pad_cal_cfg_0x9a0b00": {
+      "value": "0x22222206",
+      "lines": "929728 first",
+      "reads": 16,
+      "other_values": 0
+    },
+    "mrs14_0x9a035c": {
+      "value": "0x00e00000",
+      "lines": "929609 first",
+      "reads": 32,
+      "other_values": 0
+    },
+    "drampll_coeff_0x132004": {
+      "0x00011201": {
+        "lines": "937191,1218913,1650733,1796326,1929412",
+        "state": "Written by the scripts that set 0x132024=0x00053301 (the 5005 MHz state nvidia-smi reports as P2). Also the first read of the session (line 937191), before any script had written the register."
+      },
+      "0x00011401": {
+        "lines": "1187465,1667037,1806171,1990195",
+        "state": "Written by the scripts that set 0x132024=0x00053201 (P0, 5508 MHz). Equals DRAMPLL_COEFF_P0."
+      },
+      "rule": "A script carries a 0x132004 write only when the value read ahead of it differs from the one its target needs (all 9 reads, no host write to 0x132004)."
+    }
+  },
+  "host_tables_vs_gp10x_mclk_p0_rs": {
+    "note": "Each (register, value) pair of the table was written by the original driver in this trace, in table order. Lines are the first in-order run; runs is how many times the whole table was written in order.",
+    "fbpa_cg_init": {
+      "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+      "lines": "504524-504608",
+      "entries": 4,
+      "matched": 4,
+      "runs": 1
+    },
+    "fbio_shadow_bank_init": {
+      "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+      "lines": "504614-504823",
+      "entries": 72,
+      "matched": 72,
+      "runs": 1
+    },
+    "training_pattern_ram": {
+      "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+      "lines": "928613-929572",
+      "entries": 96,
+      "matched": 96,
+      "runs": 1,
+      "note": "All 960 writes of pattern_ram_writes(0..96) appear once, in order, with the builder's values."
+    },
+    "fbpa_04xx_safe": {
+      "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+      "lines": "928593-928603",
+      "entries": 6,
+      "matched": 6,
+      "runs": 31
+    },
+    "fbpa_04xx_p0": {
+      "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+      "lines": "937932-937942",
+      "entries": 6,
+      "matched": 6,
+      "runs": 9
+    },
+    "fbpa_04xx_p5": {
+      "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+      "lines": "1101213-1101223",
+      "entries": 6,
+      "matched": 6,
+      "runs": 4
+    }
+  },
+  "layout_dependent_observations": {
+    "subp_writes": "Across all 16 decoded SEQ scripts the per-FBP list is 0x900910, 0x900914, 0x904910, 0x904914, 0x908910, 0x908914, 0x90c910, 0x90c914, 0x910914, 0x914910, 0x914914. 0x910910 (FBP4 subpartition 0) is never written.",
+    "training_poll_masks": "0x900974, 0x904974, 0x908974, 0x90c974, 0x914974: mask 0x0f. 0x910974: mask 0x0c. 23 polls of each, no other mask.",
+    "host_training_reads": "0x900974 + fbp*0x4000 read 0x0 on all six FBPs (16 reads each)."
+  },
+  "pad_registers": {
+    "observation": "Ahead of each of the 16 scripts the original driver reads 0x9a0b04, 0x9a0b14, 0x9a0b08 and 0x9a0b18 (four consecutive trace lines, 64 reads, no host write to any of them). Every pad register a script writes gets the low 16 bits just read from that same register under the script's upper half (0x3333 or 0x5555). This held for all 16 scripts.",
+    "difference_from_the_builders": "The builders take 0x9a0b08 and 0x9a0b18 as inputs and keep their low halves, but write 0x33330000 / 0x55550000 to 0x9a0b04 and 0x9a0b14. On this board those two registers read non-zero low halves at every script, so every modelled script differs from the builder output in those words. The SEQ1 and SEQ4 '(0x9a0b14, value)' pair is the same read-and-write-back of 0x9a0b14.",
+    "note": "0x9a0b14 and 0x9a0b18 read the same value in all 16 reads, from 0x....f3f3 ahead of the first script to 0x....eaea ahead of the last. The values per script are in decoded_seq_scripts."
+  },
+  "decoded_seq_scripts": {
+    "note": "Scripts were rebuilt from the 8-byte writes to the PMU super-surface (BAR3 offset 0x210f60 on this board). Headless means without the 13-word PDISP preamble, the (0x00020034, 0x0000000d) pair and the 0x62c000 write of the last block, whose count word is reduced to match: 17 words, as in the existing summary. fnv1a_32 and sha256 are of the trace's own headless stream as little-endian u32 words, not of the builder output. Builder streams were made with build_seq*(active_subp0=0x2f, ...) fed the 0x9a0b08, 0x9a0b18 and 0x132004 values read ahead of the script.",
+    "result": "No script of this trace equals the builder output word for word. The four SEQ2 and SEQ3 instances the builders model differ in exactly two words each, the low halves of 0x9a0b04 and 0x9a0b14 (see pad_registers). The three SEQ1 and SEQ4 instances equal the builder output once their one extra 0x9a0b14 pair is removed. The per-FBP parts (subpartition list, training masks) match in all seven.",
+    "correction": "The first version of this summary, and the pull request text with it, said the second SEQ2 instance matched apart from preamble and tail. That was wrong: it differs in the same two words as the first.",
+    "pinned_by_test": "fbp4_seq2_and_seq3_match_the_msi_trace_except_two_pad_words in gp10x_mclk_p0.rs rebuilds the SEQ2 at lines 1796416-1796599 and the SEQ3 at lines 1099313-1099494, checks builder_fnv1a_32, sets the two pad words to the trace's values and checks fnv1a_32.",
+    "scripts": [
+      {
+        "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+        "lines": "929773-929878",
+        "kick_line": 930138,
+        "mark": "holder start",
+        "trace_words": 211,
+        "headless_words": 194,
+        "headless_bytes": 776,
+        "fnv1a_32": "0xc9792c4a",
+        "sha256": "a624829065f515e72ee122057d82e63298b447c7546ac0302e5d157d128efabd",
+        "writes_0x132024": null,
+        "pads_read_ahead": {
+          "lines": "929733-929736",
+          "0x9a0b04": "0x5555b6d4",
+          "0x9a0b14": "0x5555f3f3",
+          "0x9a0b08": "0x5555bbce",
+          "0x9a0b18": "0x5555f3f3"
+        },
+        "builder": "seq1_init_p8",
+        "builder_words": 192,
+        "difference": "the trace has one pair the builder does not emit: (0x9a0b14, 0x5555f3f3), the value just read from 0x9a0b14"
+      },
+      {
+        "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+        "lines": "937281-937464",
+        "kick_line": 937724,
+        "mark": "holder start",
+        "trace_words": 364,
+        "headless_words": 347,
+        "headless_bytes": 1388,
+        "fnv1a_32": "0x102f5229",
+        "sha256": "67486fa83e7f67b1163f8bcf842252ed36129bfbd52c3ac20deb100e1863bc87",
+        "0x132024_read_ahead": "0x00043b01",
+        "writes_0x132024": "0x00053201",
+        "pads_read_ahead": {
+          "lines": "937227-937230",
+          "0x9a0b04": "0x5555b6d4",
+          "0x9a0b14": "0x5555f3f3",
+          "0x9a0b08": "0x5555bbce",
+          "0x9a0b18": "0x5555f3f3"
+        },
+        "drampll_coeff_read_ahead": {
+          "value": "0x00011201",
+          "line": 937191
+        },
+        "builder": "seq2_p8_to_p0",
+        "builder_words": 347,
+        "builder_fnv1a_32": "0x84417be1",
+        "words_that_differ": 2,
+        "difference": "0x9a0b04: trace 0x3333b6d4, builder 0x33330000; 0x9a0b14: trace 0x3333f3f3, builder 0x33330000"
+      },
+      {
+        "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+        "lines": "1099313-1099494",
+        "kick_line": 1099754,
+        "mark": "holder start",
+        "trace_words": 362,
+        "headless_words": 345,
+        "headless_bytes": 1380,
+        "fnv1a_32": "0x2c343e17",
+        "sha256": "2ad1709475c0273fa83fdb061a0d249ca8a938a7788b986d990df2ea46efdf16",
+        "0x132024_read_ahead": "0x00053201",
+        "writes_0x132024": "0x00023b01",
+        "pads_read_ahead": {
+          "lines": "1099259-1099262",
+          "0x9a0b04": "0x3333c5e8",
+          "0x9a0b14": "0x3333f2f2",
+          "0x9a0b08": "0x3333cae2",
+          "0x9a0b18": "0x3333f2f2"
+        },
+        "builder": "seq3_p0_to_p5",
+        "builder_words": 345,
+        "builder_fnv1a_32": "0xfe2e1630",
+        "words_that_differ": 2,
+        "difference": "0x9a0b04: trace 0x5555c5e8, builder 0x55550000; 0x9a0b14: trace 0x5555f2f2, builder 0x55550000"
+      },
+      {
+        "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+        "lines": "1187555-1187736",
+        "kick_line": 1187996,
+        "mark": "cycle 1 load start",
+        "trace_words": 362,
+        "headless_words": 345,
+        "headless_bytes": 1380,
+        "fnv1a_32": "0x7de885c2",
+        "sha256": "68c7f5fe8bd7f7e50141fdb6cbb09aa1fd83e9fba47cb9c20afc64c37ca82f65",
+        "0x132024_read_ahead": "0x00023b01",
+        "writes_0x132024": "0x00053301",
+        "pads_read_ahead": {
+          "lines": "1187501-1187504",
+          "0x9a0b04": "0x5555c5e8",
+          "0x9a0b14": "0x5555f2f2",
+          "0x9a0b08": "0x5555cae2",
+          "0x9a0b18": "0x5555f2f2"
+        },
+        "drampll_coeff_read_ahead": {
+          "value": "0x00011401",
+          "line": 1187465
+        },
+        "builder": null
+      },
+      {
+        "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+        "lines": "1213062-1213241",
+        "kick_line": 1213501,
+        "mark": "cycle 1 load start",
+        "trace_words": 360,
+        "headless_words": 343,
+        "headless_bytes": 1372,
+        "fnv1a_32": "0x9ec12560",
+        "sha256": "151a76ec69645787fb57f260c4a5fcfa0a6c5e54d55d47f71838677574d6ea2b",
+        "0x132024_read_ahead": "0x00053301",
+        "writes_0x132024": "0x00023b01",
+        "pads_read_ahead": {
+          "lines": "1213008-1213011",
+          "0x9a0b04": "0x3333b452",
+          "0x9a0b14": "0x3333f1f1",
+          "0x9a0b08": "0x333338cc",
+          "0x9a0b18": "0x3333f1f1"
+        },
+        "builder": null
+      },
+      {
+        "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+        "lines": "1219003-1219182",
+        "kick_line": 1219442,
+        "mark": "cycle 1 load start",
+        "trace_words": 360,
+        "headless_words": 343,
+        "headless_bytes": 1372,
+        "fnv1a_32": "0x497fe84c",
+        "sha256": "18aece892cd159c8f278fd96144e2282da438704176fee84fe0af299561115f9",
+        "0x132024_read_ahead": "0x00023b01",
+        "writes_0x132024": "0x00053301",
+        "pads_read_ahead": {
+          "lines": "1218949-1218952",
+          "0x9a0b04": "0x5555b452",
+          "0x9a0b14": "0x5555f1f1",
+          "0x9a0b08": "0x555538cc",
+          "0x9a0b18": "0x5555f1f1"
+        },
+        "drampll_coeff_read_ahead": {
+          "value": "0x00011201",
+          "line": 1218913
+        },
+        "builder": null
+      },
+      {
+        "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+        "lines": "1650823-1650958",
+        "kick_line": 1651218,
+        "mark": "cycle 1 load end",
+        "trace_words": 268,
+        "headless_words": 251,
+        "headless_bytes": 1004,
+        "fnv1a_32": "0x3070ca08",
+        "sha256": "41f261a8e6b237c34c8fb1e25409ffaa11f3ca30a7e3e837005d5a28d6fc6c7f",
+        "0x132024_read_ahead": "0x00053301",
+        "writes_0x132024": "0x00053201",
+        "pads_read_ahead": {
+          "lines": "1650769-1650772",
+          "0x9a0b04": "0x3333b552",
+          "0x9a0b14": "0x3333f0f0",
+          "0x9a0b08": "0x333339cc",
+          "0x9a0b18": "0x3333f0f0"
+        },
+        "drampll_coeff_read_ahead": {
+          "value": "0x00011201",
+          "line": 1650733
+        },
+        "builder": null
+      },
+      {
+        "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+        "lines": "1667127-1667262",
+        "kick_line": 1667522,
+        "mark": "cycle 1 load end",
+        "trace_words": 268,
+        "headless_words": 251,
+        "headless_bytes": 1004,
+        "fnv1a_32": "0x1d994f72",
+        "sha256": "35d7593b66cf13518b8003b0bec4e3abeff777b892e1fe79c38f5704207d3cfe",
+        "0x132024_read_ahead": "0x00053201",
+        "writes_0x132024": "0x00053301",
+        "pads_read_ahead": {
+          "lines": "1667073-1667076",
+          "0x9a0b04": "0x3333c86a",
+          "0x9a0b14": "0x3333efef",
+          "0x9a0b08": "0x33334ce4",
+          "0x9a0b18": "0x3333efef"
+        },
+        "drampll_coeff_read_ahead": {
+          "value": "0x00011401",
+          "line": 1667037
+        },
+        "builder": null
+      },
+      {
+        "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+        "lines": "1675026-1675205",
+        "kick_line": 1675465,
+        "mark": "cycle 1 load end",
+        "trace_words": 360,
+        "headless_words": 343,
+        "headless_bytes": 1372,
+        "fnv1a_32": "0x254830e1",
+        "sha256": "e684c0146b607b2a113a654694788cf1c1213367fb4e5d17c37d7e8edc2a5a92",
+        "0x132024_read_ahead": "0x00053301",
+        "writes_0x132024": "0x00023b01",
+        "pads_read_ahead": {
+          "lines": "1674972-1674975",
+          "0x9a0b04": "0x3333b5d3",
+          "0x9a0b14": "0x3333eeee",
+          "0x9a0b08": "0x3333b9cc",
+          "0x9a0b18": "0x3333eeee"
+        },
+        "builder": null
+      },
+      {
+        "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+        "lines": "1686575-1686702",
+        "kick_line": 1686962,
+        "mark": "cycle 1 load end",
+        "trace_words": 253,
+        "headless_words": 236,
+        "headless_bytes": 944,
+        "fnv1a_32": "0xcb16fd4b",
+        "sha256": "2012e662af9df3b9cb2c31ca9def0688bdd74b99a5edde15895529e4caa7d303",
+        "0x132024_read_ahead": "0x00023b01",
+        "writes_0x132024": "0x00043b01",
+        "pads_read_ahead": {
+          "lines": "1686535-1686538",
+          "0x9a0b04": "0x5555b5d3",
+          "0x9a0b14": "0x5555eeee",
+          "0x9a0b08": "0x5555b9cc",
+          "0x9a0b18": "0x5555eeee"
+        },
+        "builder": "seq4_p5_to_p8",
+        "builder_words": 234,
+        "difference": "the trace has one pair the builder does not emit: (0x9a0b14, 0x5555eeee), the value just read from 0x9a0b14"
+      },
+      {
+        "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+        "lines": "1796416-1796599",
+        "kick_line": 1796859,
+        "mark": "cycle 2 load start",
+        "trace_words": 364,
+        "headless_words": 347,
+        "headless_bytes": 1388,
+        "fnv1a_32": "0x47bf2b93",
+        "sha256": "5640689fc90e82d8bd56c79f5d9d4c4d6563b56ca7eb86da22aab6a678249e3d",
+        "0x132024_read_ahead": "0x00043b01",
+        "writes_0x132024": "0x00053201",
+        "pads_read_ahead": {
+          "lines": "1796362-1796365",
+          "0x9a0b04": "0x5555b5d3",
+          "0x9a0b14": "0x5555eeee",
+          "0x9a0b08": "0x5555b9cc",
+          "0x9a0b18": "0x5555eeee"
+        },
+        "drampll_coeff_read_ahead": {
+          "value": "0x00011201",
+          "line": 1796326
+        },
+        "builder": "seq2_p8_to_p0",
+        "builder_words": 347,
+        "builder_fnv1a_32": "0xdebaf087",
+        "words_that_differ": 2,
+        "difference": "0x9a0b04: trace 0x3333b5d3, builder 0x33330000; 0x9a0b14: trace 0x3333eeee, builder 0x33330000"
+      },
+      {
+        "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+        "lines": "1806261-1806396",
+        "kick_line": 1806656,
+        "mark": "cycle 2 load start",
+        "trace_words": 268,
+        "headless_words": 251,
+        "headless_bytes": 1004,
+        "fnv1a_32": "0x94906433",
+        "sha256": "61cac6dfe5a77972346ee8be1b6b64745d3d84a54da0e14ef19ce86557dd430e",
+        "0x132024_read_ahead": "0x00053201",
+        "writes_0x132024": "0x00053301",
+        "pads_read_ahead": {
+          "lines": "1806207-1806210",
+          "0x9a0b04": "0x3333c6e8",
+          "0x9a0b14": "0x3333eded",
+          "0x9a0b08": "0x3333cae2",
+          "0x9a0b18": "0x3333eded"
+        },
+        "drampll_coeff_read_ahead": {
+          "value": "0x00011401",
+          "line": 1806171
+        },
+        "builder": null
+      },
+      {
+        "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+        "lines": "1929502-1929637",
+        "kick_line": 1929897,
+        "mark": "cycle 2 load end",
+        "trace_words": 268,
+        "headless_words": 251,
+        "headless_bytes": 1004,
+        "fnv1a_32": "0xdc30e709",
+        "sha256": "405160226bcb6b391b70acd03eeec7bccf69241e0d74ca03c36e07f4a930fde2",
+        "0x132024_read_ahead": "0x00053301",
+        "writes_0x132024": "0x00053201",
+        "pads_read_ahead": {
+          "lines": "1929448-1929451",
+          "0x9a0b04": "0x3333b452",
+          "0x9a0b14": "0x3333ecec",
+          "0x9a0b08": "0x333339cc",
+          "0x9a0b18": "0x3333ecec"
+        },
+        "drampll_coeff_read_ahead": {
+          "value": "0x00011201",
+          "line": 1929412
+        },
+        "builder": null
+      },
+      {
+        "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+        "lines": "1990285-1990420",
+        "kick_line": 1990680,
+        "mark": "cycle 2 load end",
+        "trace_words": 268,
+        "headless_words": 251,
+        "headless_bytes": 1004,
+        "fnv1a_32": "0x947ca7c7",
+        "sha256": "4379f60594f5bb87dc64786623c2a4b08de039b901d055ac05da9e3cbe958b3d",
+        "0x132024_read_ahead": "0x00053201",
+        "writes_0x132024": "0x00053301",
+        "pads_read_ahead": {
+          "lines": "1990231-1990234",
+          "0x9a0b04": "0x3333c76a",
+          "0x9a0b14": "0x3333ebeb",
+          "0x9a0b08": "0x33334ce4",
+          "0x9a0b18": "0x3333ebeb"
+        },
+        "drampll_coeff_read_ahead": {
+          "value": "0x00011401",
+          "line": 1990195
+        },
+        "builder": null
+      },
+      {
+        "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+        "lines": "1995689-1995870",
+        "kick_line": 1996130,
+        "mark": "cycle 2 load end",
+        "trace_words": 362,
+        "headless_words": 345,
+        "headless_bytes": 1380,
+        "fnv1a_32": "0xdcd98d6d",
+        "sha256": "5e1a8f49158a71cf78feab07adfd99ce7ee7d3f010fe89c56aac81ab5d1c937d",
+        "0x132024_read_ahead": "0x00053301",
+        "writes_0x132024": "0x00023b01",
+        "pads_read_ahead": {
+          "lines": "1995635-1995638",
+          "0x9a0b04": "0x3333b5d4",
+          "0x9a0b14": "0x3333eaea",
+          "0x9a0b08": "0x3333b9cd",
+          "0x9a0b18": "0x3333eaea"
+        },
+        "builder": "seq3_p0_to_p5",
+        "builder_words": 345,
+        "builder_fnv1a_32": "0xf374f512",
+        "words_that_differ": 2,
+        "difference": "0x9a0b04: trace 0x5555b5d4, builder 0x55550000; 0x9a0b14: trace 0x5555eaea, builder 0x55550000"
+      },
+      {
+        "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",
+        "lines": "2007619-2007746",
+        "kick_line": 2008006,
+        "mark": "cycle 2 load end",
+        "trace_words": 253,
+        "headless_words": 236,
+        "headless_bytes": 944,
+        "fnv1a_32": "0x0a62b413",
+        "sha256": "829cc366691906e316e08ac8efe42157f295a42670f2affe8f8017c133f562a4",
+        "0x132024_read_ahead": "0x00023b01",
+        "writes_0x132024": "0x00043b01",
+        "pads_read_ahead": {
+          "lines": "2007579-2007582",
+          "0x9a0b04": "0x5555b5d4",
+          "0x9a0b14": "0x5555eaea",
+          "0x9a0b08": "0x5555b9cd",
+          "0x9a0b18": "0x5555eaea"
+        },
+        "builder": "seq4_p5_to_p8",
+        "builder_words": 234,
+        "difference": "the trace has one pair the builder does not emit: (0x9a0b14, 0x5555eaea), the value just read from 0x9a0b14"
+      }
+    ],
+    "not_modelled_by_the_builders": "The nine scripts with builder null: 268-word scripts between 0x132024=0x00053201 and 0x00053301, and 360/362-word scripts to or from 0x00053301 (the 5005 MHz state nvidia-smi reports as P2). The SEQ3 at 1995689-1995870 was entered from 0x00053301 and still equals build_seq3_p0_to_p5 apart from the two pad words."
+  },
+  "silicon_run_of_the_builders_on_this_board": {
+    "branch": "gp102-1080ti @ c05126d7 plus the scope-guard change accepting active_subp0=0x2f",
+    "options": "driver_version=580.178.04 gp10x_fan_pmu=1 gp10x_mclk_p0=3 gp10x_boost3=1",
+    "dmesg": "bringup note 4c4701d3 0000102f, 4c4701ea 00000000, no 4c4701df, no Xid",
+    "result": "mem_clock_mhz 5508; llama-bench qwen2.5-7b Q4_K_M tg128 59.36 +/- 0.13 t/s (original driver 55.50 +/- 2.43); 64-token output identical to the original driver; 25 min soak, 57 bench runs and 57 CUDA checks, 0 failures, peak 77 C",
+    "builds": "The 25 min soak (57 bench runs, 57 CUDA checks) ran on a wider guard that accepted any single fused-off FBP. The build that accepts only 0x3e and 0x2f (cfba5f57) got a shorter retest: one CUDA check, the output comparison and one bench run. For 0x2f both builds emit the same scripts.",
+    "not_run": "The port of this change onto the FbpTopology guard has host-test evidence only; it was not run on the card.",
+    "pad_note": "During these runs the builders wrote 0x33330000 / 0x55550000 to 0x9a0b04 and 0x9a0b14, not the live low halves the original driver keeps on this board (pad_registers). Training passed and no fault was logged, but the two registers were not read back afterwards."
+  }
+}
