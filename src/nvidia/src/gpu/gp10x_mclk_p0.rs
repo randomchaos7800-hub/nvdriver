@@ -1033,6 +1033,21 @@ pub const PCI_ID_GTX_1080_TI: u32 = 0x1b06_10de;
 /// (`reports/original-mmiotrace-gp102-mclk-p0-summary.json`).
 pub const TRACED_ACTIVE_SUBP0: u8 = 0x3e;
 
+/// `active_subp0` of a second traced board (MSI `1462:3602`, `0x21c00 = 0x10`, `0x21c14` and
+/// `0x21d38` both 0): subpartition 0 fused off on FBP4 only. The original driver's scripts on
+/// that board skip `0x910910` and poll `0x910974` with mask `0x0c`, as the builders do for
+/// `0x2f`.
+///
+/// "Traced" is not "identical": on that board the original driver writes live low halves to
+/// `0x9a0b04` and `0x9a0b14` where the builders write `0x33330000` or `0x55550000`, and its
+/// `SEQ1` and `SEQ4` carry one `0x9a0b14` pair the builders do not emit. Neither depends on
+/// which FBP is fused. The differences are listed per script in the summary.
+///
+/// Evidence class: original-driver mmiotrace observation (NVIDIA 580.178.04 on GP102
+/// `10de:1b06` subsystem `1462:3602`, load-driven P8 -> P0 -> P5 -> P8, two cycles;
+/// `reports/original-mmiotrace-gp102-mclk-p0-msi-fbp4-summary.json`).
+pub const TRACED_ACTIVE_SUBP0_FBP4: u8 = 0x2f;
+
 /// Raw register values the scope guard decides on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScopeProbe {
@@ -1134,14 +1149,18 @@ impl FbpTopology {
         })
     }
 
-    /// Accept rule of the GTX 1080 Ti (`10de:1b06`): all six FBPs and FBPAs present and the
-    /// traced subpartition layout (`TRACED_ACTIVE_SUBP0`). The `SEQ1..SEQ4` scripts were
-    /// observed on this layout alone. With [`Self::decode`] this is exactly "`0x21c14` and
-    /// `0x21d38` read 0 and `!0x21c00 & 0x3f == 0x3e`".
+    /// Accept rule of the GTX 1080 Ti (`10de:1b06`): all six FBPs and FBPAs present and one
+    /// of the two traced subpartition layouts (`TRACED_ACTIVE_SUBP0`,
+    /// `TRACED_ACTIVE_SUBP0_FBP4`). The `SEQ1..SEQ4` scripts were observed on these layouts
+    /// alone. With [`Self::decode`] this is exactly "`0x21c14` and `0x21d38` read 0 and
+    /// `!0x21c00 & 0x3f` is `0x3e` or `0x2f`".
     pub const fn is_gtx1080ti_traced(&self) -> bool {
         self.active_fbp_mask == FBP_MASK
             && self.active_fbpa_mask == FBP_MASK
-            && self.active_subp0 == TRACED_ACTIVE_SUBP0
+            && matches!(
+                self.active_subp0,
+                TRACED_ACTIVE_SUBP0 | TRACED_ACTIVE_SUBP0_FBP4
+            )
     }
 }
 
@@ -1172,7 +1191,8 @@ pub enum ScopeRefusal {
 
 /// Scope guard of the MCLK switch: the decoded [`FbpTopology`] only for a GP102 with RAM
 /// strap 0 and six FBPs whose device ID has an accept rule that admits that layout. The one
-/// rule here is the GTX 1080 Ti's ([`FbpTopology::is_gtx1080ti_traced`]).
+/// rule here is the GTX 1080 Ti's ([`FbpTopology::is_gtx1080ti_traced`]), which names two
+/// subpartition layouts.
 ///
 /// The device ID is what excludes the other GP102 boards, among them the GDDR5 ones
 /// (Tesla P40 `10de:1b38`): the open sources give no memory-type register to test.
@@ -1185,11 +1205,11 @@ pub enum ScopeRefusal {
 /// is not cached. A readable layout outside every accept rule is refused: the scripts for
 /// another set of fused-off FBPs, FBPAs or subpartitions were never observed.
 ///
-/// `0x21c00` alone cannot tell the traced layout from a board with all of FBP0 fused off,
-/// since both read `1` there; the FBPA (`0x21c14`) and FBP (`0x21d38`) words can.
+/// `0x21c00` alone cannot tell the first traced layout from a board with all of FBP0 fused
+/// off, since both read `1` there; the FBPA (`0x21c14`) and FBP (`0x21d38`) words can.
 /// Observed reads (stock driver, read-only BAR0, posted on PR #476 and issue #1186):
-/// GTX 1080 Ti `0`/`0`; P102-100 (`10de:1b07`, 320-bit) `1`/`1`, FBP0 fused off;
-/// Tesla P40 `0`/`0`, refused by its device ID.
+/// GTX 1080 Ti `0`/`0` (both traced boards); P102-100 (`10de:1b07`, 320-bit) `1`/`1`, FBP0
+/// fused off; Tesla P40 `0`/`0`, refused by its device ID.
 pub fn gp102_scope(probe: &ScopeProbe) -> Result<FbpTopology, ScopeRefusal> {
     if probe.read_failed() {
         return Err(ScopeRefusal::ReadFailed);
@@ -1888,6 +1908,46 @@ mod tests {
             .any(|w| w == [0x0013_2024, 0x0004_3b01]));
     }
 
+    /// A builder property, not evidence for more layouts: only FBP0 (`0x3e`) and FBP4 (`0x2f`)
+    /// were traced. The other four single-FBP layouts are untraced and refused by the guard.
+    #[test]
+    fn seq_scripts_keep_size_for_any_single_fused_fbp() {
+        let mut buf = [0u32; SEQ_MAX_WORDS];
+        for off in 0..FBP_COUNT {
+            let active_subp0 = FBP_MASK & !(1u8 << off);
+            let fused_910 = 0x0090_0910 + (off as u32) * FBP_STRIDE;
+
+            let n1 = build_seq1_init_p8(active_subp0, &mut buf).unwrap();
+            validate_seq_stream(&buf[..n1]);
+            assert_eq!(n1, 209 - 17);
+            assert!(!buf[..n1].contains(&fused_910));
+
+            let n2 = build_seq2_p8_to_p0(
+                active_subp0,
+                PAD_CAL_CFG_STOCK,
+                0x5555_d4eb,
+                0x5555_e4e4,
+                DRAMPLL_COEFF_P0,
+                MRS14_STOCK,
+                &mut buf,
+            )
+            .unwrap();
+            validate_seq_stream(&buf[..n2]);
+            assert_eq!(n2, 362 - 17);
+            assert!(!buf[..n2].contains(&fused_910));
+
+            let n3 = build_seq3_p0_to_p5(active_subp0, 0x3333_d4ea, 0x3333_e3e3, &mut buf).unwrap();
+            validate_seq_stream(&buf[..n3]);
+            assert_eq!(n3, 362 - 17);
+            assert!(!buf[..n3].contains(&fused_910));
+
+            let n4 = build_seq4_p5_to_p8(active_subp0, &mut buf).unwrap();
+            validate_seq_stream(&buf[..n4]);
+            assert_eq!(n4, 251 - 17);
+            assert!(!buf[..n4].contains(&fused_910));
+        }
+    }
+
     fn fnv1a_words(words: &[u32]) -> u32 {
         let mut h: u32 = 0x811c_9dc5;
         for &w in words {
@@ -1924,6 +1984,59 @@ mod tests {
 
         let n4 = build_seq4_p5_to_p8(active_subp0, &mut buf).unwrap();
         assert_eq!(fnv1a_words(&buf[..n4]), 0x5b59_dd08);
+    }
+
+    /// Sets the value of the one `(reg, from)` pair in `words` to `to`.
+    fn patch_pair(words: &mut [u32], reg: u32, from: u32, to: u32) {
+        let mut hits = 0;
+        for i in 0..words.len() - 1 {
+            if words[i] == reg && words[i + 1] == from {
+                words[i + 1] = to;
+                hits += 1;
+            }
+        }
+        assert_eq!(hits, 1, "{reg:#x}");
+    }
+
+    /// The `0x2f` scripts against the MSI `1462:3602` trace
+    /// (`reports/original-mmiotrace-gp102-mclk-p0-msi-fbp4-summary.json`).
+    ///
+    /// No script of that trace equals the builder output: the original driver keeps the low
+    /// half it read from `0x9a0b04` and `0x9a0b14`, and the builders write zero there. With
+    /// those two words set to the trace's values the streams are identical, which is what the
+    /// second hash of each pair checks.
+    #[test]
+    fn fbp4_seq2_and_seq3_match_the_msi_trace_except_two_pad_words() {
+        let mut buf = [0u32; SEQ_MAX_WORDS];
+        let active_subp0 = TRACED_ACTIVE_SUBP0_FBP4;
+
+        // SEQ2, trace lines 1796416-1796599. Pads read at 1796362-1796365, `0x132004` read
+        // `0x00011201` at 1796326, so the script also programs the P0 coefficient.
+        let n2 = build_seq2_p8_to_p0(
+            active_subp0,
+            PAD_CAL_CFG_STOCK,
+            0x5555_b9cc,
+            0x5555_eeee,
+            0x0001_1201,
+            MRS14_STOCK,
+            &mut buf,
+        )
+        .unwrap();
+        validate_seq_stream(&buf[..n2]);
+        assert_eq!(n2, 364 - 17);
+        assert_eq!(fnv1a_words(&buf[..n2]), 0xdeba_f087);
+        patch_pair(&mut buf[..n2], 0x009a_0b04, 0x3333_0000, 0x3333_b5d3);
+        patch_pair(&mut buf[..n2], 0x009a_0b14, 0x3333_0000, 0x3333_eeee);
+        assert_eq!(fnv1a_words(&buf[..n2]), 0x47bf_2b93);
+
+        // SEQ3, trace lines 1099313-1099494. Pads read at 1099259-1099262.
+        let n3 = build_seq3_p0_to_p5(active_subp0, 0x3333_cae2, 0x3333_f2f2, &mut buf).unwrap();
+        validate_seq_stream(&buf[..n3]);
+        assert_eq!(n3, 362 - 17);
+        assert_eq!(fnv1a_words(&buf[..n3]), 0xfe2e_1630);
+        patch_pair(&mut buf[..n3], 0x009a_0b04, 0x5555_0000, 0x5555_c5e8);
+        patch_pair(&mut buf[..n3], 0x009a_0b14, 0x5555_0000, 0x5555_f2f2);
+        assert_eq!(fnv1a_words(&buf[..n3]), 0x2c34_3e17);
     }
 
     #[test]
@@ -2456,14 +2569,26 @@ mod tests {
             };
             assert_eq!(gp102_strap0_scope(&probe), None, "{fuse:#x}");
         }
-        // Untraced layouts: all twelve subpartitions, or a different FBP fused off.
-        for fuse in [0x0000_0000, 0x0000_0020, 0x0000_0002, 0x0000_0003] {
+        // Untraced layouts: all twelve subpartitions, another FBP fused off, or several.
+        for fuse in [
+            0x0000_0000,
+            0x0000_0020,
+            0x0000_0002,
+            0x0000_0003,
+            0x0000_0011,
+        ] {
             let probe = ScopeProbe {
                 fuse_subp0: fuse,
                 ..IN_SCOPE
             };
             assert_eq!(gp102_strap0_scope(&probe), None, "{fuse:#x}");
         }
+        // The second traced layout: FBP4 fused off (MSI `1462:3602` reads fuse 0x10).
+        let probe = ScopeProbe {
+            fuse_subp0: 0x0000_0010,
+            ..IN_SCOPE
+        };
+        assert_eq!(gp102_strap0_scope(&probe), Some(TRACED_ACTIVE_SUBP0_FBP4));
         // Bits above the six FBPs are not interpreted.
         let probe = ScopeProbe {
             fuse_subp0: 0x0000_0041,
@@ -2559,6 +2684,65 @@ mod tests {
         assert!(topology.is_gtx1080ti_traced());
         assert_eq!(gp102_strap0_scope(&IN_SCOPE), Some(TRACED_ACTIVE_SUBP0));
         assert_eq!(mclk_probe_scope(&IN_SCOPE), Ok(Some(TRACED_ACTIVE_SUBP0)));
+    }
+
+    /// MSI `1462:3602`: `0x21c00 = 0x10`, `0x21c14 = 0`, `0x21d38 = 0` (stock-driver reads).
+    const IN_SCOPE_FBP4: ScopeProbe = ScopeProbe {
+        fuse_subp0: 0x0000_0010,
+        ..IN_SCOPE
+    };
+
+    #[test]
+    fn scope_guard_accepts_the_fbp4_layout_from_the_fuse_words() {
+        let topology = gp102_scope(&IN_SCOPE_FBP4).unwrap();
+        assert_eq!(topology.active_fbp_mask, FBP_MASK);
+        assert_eq!(topology.active_fbpa_mask, FBP_MASK);
+        assert_eq!(topology.active_subp0, TRACED_ACTIVE_SUBP0_FBP4);
+        assert!(topology.is_gtx1080ti_traced());
+        assert_eq!(
+            gp102_strap0_scope(&IN_SCOPE_FBP4),
+            Some(TRACED_ACTIVE_SUBP0_FBP4)
+        );
+        assert_eq!(
+            mclk_probe_scope(&IN_SCOPE_FBP4),
+            Ok(Some(TRACED_ACTIVE_SUBP0_FBP4))
+        );
+        // FBP4 or FBPA4 itself fused off is another board, not this layout.
+        for (fuse_fbpa, fuse_fbp) in [(0x10, 0), (0, 0x10), (0x10, 0x10)] {
+            let probe = ScopeProbe {
+                fuse_fbpa,
+                fuse_fbp,
+                ..IN_SCOPE_FBP4
+            };
+            assert_eq!(gp102_scope(&probe), Err(ScopeRefusal::Layout), "{probe:x?}");
+        }
+        // The layout does not admit another device ID.
+        let p102 = ScopeProbe {
+            pci_id: 0x1b07_10de,
+            ..IN_SCOPE_FBP4
+        };
+        assert_eq!(gp102_scope(&p102), Err(ScopeRefusal::Device));
+    }
+
+    #[test]
+    fn scope_guard_accepts_exactly_the_two_traced_layouts() {
+        for fuse in 0..=0xffu32 {
+            let probe = ScopeProbe {
+                fuse_subp0: fuse,
+                ..IN_SCOPE
+            };
+            let expected = match fuse & u32::from(FBP_MASK) {
+                0x01 => Some(TRACED_ACTIVE_SUBP0),
+                0x10 => Some(TRACED_ACTIVE_SUBP0_FBP4),
+                _ => None,
+            };
+            assert_eq!(gp102_strap0_scope(&probe), expected, "{fuse:#x}");
+            assert_eq!(
+                gp102_scope(&probe).map(|t| t.active_subp0),
+                expected.ok_or(ScopeRefusal::Layout),
+                "{fuse:#x}"
+            );
+        }
     }
 
     #[test]
@@ -2671,8 +2855,9 @@ mod tests {
         );
     }
 
-    /// The guard of 408533716, before the decode was shared: kept here only as the reference
-    /// the shared decode plus the GTX 1080 Ti rule must match on every input.
+    /// The guard of 408533716, before the decode was shared, with the second traced layout
+    /// (`TRACED_ACTIVE_SUBP0_FBP4`) added to its one comparison: kept here only as the
+    /// reference the shared decode plus the GTX 1080 Ti rule must match on every input.
     fn guard_before_topology(probe: &ScopeProbe) -> Option<u8> {
         if probe.read_failed() {
             return None;
@@ -2689,7 +2874,7 @@ mod tests {
             return None;
         }
         let active_subp0 = !(probe.fuse_subp0 as u8) & FBP_MASK;
-        if active_subp0 != TRACED_ACTIVE_SUBP0 {
+        if active_subp0 != TRACED_ACTIVE_SUBP0 && active_subp0 != TRACED_ACTIVE_SUBP0_FBP4 {
             return None;
         }
         Some(active_subp0)
@@ -2701,6 +2886,7 @@ mod tests {
             0u32,
             1,
             2,
+            0x10,
             0x1f,
             0x20,
             0x21,
@@ -2746,8 +2932,9 @@ mod tests {
             }
         }
         // 1b06, GP102, strap 0 or 0xffff_ffc3, six FBPs, 0x21c14 = 0x21d38 = 0, and the
-        // 0x21c00 words whose bits 5:0 read 1 (1, 0x41, 0x101, 0xffff_ffff is a read error).
-        assert_eq!(accepted, 2 * 3);
+        // 0x21c00 words whose bits 5:0 read 1 (1, 0x41, 0x101, 0xffff_ffff is a read error) or
+        // 0x10 (0x10).
+        assert_eq!(accepted, 2 * 4);
     }
 
     #[test]
