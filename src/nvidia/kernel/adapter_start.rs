@@ -2734,12 +2734,8 @@ fn try_gp107_signed_runtime(
         return Ok(false);
     }
     let device = lease.device()?;
-    // A Pascal Devinit-on-PMU cold POST board that firmware did not POST is posted
-    // before its framebuffer geometry is read here: a GP102 inside this gate, then
-    // on the signed path (the path verified on posted GP102 boards; a cold GP102
-    // left to the legacy path is zero-filled through PRAMIN for minutes, Runs
-    // 015/016), a GP104 by the legacy path, which runs after this one. Reading a
-    // cold board's geometry would fail the open before that could happen.
+    // POST admitted cold boards before reading framebuffer geometry. Returning
+    // Ok(false) defers POST to the legacy path and skips signed runtime setup.
     let signed_post_fw = {
         let mut guard = unsafe { lease.lock_register_io()? };
         // SAFETY: nv_rs_pascal_cold_post_unverified (gpu_owner.c) is a read-only 0400 module param.
@@ -2762,7 +2758,6 @@ fn try_gp107_signed_runtime(
     let (fb_bytes, debug) = {
         let mut guard = unsafe { lease.lock_register_io()? };
         if let Some(firmware) = signed_post_fw.as_ref() {
-            // The GP102 cold POST ran; continue on the signed path below.
             // SAFETY: nv_rs_pascal_cold_post_unverified (gpu_owner.c) is a read-only 0400 module param.
             let allow_unverified = unsafe { nv_rs_pascal_cold_post_unverified() };
             crate::devinit_bringup::gp104_runtime_vram(&mut guard, profile.id, device, allow_unverified, firmware)?;

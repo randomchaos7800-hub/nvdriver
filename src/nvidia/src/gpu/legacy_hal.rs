@@ -237,21 +237,28 @@ pub mod chip {
         }
 
         /// Cold POST boards that run the Devinit-on-PMU cold POST inside the
-        /// signed-runtime gate and then continue on the signed path: the GTX 1080 Ti
-        /// on GP102 and the GTX 1080 (`0x1b80`) on GP104. Run 015/016 (real-silicon
+        /// signed-runtime gate include the GTX 1080 Ti on GP102 and the GTX 1080
+        /// and Tesla P4 on GP104. Run 015/016 (real-silicon
         /// guest) showed a cold GP102 deferred to the legacy open path is zero-filled
         /// through PRAMIN for minutes, while the signed runtime path is the one
         /// verified on posted GP102 boards (Runs 008-014). A VFIO run on a cold GTX
         /// 1080 (denisps, #545) timed out when the POST was deferred to the legacy
         /// path and completed, with every computation digest matching the stock
-        /// 580.178.04 driver, only with the signed-gate POST. The other GP104 cold
-        /// POST boards (Tesla P4, GTX 1070) keep deferring to the legacy path, which
-        /// runs after the signed gate.
+        /// 580.178.04 driver, only with the signed-gate POST. On a cold Tesla P4
+        /// (`0x1bb3`), deferring POST also skips signed graphics setup and runtime
+        /// interrupts; in matched physical P4 VFIO runs
+        /// (`randomchaos7800-hub/nvdriver#9`), `native-hello` and the CUDA parity
+        /// and LLM suites matched stock `580.178.04` computation digests only with
+        /// the signed-gate POST, and `[E]` Unicorn emulation of `_nv006035rm` on
+        /// `580.178.04` `nv-kernel.o_binary` installs all 62 GP104 (`0x1f`) and
+        /// GP102 (`0x1e`) PMU HAL slots identically.
+        /// The GTX 1070 keeps its existing legacy path.
         /// See reports/qwen/gp102-post.md.
         pub const fn posts_in_signed_runtime_gate(self, pci_device: u16) -> bool {
             self.takes_pascal_devinit_cold_post(pci_device)
                 && (matches!(self, Self::Gp102)
-                    || (matches!(self, Self::Gp104) && pci_device == GTX_1080_PCI_DEVICE))
+                    || (matches!(self, Self::Gp104)
+                        && matches!(pci_device, GTX_1080_PCI_DEVICE | TESLA_P4_PCI_DEVICE)))
         }
     }
 
@@ -3363,13 +3370,10 @@ mod tests {
     }
 
     #[test]
-    fn only_gp102_and_gtx_1080_cold_post_run_inside_the_signed_runtime_gate() {
-        // GTX 1080 Ti posts inside the signed-runtime gate and continues on the
-        // signed path (Runs 015/016), and so does the GTX 1080 (VFIO field report on
-        // #545); the Tesla P4 and GTX 1070 keep deferring to the legacy path.
+    fn signed_runtime_cold_post_admits_only_the_verified_boards() {
         assert!(chip::ChipId::Gp102.posts_in_signed_runtime_gate(chip::GTX_1080_TI_PCI_DEVICE));
         assert!(chip::ChipId::Gp104.posts_in_signed_runtime_gate(chip::GTX_1080_PCI_DEVICE));
-        assert!(!chip::ChipId::Gp104.posts_in_signed_runtime_gate(chip::TESLA_P4_PCI_DEVICE));
+        assert!(chip::ChipId::Gp104.posts_in_signed_runtime_gate(chip::TESLA_P4_PCI_DEVICE));
         assert!(!chip::ChipId::Gp104.posts_in_signed_runtime_gate(chip::GTX_1070_PCI_DEVICE));
         // Devices outside the cold POST list never run inside the gate.
         assert!(!chip::ChipId::Gp102.posts_in_signed_runtime_gate(0x1b38));
