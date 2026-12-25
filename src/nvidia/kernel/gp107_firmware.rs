@@ -1117,13 +1117,27 @@ fn start_falcon(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i32> {
 }
 
 #[inline(never)]
-fn verify_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
+fn verify_graphics_falcons(
+    guard: &mut LockedGpuRegisters,
+) -> Result<(usize, gp107_sec2::Sec2Queues), i32> {
     let pci = guard.pci_token();
     let note = |step, value| unsafe { nv_rs_bringup_note(pci, step, value) };
     guard.write(SEC2 + 0x014, u32::MAX)?;
     start_falcon(guard, SEC2)?;
     let seq = gp107_sec2::bootstrap_graphics(guard, 250, || unsafe { nv_rs_os_schedule_tick() });
-    if let Err(error) = seq {
+    let queues = match seq {
+        Ok(queues) => queues,
+        Err(error) => return Err(sec2_bootstrap_error(guard, error)),
+    };
+    note(0x4c47_0045, 2);
+    Ok((start_graphics_falcons(guard)?, queues))
+}
+
+/// Notes a failed SEC2 bootstrap (stage, reason, SEC2 state) and maps it to an errno.
+fn sec2_bootstrap_error(guard: &mut LockedGpuRegisters, error: gp107_sec2::Error) -> i32 {
+    let pci = guard.pci_token();
+    let note = |step, value| unsafe { nv_rs_bringup_note(pci, step, value) };
+    {
         let (stage, reason) = match error {
             gp107_sec2::Error::Io(status) => (1, status.0),
             gp107_sec2::Error::Malformed => (2, 0),
@@ -1135,14 +1149,11 @@ fn verify_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<usize, i32>
         };
         note(0x4c47_0040, stage);
         note(0x4c47_0041, reason);
-        note(0x4c47_0042, guard.read(SEC2 + 0x100)?);
-        note(0x4c47_0043, guard.read(SEC2 + 0xa30)?);
-        note(0x4c47_0044, guard.read(SEC2 + 0xa34)?);
-        return Err(if stage == 3 { -110 } else { -5 });
+        for (step, offset) in [(0x4c47_0042, 0x100), (0x4c47_0043, 0xa30), (0x4c47_0044, 0xa34)] {
+            note(step, guard.read(SEC2 + offset).unwrap_or(u32::MAX));
+        }
+        if stage == 3 { -110 } else { -5 }
     }
-    note(0x4c47_0045, 2);
-
-    start_graphics_falcons(guard)
 }
 
 #[inline(never)]
@@ -2208,6 +2219,38 @@ pub(crate) fn prepare_runtime_pmu(
     Ok((firmware, board))
 }
 
+/// The PRAMIN selector a runtime without clock control or a PMU session (the SEC2 route) must
+/// restore at its end, when `GrReset` could not close its window; read by `run_runtime_inner`
+/// into the cycle's `restore_selector`, as the other two keep theirs.
+pub(crate) type ApertureHandback = core::cell::Cell<Option<u32>>;
+
+/// The PMU session of a runtime without clock control (the bootstrap-only session), kept attached
+/// until unload so `GrReset` can bootstrap FECS/GPCCS through it again after a GR reset.
+pub(crate) struct PmuBootstrap<'runtime> {
+    session: &'runtime mut pmu::Session,
+    /// The PRAMIN selector to restore when `GrReset` could not close its window (as in
+    /// `RuntimeClockControl`); handed to the cycle's `restore_selector` at the end of the runtime.
+    aperture_to_restore: Option<u32>,
+}
+
+impl PmuBootstrap<'_> {
+    /// A selector waits for restoration: the runtime must retire (teardown restores it).
+    pub(crate) fn requires_retirement(&self) -> bool {
+        self.aperture_to_restore.is_some()
+    }
+}
+
+/// `GrReset::run` failed after the GR PMC cycle: FECS/GPCCS are not running again and GR is
+/// unusable until unload, so RC keeps the graphics runlist's scheduling disabled
+/// (`ENOTRECOVERABLE`). Failures before the cycle return their own errno: GR was not touched.
+pub(crate) const GR_RESET_BROKEN: i32 = -131;
+
+/// Where `gr_reset_steps` failed: before the GR PMC cycle (GR untouched) or after it.
+enum GrResetFailure {
+    Before(i32),
+    After(i32),
+}
+
 pub(crate) struct RuntimeClockControl<'lease, 'runtime> {
     lease: &'lease GpuLease,
     session: &'runtime mut pmu::Session,
@@ -2277,6 +2320,193 @@ impl RuntimeClockControl<'_, '_> {
     }
 }
 
+/// GR engine reset for RC recovery on the parked GP107 runtime (stock `grHaltAndReset`,
+/// `_nv033167rm`: engine reset, GR StateLoad `_nv033298rm`, ACR bootstrap of FECS and GPCCS
+/// `_nv033633rm`; the GV100 counterpart is `pmu_bringup::runtime_gr_reset_and_reload`). GP107
+/// replays its own bring-up steps of `start_graphics`: only the GR PMC bit is cycled (FIFO
+/// keeps the live channels), `NonContextInit::initialize` reloads the non-context state, ACR
+/// re-bootstraps FECS/GPCCS from the WPR it still holds (through SEC2 on the Linux ACR path,
+/// through the PMU session on the clock path), and context switching is reset. The golden
+/// image and the global buffers in VRAM are kept, as stock keeps its golden context.
+pub(crate) struct GrReset<'a> {
+    lease: &'a GpuLease,
+    graphics: &'a NonContextInit,
+    resources: Gp107RuntimeResources,
+    /// SEC2's retained rings are not used again after a bootstrap through them failed: a reply
+    /// that arrives after its timeout stays at the message tail and would be taken for (or
+    /// rejected as) the answer to a later request.
+    sec2_poisoned: core::cell::Cell<bool>,
+    /// Where the selector goes when neither clock control nor a PMU session can keep it.
+    handback: Option<&'a ApertureHandback>,
+}
+
+impl<'a> GrReset<'a> {
+    pub(crate) fn new(
+        lease: &'a GpuLease,
+        graphics: &'a NonContextInit,
+        resources: Gp107RuntimeResources,
+        handback: Option<&'a ApertureHandback>,
+    ) -> Self {
+        Self {
+            lease,
+            graphics,
+            resources,
+            sec2_poisoned: core::cell::Cell::new(false),
+            handback,
+        }
+    }
+
+    /// A selector this reset could not restore waits in the handback: the runtime must retire.
+    pub(crate) fn requires_retirement(&self) -> bool {
+        self.handback.is_some_and(|handback| handback.get().is_some())
+    }
+
+    /// Runs on the runtime thread while the RC requester holds the node lock and waits, so it
+    /// borrows the PRAMIN window (`Aperture` saves and restores it) and never takes the node
+    /// lock. 0, a negative errno, or -95 when neither SEC2's rings nor a PMU session (with clock
+    /// control, or the attached bootstrap-only one) can bootstrap the falcons.
+    pub(crate) fn run(
+        &self,
+        clock: Option<&mut RuntimeClockControl<'_, '_>>,
+        pmu: Option<&mut PmuBootstrap<'_>>,
+    ) -> i32 {
+        unsafe extern "C" {
+            fn nv_rs_runtime_clock_mmio_allowed(pci: *mut c_void) -> bool;
+        }
+        let pci = self.lease.pci_token();
+        let refuse = |step: u32, error: i32| {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01d3, (step << 16) | (error as u32 & 0xffff)) };
+            error
+        };
+        let sec2 = self.resources.sec2_queues.filter(|_| !self.sec2_poisoned.get());
+        let mut clock = clock;
+        let mut pmu = pmu;
+        if sec2.is_none() && clock.is_none() && pmu.is_none() {
+            return refuse(1, -95);
+        }
+        if clock.as_ref().is_some_and(|c| c.aperture_to_restore.is_some())
+            || pmu.as_ref().is_some_and(|p| p.aperture_to_restore.is_some())
+            || self.requires_retirement()
+        {
+            return refuse(2, -5);
+        }
+        if !unsafe { nv_rs_runtime_clock_mmio_allowed(pci) } {
+            return refuse(3, -5);
+        }
+        let mut guard = match unsafe { self.lease.lock_register_io() } {
+            Ok(guard) => guard,
+            Err(error) => return refuse(4, error),
+        };
+        let mut aperture = match Aperture::open(&mut guard) {
+            Ok(aperture) => aperture,
+            Err(error) => return refuse(5, error),
+        };
+        let poisoned = &self.sec2_poisoned;
+        let mut bootstrap = |aperture: &mut Aperture<'_>| -> Result<(), i32> {
+            if let Some(queues) = sec2.as_ref() {
+                gp107_sec2::rebootstrap_graphics(aperture.guard, queues, 250, || unsafe {
+                    nv_rs_os_schedule_tick()
+                })
+                .map_err(|error| {
+                    poisoned.set(true);
+                    sec2_bootstrap_error(aperture.guard, error)
+                })
+            } else if let Some(clock) = clock.as_deref_mut() {
+                clock.session.start_graphics(aperture)
+            } else if let Some(pmu) = pmu.as_deref_mut() {
+                pmu.session.start_graphics(aperture)
+            } else {
+                Err(-95)
+            }
+        };
+        let result = gr_reset_steps(&mut aperture, &mut bootstrap, self.graphics, &self.resources);
+        let (noted, touched) = match result {
+            Ok(()) => (0, true),
+            Err(GrResetFailure::Before(error)) => (error, false),
+            Err(GrResetFailure::After(error)) => (error, true),
+        };
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_01d0, noted as u32) };
+        let original = aperture.original;
+        if let Err(error) = aperture.close() {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01bc, error as u32) };
+            if let Some(clock) = clock {
+                clock.aperture_to_restore = Some(original);
+            } else if let Some(pmu) = pmu {
+                pmu.aperture_to_restore = Some(original);
+            } else if let Some(handback) = self.handback {
+                handback.set(Some(original));
+            }
+            // Once GR was cycled, a reset that cannot finish cleanly leaves it unusable.
+            return if touched { GR_RESET_BROKEN } else { error };
+        }
+        match result {
+            Ok(()) => 0,
+            Err(GrResetFailure::Before(error)) => error,
+            Err(GrResetFailure::After(_)) => GR_RESET_BROKEN,
+        }
+    }
+}
+
+/// The steps of `GrReset::run` under the register lock and PRAMIN window.
+#[inline(never)]
+fn gr_reset_steps(
+    aperture: &mut Aperture<'_>,
+    bootstrap: &mut dyn FnMut(&mut Aperture<'_>) -> Result<(), i32>,
+    graphics: &NonContextInit,
+    resources: &Gp107RuntimeResources,
+) -> Result<(), GrResetFailure> {
+    let graphics_mask = engine_pmc_mask(aperture.guard, 0).map_err(GrResetFailure::Before)?;
+    gr_reset_cycle(aperture, bootstrap, graphics, resources, graphics_mask)
+        .map_err(GrResetFailure::After)
+}
+
+/// `gr_reset_steps` from the GR PMC cycle on: every failure here leaves GR cycled.
+fn gr_reset_cycle(
+    aperture: &mut Aperture<'_>,
+    bootstrap: &mut dyn FnMut(&mut Aperture<'_>) -> Result<(), i32>,
+    graphics: &NonContextInit,
+    resources: &Gp107RuntimeResources,
+    graphics_mask: u32,
+) -> Result<(), i32> {
+    let pci = aperture.guard.pci_token();
+    masked_write(aperture.guard, PMC_ENABLE, graphics_mask, 0)?;
+    let _ = aperture.guard.read(PMC_ENABLE)?;
+    unsafe { nv_rs_os_busy_us(2) };
+    masked_write(aperture.guard, PMC_ENABLE, graphics_mask, graphics_mask)?;
+    let enabled = aperture.guard.read(PMC_ENABLE)?;
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_01d1, enabled) };
+    if enabled & graphics_mask != graphics_mask {
+        return Err(-5);
+    }
+    unsafe { nv_rs_os_busy_us(2) };
+    let (floorsweeping, pes_masks, global_bytes) = graphics.initialize(aperture.guard)?;
+    // The contexts and global buffers were laid out for this topology. Compared word by word:
+    // a derived `PartialEq` on the arrays becomes a `memcmp` call the kernel build can't link.
+    let same_tpcs = floorsweeping.gpc_mask == resources.floorsweeping.gpc_mask
+        && (0..8).all(|i| {
+            core::hint::black_box(floorsweeping.tpc_masks[i]) == resources.floorsweeping.tpc_masks[i]
+        });
+    let same_pes = pes_masks.gpcs == resources.pes_masks.gpcs
+        && pes_masks.ppc_nr == resources.pes_masks.ppc_nr
+        && pes_masks.masks.iter().zip(resources.pes_masks.masks.iter()).all(|(a, b)| {
+            a.iter().zip(b.iter()).all(|(x, y)| core::hint::black_box(*x) == *y)
+        });
+    if !same_tpcs || !same_pes || global_bytes as u64 > resources.global_bytes {
+        return Err(-5);
+    }
+    bootstrap(aperture)?;
+    let main_bytes = start_graphics_falcons(aperture.guard)?;
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_01d2, main_bytes as u32) };
+    if main_bytes as u64 != resources.template_bytes {
+        return Err(-5);
+    }
+    aperture.guard.write(0x70000, 1)?;
+    wait_register(aperture.guard, 0x70000, |value| value & 2 == 0)?;
+    reset_context_switch(aperture.guard)?;
+    aperture.guard.write(0x40802c, 1)?;
+    Ok(())
+}
+
 impl PreparedFirmware {
     /// Run with the verified golden context and its globals resident. The
     /// callback owns runtime BAR1 and must return only after unpublishing it.
@@ -2287,7 +2517,11 @@ impl PreparedFirmware {
         shadow: u64,
         fb_bytes: u64,
         graphics: &NonContextInit,
-        run: impl FnOnce(&Gp107RuntimeResources, Option<ImageBuffer>) -> Result<(), Gp107RuntimeError>,
+        run: impl FnOnce(
+            &Gp107RuntimeResources,
+            Option<ImageBuffer>,
+            &ApertureHandback,
+        ) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), i32> {
         self.run_runtime_inner(
             lease,
@@ -2295,7 +2529,7 @@ impl PreparedFirmware {
             fb_bytes,
             graphics,
             None,
-            |resources, golden, _| run(resources, golden),
+            |resources, golden, _, _, handback| run(resources, golden, handback),
         )
         .map_err(|err| match err {
             Gp107ClockRunError::Fallback(error) | Gp107ClockRunError::Fatal(error) => error,
@@ -2314,6 +2548,8 @@ impl PreparedFirmware {
             &Gp107RuntimeResources,
             Option<ImageBuffer>,
             Option<&mut RuntimeClockControl<'_, '_>>,
+            Option<&mut PmuBootstrap<'_>>,
+            &ApertureHandback,
         ) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), Gp107ClockRunError> {
         use Gp107ClockRunError::{Fallback, Fatal};
@@ -2395,21 +2631,40 @@ impl PreparedFirmware {
         }
 
         let mut aperture_to_restore = None;
+        let handback = ApertureHandback::new(None);
         let result = cycle
             .resources()
             .map_err(Gp107RuntimeError::Clean)
             .and_then(|resources| {
                 let golden = cycle.state.golden_image.take();
-                let mut control = cycle.clock.as_mut().and_then(|clock| {
-                    cycle.pmu.as_mut().map(|session| RuntimeClockControl {
-                        lease,
-                        session: session.get(),
-                        clock,
-                        aperture_to_restore: None,
-                    })
-                });
-                let result = run(&resources, golden, control.as_mut());
-                aperture_to_restore = control.and_then(|control| control.aperture_to_restore);
+                // With clock control the session is the clock's; without, the bootstrap-only
+                // session stays attached (it detaches in `restore` at unload) for `GrReset`.
+                let pmu_running = cycle.pmu_running;
+                let (mut control, mut bootstrap) = match (cycle.clock.as_mut(), cycle.pmu.as_mut()) {
+                    (Some(clock), Some(session)) => (
+                        Some(RuntimeClockControl {
+                            lease,
+                            session: session.get(),
+                            clock,
+                            aperture_to_restore: None,
+                        }),
+                        None,
+                    ),
+                    (None, Some(session)) if pmu_running => (
+                        None,
+                        Some(PmuBootstrap {
+                            session: session.get(),
+                            aperture_to_restore: None,
+                        }),
+                    ),
+                    _ => (None, None),
+                };
+                let result =
+                    run(&resources, golden, control.as_mut(), bootstrap.as_mut(), &handback);
+                aperture_to_restore = control
+                    .and_then(|control| control.aperture_to_restore)
+                    .or_else(|| bootstrap.and_then(|bootstrap| bootstrap.aperture_to_restore))
+                    .or_else(|| handback.get());
                 result
             });
         cycle.restore_selector = aperture_to_restore;
@@ -2719,16 +2974,10 @@ impl ActiveAcrCycle {
             return Err(pmu::StartError::Init(-5));
         }
         self.detach_scratch(aperture.guard).map_err(pmu::StartError::Init)?;
-        // A bootstrap-only session must retire cleanly before the encoder
-        // image is staged. A confirmed partial reset only permits recovery.
-        if self.pmu_running && board.is_none() {
-            if !self.stop_session(aperture).map_err(pmu::StartError::Stop)? {
-                return Err(pmu::StartError::Init(-5));
-            }
-            let baseline = self.pmu_baseline.as_ref().ok_or(pmu::StartError::Init(-5))?;
-            pmu::verify_clock_state(aperture.guard, baseline)
-                .map_err(|status| pmu::StartError::Init(pmu::errno(status)))?;
-        }
+        // A bootstrap-only session stays attached through MSENC staging and the runtime, so
+        // `GrReset` can bootstrap FECS/GPCCS through it again (the FBQ filter still admits only
+        // the bootstrap, region and detach requests). `restore` detaches it at unload and then
+        // checks the VID/FLL words against the baseline (4c4701b7).
         if let Some((encoder, address)) = encoder.zip(self.encoder_address) {
             let prepare = engine_pmc_mask(aperture.guard, 0xe).and_then(|mask| {
                 read_pri_status(aperture.guard, PMC_ENABLE).map(|enabled| (mask, enabled))
@@ -2812,10 +3061,12 @@ impl ActiveAcrCycle {
             template_bytes: self.state.context_bytes as u64,
             globals: channel.data + GOLDEN_BUFFER_OFFSET as u64,
             encoder_ready: self.encoder_touched,
+            decoder_ready: self.state.decoder_ready,
             global_bytes: self.state.global_bytes as u64,
             graphics_runlist: channel.runlist,
             floorsweeping: self.state.floorsweeping.ok_or(-5)?,
             pes_masks: self.state.pes_masks.ok_or(-5)?,
+            sec2_queues: self.state.sec2_queues,
         })
     }
 
@@ -2902,6 +3153,8 @@ impl ActiveAcrCycle {
 #[derive(Default)]
 struct AcrState {
     started: bool,
+    decoder_ready: bool,
+    touched_nvdec: bool,
     touched_sec2: bool,
     touched_pmu: bool,
     scratch_detached: bool,
@@ -2913,6 +3166,8 @@ struct AcrState {
     global_bytes: usize,
     floorsweeping: Option<nv_rs_core::rmapi::gpu::GrFloorsweeping>,
     pes_masks: Option<nv_rs_core::gpu::pascal_sm_order::PesMasks>,
+    /// SEC2's rings after it bootstrapped FECS/GPCCS (Linux ACR path), for a GR reset.
+    sec2_queues: Option<gp107_sec2::Sec2Queues>,
 }
 
 /// GPU allocations borrowed from the active firmware transaction. The RM
@@ -2924,10 +3179,13 @@ pub(crate) struct Gp107RuntimeResources {
     pub(crate) template_bytes: u64,
     globals: u64,
     pub(crate) encoder_ready: bool,
+    pub(crate) decoder_ready: bool,
     global_bytes: u64,
     pub(crate) graphics_runlist: u32,
     pub(crate) floorsweeping: nv_rs_core::rmapi::gpu::GrFloorsweeping,
     pub(crate) pes_masks: nv_rs_core::gpu::pascal_sm_order::PesMasks,
+    /// SEC2's command/message rings when SEC2 bootstrapped FECS/GPCCS (and still runs).
+    sec2_queues: Option<gp107_sec2::Sec2Queues>,
 }
 
 impl Gp107RuntimeResources {
@@ -2939,6 +3197,7 @@ impl Gp107RuntimeResources {
             template_bytes: 0,
             globals: 0,
             encoder_ready: false,
+            decoder_ready: false,
             global_bytes: 0,
             graphics_runlist: 0,
             floorsweeping: nv_rs_core::rmapi::gpu::GrFloorsweeping::from_registers(&[0; 9]),
@@ -2947,6 +3206,7 @@ impl Gp107RuntimeResources {
                 ppc_nr: 0,
                 masks: Default::default(),
             },
+            sec2_queues: None,
         }
     }
 
@@ -3057,9 +3317,16 @@ fn start_graphics(
     state.global_bytes = global_bytes;
     let main_bytes = if let Some(pmu) = pmu {
         pmu.start_graphics(aperture)?;
-        start_graphics_falcons(aperture.guard)?
+        let main_bytes = start_graphics_falcons(aperture.guard)?;
+        if let Ok([(wpr, _), _]) = wpr_bounds(aperture.guard) {
+            state.touched_nvdec = true;
+            state.decoder_ready = pmu.start_nvdec(aperture, wpr);
+        }
+        main_bytes
     } else {
-        verify_graphics_falcons(aperture.guard)?
+        let (main_bytes, queues) = verify_graphics_falcons(aperture.guard)?;
+        state.sec2_queues = Some(queues);
+        main_bytes
     };
     state.golden_image = Some(verify_context_transfer(
         aperture, channel, main_bytes, graphics,
@@ -3090,6 +3357,10 @@ fn restore_acr_transaction(
     }
     if let Some(channel) = state.channel.as_ref() {
         channel.restore_mmu(aperture.guard)?;
+    }
+    // NVDEC loads its overlays from the WPR, so stop it before the WPR goes away.
+    if state.touched_nvdec {
+        reset_falcon(aperture.guard, pmu::NVDEC)?;
     }
     // Both microcontrollers can reference the staging pages. SEC2 must
     // finish resetting before those pages can hold the PMU recovery image.

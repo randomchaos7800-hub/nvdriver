@@ -1842,6 +1842,14 @@ pub struct SpaceInfo {
     pub directory: Option<PageDir>,
 }
 
+/// A channel's and its group's runlist assignment (`runlist`, set) before an engine object
+/// changed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RunlistAssignment {
+    channel: (u32, bool),
+    group: (u32, bool),
+}
+
 /// A memory object as the channel classes see it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryInfo {
@@ -3605,6 +3613,29 @@ impl<A: RmAlloc> Table<A> {
 
     /// `kfifoRunlistSetId_GM107`: fixes the runlist of a channel and, for the first
     /// channel or an unassigned group, of its group.
+    /// The runlist assignment of `channel` and its group, as [`Self::set_runlist`] changes it.
+    fn runlist_assignment(&self, client: u32, channel: u32) -> Option<RunlistAssignment> {
+        let current = self.channel(client, channel)?;
+        let group = self.group(client, current.group)?;
+        Some(RunlistAssignment {
+            channel: (current.runlist, current.runlist_set),
+            group: (group.runlist, group.runlist_assigned),
+        })
+    }
+
+    /// Puts back what [`Self::runlist_assignment`] saved.
+    fn restore_runlist_assignment(&mut self, client: u32, channel: u32, saved: RunlistAssignment) {
+        let Some(group_handle) = self.channel(client, channel).map(|c| c.group) else {
+            return;
+        };
+        if let Some(group) = self.group_mut(client, group_handle) {
+            (group.runlist, group.runlist_assigned) = saved.group;
+        }
+        if let Some(current) = self.channel_mut(client, channel) {
+            (current.runlist, current.runlist_set) = saved.channel;
+        }
+    }
+
     fn set_runlist(&mut self, client: u32, channel: u32, runlist: u32) -> NvStatus {
         let Some(current) = self.channel(client, channel) else {
             return status::INVALID_ARGUMENT;
@@ -3702,10 +3733,9 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_CLASS;
         }
         // GM107 and GP104 advertise these classes, but have no supported video constructor.
-        if matches!(
-            request.class,
-            CLASS_NVDEC_GM107 | CLASS_NVENC_GM107 | CLASS_NVDEC_GP104
-        ) || (request.class == CLASS_NVENC_GP104 && !engine.uses_gp107_ramfc(ch_gpu))
+        if matches!(request.class, CLASS_NVDEC_GM107 | CLASS_NVENC_GM107)
+            || (matches!(request.class, CLASS_NVDEC_GP104 | CLASS_NVENC_GP104)
+                && !engine.uses_gp107_ramfc(ch_gpu))
         {
             return status::NOT_SUPPORTED;
         }
@@ -3724,6 +3754,7 @@ impl<A: RmAlloc> Table<A> {
         let Some(slot_idx) = self.objects.alloc_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
+        let assignment = self.runlist_assignment(request.client, request.parent);
         let result = self.set_runlist(request.client, request.parent, runlist);
         if result != status::OK {
             return result;
@@ -3761,10 +3792,21 @@ impl<A: RmAlloc> Table<A> {
             if result != status::OK {
                 return result;
             }
-        } else if matches!(request.class, CLASS_NVDEC | CLASS_NVENC_GP104 | CLASS_NVENC) {
+        } else if matches!(
+            request.class,
+            CLASS_NVDEC_GP104 | CLASS_NVDEC | CLASS_NVENC_GP104 | CLASS_NVENC
+        ) {
             let result =
                 engine.video_object_alloc(ch_gpu, ch_id, runlist, ch_instance, request.class);
             if result != status::OK {
+                // NO_MEMORY comes only from the context allocation, before anything names the
+                // context: the channel keeps the engine assignment it had. Other failures may
+                // follow an installed context pointer and keep the new one.
+                if result == status::NO_MEMORY
+                    && let Some(assignment) = assignment
+                {
+                    self.restore_runlist_assignment(request.client, request.parent, assignment);
+                }
                 return result;
             }
         }

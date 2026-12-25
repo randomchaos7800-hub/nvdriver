@@ -2906,6 +2906,10 @@ pub struct GpuProps {
     /// Latest Xid 31 MMU fault status (`_nv041130rm` -> `0x83de030c` `mmuFaultInfo`).
     pub last_mmu_fault_valid: bool,
     pub last_mmu_fault_info: u32,
+    /// Instance block of the context that took that fault.
+    pub last_mmu_fault_inst: u64,
+    /// `HWW_WARP_ESR` of the latest fault if it was a GP10x SM exception (Xid 13), else `0`.
+    pub last_sm_warp_esr: u32,
     /// Per-GPU HWPM & SM debugger (`0x83de`/`0x83df`/`0xb0cc`) state.
     pub hwpm: crate::gpu::hwpm::HwpmState,
     /// Compact live InfoROM cache populated from SPI/PROM (`inforom_spi`).
@@ -2925,6 +2929,30 @@ pub struct GpuProps {
     /// Per-GPU RC watchdog (`rc_watchdog`) and eDP panel power sequencer (`edp_power`).
     pub rc_watchdog: crate::gpu::rc_watchdog::RcWatchdog,
     pub edp_power: crate::gpu::edp_power::EdpPowerSequencer,
+}
+
+impl GpuProps {
+    /// Records an RC fault for `0x83de030c` (`mmuFaultInfo`): an MMU fault (Xid 31) becomes the
+    /// reported fault together with its context's instance block; a fault of another kind in
+    /// another context makes the recorded MMU fault stale, so later contexts don't inherit it.
+    /// A new context that reuses the instance block address of the last MMU-faulted one would
+    /// still see that fault.
+    pub fn note_rc_fault(&mut self, xid: u32, inst_ptr: u64, warp_esr: u32) {
+        self.last_sm_warp_esr = if xid == crate::gpu::rc_recovery::xid::GR_EXCEPTION {
+            warp_esr
+        } else {
+            0
+        };
+        if xid == crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT {
+            self.last_mmu_fault_valid = true;
+            self.last_mmu_fault_inst = inst_ptr;
+            // `_nv040797rm`: valid(bit 31) | client_type=GPC(bit 20) | access_type=WRITE(2<<16)
+            // | replayable(bit 7) | fault_type=PDE(0).
+            self.last_mmu_fault_info = 0x8012_0080;
+        } else if self.last_mmu_fault_inst != inst_ptr {
+            self.last_mmu_fault_valid = false;
+        }
+    }
 }
 
 impl GpuProps {
@@ -2953,6 +2981,8 @@ impl GpuProps {
             perf_flag_337: false,
             last_mmu_fault_valid: false,
             last_mmu_fault_info: 0,
+            last_mmu_fault_inst: 0,
+            last_sm_warp_esr: 0,
             hwpm: crate::gpu::hwpm::HwpmState::new(),
             inforom_valid: false,
             inforom_obd_valid: false,
@@ -13418,6 +13448,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return status::OK;
                 }
                 clear(&mut params[8..0x12c8]);
+                // smErrorStateArray[0].hwwWarpEsr
+                put(params, 0xc, gpu.props.last_sm_warp_esr);
                 if gpu.props.last_mmu_fault_valid {
                     let info = gpu.props.last_mmu_fault_info;
                     put(params, 0x12c8, info);
@@ -13428,6 +13460,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     put(params, 0x12cc, 0);
                     put(params, 0x12d0, 0);
                 }
+                status::OK
+            }
+            // NV83DE_CTRL_CMD_DEBUG_CLEAR_ALL_SM_ERROR_STATES. CUDA sends it after reading the SM
+            // error states and ignores what it read (719 instead of 716) unless this succeeds.
+            // Only GP10x records a warp ESR, so other chips keep their status.
+            ctrl_ext8::CMD_DBG_0310
+                if params.len() >= 8
+                    && (1..=100).contains(&get(params, 4))
+                    && crate::gpu::chip_arch::BootId::decode(gpu.boot0, 0).is_gp10x() =>
+            {
+                gpu.props.last_sm_warp_esr = 0;
                 status::OK
             }
             CMD_GPU_ECC_STATUS => {
@@ -14249,7 +14292,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         return status::NOT_SUPPORTED;
                     }
                     let encoder_ready = self.engine.engine_runlist(entry.gpu_id, 0x1b).is_some();
-                    return kernel_ce::gp107_four_copy_engine_list(params, encoder_ready);
+                    let decoder_ready = self.engine.engine_runlist(entry.gpu_id, 0x13).is_some();
+                    return kernel_ce::gp107_four_copy_engine_list(
+                        params,
+                        encoder_ready,
+                        decoder_ready,
+                    );
                 }
                 // The recorded lists stand in for the generic one, under the same condition:
                 // without the display fuse neither is available.

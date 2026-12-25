@@ -5729,6 +5729,7 @@ unsafe fn rc_recover_fault_inner(
     expected_runtime_gen: u64,
     inst_ptr: u64,
     xid_code: u32,
+    warp_esr: u32,
     ch_out: *mut u32,
     tsg_out: *mut u32,
     diag_out: *mut u32,
@@ -5796,13 +5797,20 @@ unsafe fn rc_recover_fault_inner(
             } else {
                 let cur_gen = eng.runtime_gen;
                 let node = &mut *ptr;
-                if xid_code == nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT
-                    && let Some(gpu) = node.gpus.facts_mut(gpu_id)
-                {
-                    gpu.props.last_mmu_fault_valid = true;
-                    // `_nv040797rm`: valid(bit 31) | client_type=GPC(bit 20) | access_type=WRITE(2<<16)
-                    // | replayable(bit 7) | fault_type=PDE(0).
-                    gpu.props.last_mmu_fault_info = 0x8012_0080;
+                // For deferred PGRAPH faults, resolve whether the faulting channel is still
+                // live BEFORE force-clearing PGRAPH ESRs or touching runlist scheduling, so
+                // a late worker for an already-closed or retiring channel never swallows
+                // another live channel's exception or disrupts shared runlist 0.
+                let deferred_miss =
+                    deferred && !node.classes.channels.has_live_instance(gpu_id, inst_ptr);
+                // Only a fault that is recovered here is recorded: a late deferred fault of a
+                // channel that is gone would overwrite another context's saved error state.
+                if !deferred_miss && let Some(gpu) = node.gpus.facts_mut(gpu_id) {
+                    // Only GP10x: elsewhere the value is not known to match stock's hwwWarpEsr.
+                    let gp10x =
+                        nv_rs_core::gpu::chip_arch::BootId::decode(gpu.boot0, 0).is_gp10x();
+                    let warp_esr = if gp10x { warp_esr } else { 0 };
+                    gpu.props.note_rc_fault(xid_code, inst_ptr, warp_esr);
                 }
                 let mut os = KernelOs;
                 // Signal adaptive HBM2 stability backoff only on genuine FB/DRAM ECC Xids
@@ -5829,12 +5837,6 @@ unsafe fn rc_recover_fault_inner(
                         inst_ptr,
                     );
                 }
-                // For deferred PGRAPH faults, resolve whether the faulting channel is still
-                // live BEFORE force-clearing PGRAPH ESRs or touching runlist scheduling, so
-                // a late worker for an already-closed or retiring channel never swallows
-                // another live channel's exception or disrupts shared runlist 0.
-                let deferred_miss =
-                    deferred && !node.classes.channels.has_live_instance(gpu_id, inst_ptr);
                 let (res, (gr_st, fecs_ctx, eng_st, gr_in_flight)) = if deferred_miss {
                     let (gr, fecs, eng_s) = eng.rc_diag_snapshot(pre_reset_in_flight);
                     if !pre_reset_in_flight && irq_quiesced {
@@ -5876,6 +5878,7 @@ unsafe fn rc_recover_fault_inner(
                             allow_gr0_reset,
                             inst_ptr,
                             &|inst| table.same_group_instance(gpu_id, inst, inst_ptr),
+                            &|inst| table.has_live_instance(gpu_id, inst),
                             Some(&mut follow_up_faults),
                         )
                     };
@@ -5978,6 +5981,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
             0,
             inst_ptr,
             xid_code,
+            0,
             ch_out,
             tsg_out,
             diag_out,
@@ -5998,6 +6002,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
     runtime_gen: u64,
     inst_ptr: u64,
     xid_code: u32,
+    warp_esr: u32,
     ch_out: *mut u32,
     tsg_out: *mut u32,
     diag_out: *mut u32,
@@ -6011,6 +6016,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
             runtime_gen,
             inst_ptr,
             xid_code,
+            warp_esr,
             ch_out,
             tsg_out,
             diag_out,
@@ -6027,6 +6033,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
             runtime_gen,
             inst_ptr,
             xid_code,
+            warp_esr,
             ch_out,
             tsg_out,
             diag_out,
@@ -6083,10 +6090,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
         let (eng_runtime_gen, pci_for_note) = {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             let deferred_rearm = crate::rmapi_engine::take_irq_rearm_after_gr_reset(gpu_id);
-            if deferred_rearm
-                && let Some(eng) = engines.by_gpu_mut(gpu_id)
-            {
-                eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
+            if let Some(eng) = engines.by_gpu_mut(gpu_id) {
+                // An overdue reset that completed successfully lifts its fence.
+                eng.settle_gr_reset_fence();
+                if deferred_rearm {
+                    eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
+                }
             }
             engines.service_interrupts_for_gpu(gpu_id);
             engines

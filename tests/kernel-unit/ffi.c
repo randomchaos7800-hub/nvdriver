@@ -423,7 +423,55 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_pci_info, void *, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_read_vbios, void *, uint8_t *, size_t, size_t *)
 void nv_rs_gsp_log(void *, u32, u32, u32) {}
-UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_gr_reset, void *)
+/* The runtime GR reset as RC sees it: what nv_rs_runtime_request_gr_reset answers and whether
+ * a reset is in flight. Per thread (the unit tests run in parallel); the default answers -95
+ * (no reset available) and not in flight. */
+static _Thread_local int test_gr_reset_rc = -95;
+static _Thread_local bool test_gr_reset_in_flight;
+static _Thread_local unsigned test_gr_reset_requests;
+void nv_rs_test_set_gr_reset(int rc, bool in_flight)
+{
+    test_gr_reset_rc = rc;
+    test_gr_reset_in_flight = in_flight;
+}
+/* How many GR resets RC requested since the last call. */
+unsigned nv_rs_test_take_gr_reset_requests(void)
+{
+    unsigned n = test_gr_reset_requests;
+    test_gr_reset_requests = 0;
+    return n;
+}
+int nv_rs_runtime_request_gr_reset(void *pci)
+{
+    (void)pci;
+    test_gr_reset_requests++;
+    return test_gr_reset_rc;
+}
+/* The runtime's reset numbering: the latest request, and the latest completion and its result. */
+static _Thread_local unsigned test_gr_reset_seq, test_gr_reset_done_seq;
+static _Thread_local int test_gr_reset_done_rc;
+void nv_rs_test_set_gr_reset_seq(unsigned seq, unsigned done_seq, int done_rc)
+{
+    test_gr_reset_seq = seq;
+    test_gr_reset_done_seq = done_seq;
+    test_gr_reset_done_rc = done_rc;
+}
+unsigned nv_rs_runtime_gr_reset_seq(void *pci) { (void)pci; return test_gr_reset_seq; }
+int nv_rs_runtime_wait_gr_reset(void *pci, unsigned seq, unsigned timeout_ms)
+{
+    (void)pci;
+    (void)timeout_ms;
+    return seq != 0 && test_gr_reset_done_seq == seq ? test_gr_reset_done_rc : -115;
+}
+bool nv_rs_runtime_gr_reset_outcome(void *pci, unsigned seq, int *rc, bool *superseded)
+{
+    bool done = seq != 0 && test_gr_reset_done_seq == seq;
+    (void)pci;
+    *superseded = !done && test_gr_reset_seq != seq;
+    if (done)
+        *rc = test_gr_reset_done_rc;
+    return done;
+}
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_link_caps, void *, u32 *, u32 *, u32 *, u32 *)
@@ -543,7 +591,7 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_user_map, u64, u64, u32, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_runtime_request_clock, void *, u32, u32, u32, u32, bool)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
-bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return false; }
+bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return test_gr_reset_in_flight; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_uvm_cpu_to_dma, u32, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_uvm_insert_page, void *, u64, void *)
