@@ -8446,6 +8446,8 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             nv_rs_rm_api_unlock();
             nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
             nv_rs_rmapi_node_lock();
+            #[cfg(not(nv_rs_edu_guest))]
+            crate::gp102_events::release_stopped(pci);
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
@@ -8507,6 +8509,15 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                 return Err(-5);
             }
             crate::uvm_interface_ffi::reclaim_retired_engine_backings();
+        } else {
+            #[cfg(not(nv_rs_edu_guest))]
+            if crate::gp102_events::awaits_release(pci) {
+                nv_rs_rm_api_unlock();
+                nv_rs_rmapi_node_lock();
+                crate::gp102_events::release_stopped(pci);
+                nv_rs_rmapi_node_unlock();
+                nv_rs_rm_api_lock();
+            }
         }
         Ok(())
     }
