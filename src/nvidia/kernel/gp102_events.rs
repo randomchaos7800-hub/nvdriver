@@ -88,6 +88,7 @@ struct Entry {
     gpu: AtomicU32,
     gr_bit: AtomicU32,
     ce_bit: [AtomicU32; ns::MAX_LCE],
+    nvdec_bit: AtomicU32,
     owned_nonstall: AtomicU32,
     owned_stall: AtomicU32,
     nonstall: AtomicU32,
@@ -130,6 +131,7 @@ const EMPTY: UnsafeCell<Entry> = UnsafeCell::new(Entry {
     gpu: AtomicU32::new(0),
     gr_bit: AtomicU32::new(Routing::NONE.gr_bit),
     ce_bit: [const { AtomicU32::new(u32::MAX) }; ns::MAX_LCE],
+    nvdec_bit: AtomicU32::new(u32::MAX),
     owned_nonstall: AtomicU32::new(0),
     owned_stall: AtomicU32::new(0),
     nonstall: AtomicU32::new(0),
@@ -193,6 +195,7 @@ impl Entry {
         for (bit, slot) in routing.ce_bit.iter_mut().zip(self.ce_bit.iter()) {
             *bit = slot.load(Ordering::Acquire);
         }
+        routing.nvdec_bit = self.nvdec_bit.load(Ordering::Acquire);
         routing
     }
 
@@ -201,6 +204,7 @@ impl Entry {
         for (slot, bit) in self.ce_bit.iter().zip(routing.ce_bit.iter()) {
             slot.store(*bit, Ordering::Release);
         }
+        self.nvdec_bit.store(routing.nvdec_bit, Ordering::Release);
     }
 
     fn clear_owned(&self, io: &mut Io) {
@@ -481,14 +485,35 @@ unsafe extern "C" fn gp102_top(ctx: *mut c_void, _vector: u32) -> u32 {
         if t.foreign != 0 {
             e.foreign.fetch_or(t.foreign, Ordering::Relaxed);
         }
+        let mut thread_slots = 0;
         if t.slots != 0 {
-            e.pending.fetch_or(t.slots, Ordering::AcqRel);
             e.seen.fetch_or(t.slots, Ordering::Relaxed);
+            // Posts the OS events here, as the GA10x top half does. `nv_rs_gpu_events` only posts
+            // slots that this call recorded as unposted, so skipping it loses every wakeup.
+            thread_slots =
+                crate::ga10x_events::fast_post_nonstall(e.gpu.load(Ordering::Acquire), t.slots);
+            if thread_slots != t.slots {
+                e.posts.fetch_add(1, Ordering::Relaxed);
+            }
+            if !e.first_logged.load(Ordering::Acquire) {
+                // Lets the thread log the first interrupt; it does not post these slots again.
+                thread_slots = t.slots;
+            }
+            e.pending.fetch_or(thread_slots, Ordering::AcqRel);
         }
         if t.stall {
             e.stall_pending.store(true, Ordering::Release);
         }
         match action {
+            // The thread also re-arms a parked GR stall bit, so it still runs while one is parked.
+            ns::IrqResult::WakeThread
+                if thread_slots == 0
+                    && !t.stall
+                    && !log_trip
+                    && !e.stall_parked.load(Ordering::Acquire) =>
+            {
+                HANDLED
+            }
             ns::IrqResult::WakeThread => WAKE_THREAD,
             ns::IrqResult::Handled => HANDLED,
             ns::IrqResult::None => NONE,
@@ -602,7 +627,7 @@ fn errno_note(rc: i32) -> u32 {
 }
 
 #[inline(never)]
-pub(crate) fn start(pci: *mut c_void) {
+pub(crate) fn start(pci: *mut c_void, nvdec: bool) {
     if pci.is_null() {
         return;
     }
@@ -627,7 +652,7 @@ pub(crate) fn start(pci: *mut c_void) {
     e.gpu.store(gpu, Ordering::Release);
     let mut io = Io::new(pci);
     let routing =
-        Routing::from_ptop(|i| io.rd(ns::PTOP_DEVICE_INFO + 4 * i), ns::GP102_CE_PRESENT);
+        Routing::from_ptop_with_nvdec(|i| io.rd(ns::PTOP_DEVICE_INFO + 4 * i), ns::GP102_CE_PRESENT, nvdec);
     e.set_routing(&routing);
     let owned_nonstall = if want & mode::NONSTALL != 0 {
         routing.nonstall_mask()
@@ -782,6 +807,76 @@ pub(crate) fn recheck_parked_stall(pci: *mut c_void) {
     if let Some(e) = find(pci) {
         e.recheck_parked_stall();
     }
+}
+
+/// The PGRAPH stall servicer (`rmapi_engine`) masks both PMC banks while it quiesces or
+/// rebuilds (`StormGuardedServicer::mask_all`) and re-enables only the stall bits it owns. The
+/// non-stall bits are this service's: put them back, or every GL/Vulkan fence after an RC
+/// recovery waits for its timeout (glxgears at 1 FPS after a recovered Xid 13). Callable from
+/// the IRQ unmask path (atomics and one register write).
+pub(crate) fn reassert_nonstall(pci: *mut c_void) {
+    if pci.is_null() {
+        return;
+    }
+    let Some(e) = find(pci) else {
+        return;
+    };
+    if !e.on.load(Ordering::Acquire)
+        || e.tripped.load(Ordering::Acquire)
+        || e.lost.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let m = e.nonstall.load(Ordering::Acquire);
+    if m != 0 {
+        set_nonstall_unless_tripped(e, pci, m);
+    }
+}
+
+/// Enables `mask` in `PMC_INTR_EN_SET_NONSTALL`, then rechecks the storm trip: a trip that the top
+/// half takes between the caller's check and this write has already cleared the owned enables,
+/// and later top halves pass zero masks, so the write would leave `mask` armed. As in
+/// `gp102_nonstall::rearm_stall`, the recheck after a full fence clears it again (clearing bits
+/// that are already clear is harmless).
+fn set_nonstall_unless_tripped(e: &Entry, pci: *mut c_void, mask: u32) {
+    let mut io = Io::new(pci);
+    io.wr(ns::PMC_INTR_EN_SET_NONSTALL, mask);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if e.tripped.load(Ordering::Acquire) {
+        io.wr(ns::PMC_INTR_EN_CLEAR_NONSTALL, mask);
+    }
+}
+
+/// After a GR engine reset on the runtime (`gp107_firmware::GrReset`): while GR was held in
+/// reset the top half can see GR's PMC non-stall bit with `0x400120` reading clear, call it
+/// stuck and mask it for good; GL/Vulkan fences then only wake on their timeouts (glxgears at
+/// 1 FPS after a recovered Xid 13). GR is back, so its non-stall interrupt is enabled again; a
+/// status left set fires at once and wakes the waiters.
+pub(crate) fn rearm_after_gr_reset(pci: *mut c_void) {
+    if pci.is_null() {
+        return;
+    }
+    let Some(e) = find(pci) else {
+        return;
+    };
+    if e.tripped.load(Ordering::Acquire) || e.lost.load(Ordering::Acquire) {
+        return;
+    }
+    let gr_bit = e.gr_bit.load(Ordering::Acquire);
+    if gr_bit >= 32 {
+        return;
+    }
+    let gr = (1u32 << gr_bit) & e.owned_nonstall();
+    if gr == 0 {
+        return;
+    }
+    e.stuck.fetch_and(!gr, Ordering::AcqRel);
+    e.nonstall.fetch_or(gr, Ordering::AcqRel);
+    if e.on.load(Ordering::Acquire) {
+        set_nonstall_unless_tripped(e, pci, gr);
+    }
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_01d4, gr) };
+    e.recheck_parked_stall();
 }
 
 /// Deferred retry called under `nv_rs_rmapi_lock` from `ga10x_events::retry`.
